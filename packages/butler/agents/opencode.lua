@@ -294,7 +294,13 @@ end
 
 telemetry.opencode = {
   setup = function(spec) return { model = spec.model } end,
-  read = function(state) return { model = state.model } end,
+  read = function(state)
+    local status = state.status_path and io.open(state.status_path, "r")
+    if not status then return { model = state.model } end
+    local line = status:read("*l") or ""
+    status:close()
+    return { model = line:match("^MODEL:([A-Za-z0-9_.:/+%-]+) CTX:%? CTXWIN:%? CTXPCT:%?$") or state.model }
+  end,
 }
 
 -- OpenCode v1 has a private server per TUI and does not accept --standalone.
@@ -328,7 +334,13 @@ builders.opencode = function(spec)
   if spec.native and spec.native.mode == "native" and type(spec.native.binding) == "string" then
     -- Launch-owned fixed session: the core wrapper creates the server, the
     -- session and the TUI; Butler only supplies the private binding path.
-    return { "remuda", "_opencode_tui", "--binding", spec.native.binding, "--cwd", spec.cwd }
+    local argv = { "remuda", "_opencode_tui", "--binding", spec.native.binding, "--cwd", spec.cwd }
+    if spec.telemetry then
+      spec.telemetry.status_path = spec.telemetry.status_path or (os.tmpname() .. "." .. spec.name .. ".status")
+      argv[#argv + 1] = "--status"
+      argv[#argv + 1] = spec.telemetry.status_path
+    end
+    return argv
   end
   if spec._opencode_legacy == nil then spec._opencode_legacy = remuda._butler_opencode_legacy_cli() end
   local argv = { "opencode" }
