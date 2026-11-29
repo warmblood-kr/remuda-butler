@@ -698,6 +698,12 @@ local function reply(caller, parent_id, text, as_operator, deliver)
     return nil, "cannot reply: message " .. parent_id .. " is from " .. tostring(to.alias or to.session)
       .. ", which has no Butler inbox"
   end
+  local peer = not matrix_parent and type(to.host) == "string"
+    and to.host:match("^cluster:(SHA256:[A-Za-z0-9+/=_-]+)$")
+  if peer then
+    return nil, "Reply to cluster mail with a new message.\nNext: remuda butler send "
+      .. to.id .. "@" .. peer .. " TEXT"
+  end
   local chain = parent.references or {}
   if #chain == 0 and parent.in_reply_to then chain = { parent.in_reply_to } end
   local references, seen = {}, {}

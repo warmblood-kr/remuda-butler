@@ -446,6 +446,7 @@ the receiving Butler saved the message. When the recipient fetches it with
 `remuda butler inbox`, a read receipt with the original message ID returns to
 the sender's Butler inbox. An operator outside a Butler session can send mail
 but has no sender inbox for the read receipt.
+To answer cluster mail, send a new message to the sender's member address.
 
 Remote sends must fit in one cluster request frame. The command reports an
 oversized body, unreachable node, or unconfirmed delivery as an error.
