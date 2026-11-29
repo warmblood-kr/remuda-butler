@@ -93,6 +93,10 @@ local function classify(reader_id, envelope)
   if type(sender.id) ~= "string" or sender.id == "" then
     return "skip", "unaddressable"
   end
+  if type(sender.host) == "string" and sender.host:match("^cluster:SHA256:")
+      and type(config.cluster_receipt) == "function" then
+    return "cluster", sender
+  end
   if sender.id == reader_id then return "skip", "self" end
   if sender.host ~= nil and sender.host ~= "local" then
     return "skip", "remote_sender"
@@ -180,6 +184,13 @@ function M.deliver_intent(intent)
     .. " fetched message " .. tostring(intent.message_id) .. " from the Butler inbox."
   local rid, text, rid_err = stable_receipt(simple.store, simple.db, intent, candidate_body)
   if not rid then return "error", rid_err, false end
+  if verdict == "cluster" then
+    local outcome, why = config.cluster_receipt(sender, reader, intent, rid, text)
+    if outcome ~= "delivered" then return outcome, why, false end
+    local marked, mark_err = mark(simple.store, simple.db, intent, "delivered")
+    if not marked then return "error", mark_err, false end
+    return "delivered", nil, false
+  end
   -- `read_at` is committed with the intent, so a retry produces the same
   -- envelope bytes even if the retry happens on a later date.
   local called, message, why, _to, already, code = pcall(mail.queue_receipt, reader, sender, text,

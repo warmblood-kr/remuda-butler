@@ -497,6 +497,7 @@ end
 local function stable_receipt_matches(existing, receipt_of, from, to, subject, created_at)
   return type(existing) == "table" and existing.receipt_of == receipt_of
     and type(existing.from) == "table" and existing.from.id == from.id
+    and existing.from.host == from.host
     and type(existing.to) == "table" and type(existing.to[1]) == "table"
     and existing.to[1].id == to.id
     and existing.subject == subject and existing.created_at == created_at
@@ -971,6 +972,12 @@ end
 remuda._butler_mail = { mailbox = mailbox, queue = queue, reply = reply, forward = forward, forward_delivery = deliver_forward, inbox = inbox, unread = unread, append = append,
   -- Local, idempotent receipt delivery. The caller supplies a deterministic
   -- message ID and the original message ID stored as structured `receipt_of`.
+  queue_cluster = function(from, to, text, receipt_of, stable_id, created_at)
+    local subject = receipt_of and "Read receipt" or "Cluster message"
+    return queue(from, to, text, subject, nil, nil, nil, receipt_of,
+      { id = stable_id, created_at = created_at })
+  end,
+  new_message_id = message_id,
   queue_receipt = function(from, to, text, subject, receipt_of, stable_id, created_at)
     return queue(from, to, text, subject, nil, nil, nil, receipt_of,
       { id = stable_id, created_at = created_at })
