@@ -431,6 +431,25 @@ text arrives as timed mail from `schedule`, not as a typed prompt; if you
 change the wording, keep it free of shell quoting that the mail reader would
 need to run. Undo with `remuda butler schedule rm NAME`.
 
+## Cluster mail
+
+From a Butler session, send to a member on another admitted Remuda node
+using its node name or ID from `remuda cluster nodes`.
+
+```sh
+remuda butler send worker@studio "Please check the build."
+```
+
+Both nodes need the cluster-mail versions of Remuda and Butler. The recipient
+must be a registered member on a reachable node. A queued message ID confirms
+the receiving Butler saved the message. When the recipient fetches it with
+`remuda butler inbox`, a read receipt with the original message ID returns to
+the sender's Butler inbox. An operator outside a Butler session can send mail
+but has no sender inbox for the read receipt.
+
+Remote sends must fit in one cluster request frame. The command reports an
+oversized body, unreachable node, or unconfirmed delivery as an error.
+
 ## Handoff letters
 
 A Butler that is about to stop or be replaced leaves its open items as a mail to

@@ -801,13 +801,16 @@ local SEND_CLI_SPEC = {
   name = "remuda butler",
   verbs = {
     send = {
-      about = "Send a message to a Butler member. Sender defaults to your registered identity, or operator outside an agent session. Examples: remuda butler send worker 'check the build'; remuda butler send --from operator worker 'check the build'",
+      about = "Send a message to a Butler member on this node or another cluster node. "
+        .. "Use MEMBER locally or MEMBER@NODE for another node. "
+        .. "Sender defaults to your registered identity, or operator outside an agent session. "
+        .. "Examples: remuda butler send worker 'check the build'; remuda butler send worker@studio 'check the build'",
       options = {
         { long = "from", value = "SENDER", help = "Set an explicit sender (must match your identity as an agent)" },
         { long = "file", value = "PATH", help = "Read message text from a file" },
       },
       args = {
-        { name = "TO", help = "Recipient" },
+        { name = "TO", help = "Local MEMBER or MEMBER@NODE on another admitted cluster node" },
         { name = "BODY", help = "Message words, or - to read stdin", multiple = true, required = false },
       },
       next = "remuda butler send --help",
@@ -822,7 +825,8 @@ local function send_sender_matches_caller(from, caller)
   return caller_ok and sender_ok and caller_alias == sender_alias
 end
 command(40, "send", '  remuda butler send <to> <message...> | <to> - | --file PATH <to>\n'
-  .. '  remuda butler send --from <sender> <to> <message...> | --from <sender> --file PATH <to>', function(args, caller)
+  .. '  remuda butler send --from <sender> <to> <message...> | --from <sender> --file PATH <to>\n'
+  .. '  To send to another cluster node: remuda butler send MEMBER@NODE "message"', function(args, caller)
   local report = cli_parser(SEND_CLI_SPEC, args)
   if report.kind == "help" then return report.text end
   if not report.ok then

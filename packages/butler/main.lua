@@ -731,10 +731,19 @@ end
 local function butler_matrix()
   return remuda.butler and remuda.butler.matrix
 end
+remuda._butler_cluster_mail_config = {
+  mail = mail, mail_id = mail_id, address = mail_address, address_by_id = mail_address_by_id,
+  notify = function(message, recipient, kind)
+    notify_mail_delivery({ from = message.from, kind = kind }, message, recipient.id)
+    take_delivery_notice_result(message, recipient.alias)
+  end,
+}
+remuda.exec("butler/cluster_mail")
 remuda._butler_read_receipts_config = {
   simple = simple,
   mail = mail,
   reader_address = mail_address_by_id,
+  cluster_receipt = remuda._butler_cluster_mail.receipt,
   matrix = {
     available = function()
       local candidate = butler_matrix()

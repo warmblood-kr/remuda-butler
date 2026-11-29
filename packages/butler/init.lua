@@ -1250,7 +1250,8 @@ an uncertain outcome requires inspection before a new request.
           .. "  remuda butler topic delegate <name> [--agent A] [--leader L] [--model M] [--cwd DIR] [--writable DIR]... [--sandbox full] <task...>",
         run = function(_, args, caller) return host._butler_command_run("topic", args, caller) end },
       { id = "send", order = 40, verb = "send", usage = '  remuda butler send <to> "<message>" | <to> - | <to> --file PATH\n'
-          .. '  remuda butler send --from <from> <to> <message...> | --from <from> --file PATH <to>',
+          .. '  remuda butler send --from <from> <to> <message...> | --from <from> --file PATH <to>\n'
+          .. '  To send to another cluster node: remuda butler send MEMBER@NODE "message"',
         run = function(_, args, caller) return host._butler_command_run("send", args, caller) end },
       { id = "send-to-leader", order = 50, verb = "send-to-leader", usage = "  remuda butler send-to-leader [--done] <message...> | - | --file PATH\n"
           .. "  Without --done, creates no new auto-close request and keeps an earlier one.\n"

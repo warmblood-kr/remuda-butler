@@ -2332,9 +2332,11 @@ local function send_envelope(envelope, recipient)
     .. "; notice queued for its next eligible delivery", message.id
 end
 function remuda._butler_send(from, to, text)
-  local _, recipient = mail_id(to, false)
   local sender = (from == "operator" or from == "outside") and mail_address(from)
     or mail_address(resolve(from))
+  local member, node = tostring(to):match("^([^@]+)@([^@]+)$")
+  if node then return remuda._butler_cluster_mail.send(sender, node, member, text) end
+  local _, recipient = mail_id(to, false)
   return (send_envelope({ from = sender, to = mail_address(recipient.alias), text = text }, recipient))
 end
 -- Mail from the reserved sender `schedule`. The sender is fixed here and the
