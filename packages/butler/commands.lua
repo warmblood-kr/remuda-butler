@@ -545,7 +545,10 @@ command(5.8, "team", "  remuda butler team link MEMBER LEADER@NODE | clear MEMBE
     return verb_help("team", "Operator on the member node: link MEMBER LEADER@NODE or clear MEMBER",
       "remuda butler team link --help")
   end
-  local argv = { select(2, unpack(args)) }
+  local argv = {}
+  for index, value in ipairs(args) do
+    if index > 1 then argv[#argv + 1] = value end
+  end
   local report = cli_parser(TEAM_CLI_SPEC, argv)
   if report.kind == "help" then return report.text end
   if not report.ok then return remuda.fail(report.text, report.code) end
