@@ -1180,6 +1180,9 @@ an uncertain outcome requires inspection before a new request.
       -- commands.lua registers the verb, but the exported catalog is what the
       -- host dispatches; an unlisted verb is unreachable from `remuda butler`.
       -- The forwarded run keeps the root-only caller check inside commands.lua.
+      { id = "team", order = 5.8, verb = "team",
+        usage = "  remuda butler team link MEMBER LEADER@NODE | clear MEMBER",
+        run = function(_, args, caller) return host._butler_command_run("team", args, caller) end },
       { id = "native", order = 5.9, verb = "native",
         usage = "  remuda butler native adopt-codex ALIAS --socket PATH --thread UUID"
           .. " | adopt-opencode ALIAS --endpoint URL --conversation SES_ID --password-stdin",

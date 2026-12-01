@@ -30,6 +30,8 @@ function M.rows()
         session_name = agent.session_name or alias, parent = agent.parent, parent_id = agent.parent_id,
         cwd = agent.cwd, sandbox = agent.sandbox, writable = list(agent.writable),
         instance_id = agent.instance_id,
+        remote_leader = type(agent.remote_leader) == "table"
+          and agent.remote_leader.member_instance == agent.instance_id and agent.remote_leader or nil,
         native = type(agent.native) == "table" and type(agent.native.path) == "string"
           and agent.native.path ~= "" and type(agent.native.nonce) == "string"
           and { path = agent.native.path, nonce = agent.native.nonce,
@@ -111,6 +113,8 @@ function M.adopt(sessions)
         children = {}, id = row.id, alias = row.alias, session_name = name,
         session_start_marker = config.new_ulid(), cwd = row.cwd, sandbox = row.sandbox,
         writable = list(row.writable), instance_id = row.instance_id, instance_binding = 1,
+        remote_leader = type(row.remote_leader) == "table"
+          and row.remote_leader.member_instance == row.instance_id and row.remote_leader or nil,
         telemetry = row.status_path and { status_path = row.status_path } or nil, adopted = true }
       if type(row.native) == "table" and type(row.native.path) == "string" and row.native.path ~= "" then
         -- Bound native mode is sticky: a missing session row id disables
