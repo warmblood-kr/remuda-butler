@@ -187,6 +187,73 @@ remuda._butler_sync_team(true)
 check(last_call("deep21").team.depth, 20, "depth is clamped to the contract limit")
 
 -- Without a core setter (an older core) the producer is a no-op, not an error.
+local remote_node = "SHA256:" .. string.rep("A", 43)
+local function remote_reference()
+  return { node_fingerprint = remote_node, name = "remote-lead", instance_id = "i-remote" }
+end
+local pending, outcome, job_id = {}, nil, 0
+remuda.pending = function()
+  return { resolve = function(_, code, stdout, stderr)
+    outcome = { code, stdout, stderr }
+  end }
+end
+remuda.after = function(_, callback) pending[#pending + 1] = callback end
+local function run_callback()
+  assert(table.remove(pending, 1), "expected scheduled proof poll")()
+end
+remuda.session.list = function()
+  return { { name = "worker", instance_id = live.worker, alive = true } }
+end
+remuda.cluster = {
+  _session_reference_start = function(node, name)
+    check(node, "peer", "native resolver node selector")
+    check(name, "remote-lead", "native resolver leader name")
+    job_id = job_id + 1
+    return job_id
+  end,
+  _session_reference_poll = remote_reference,
+}
+local saved = {}
+remuda._butler_roster = { save = function()
+  saved[#saved + 1] = bus.agents.worker.remote_leader or false
+  return true
+end }
+local original_parent = bus.agents.worker.parent_id
+local original_leader = last_call("worker").team.leader.instance_id
+remuda._butler_team_reference("worker", "peer", "remote-lead")
+run_callback()
+check(outcome[1], 0, "verified leader recorded")
+check(saved[1].member_instance, "i-worker", "roster carries exact member")
+local view = last_call("worker").team
+check(view.remote_leader.node_fingerprint, remote_node, "advisory node is canonical")
+check(view.remote_leader.instance_id, "i-remote", "advisory leader is exact")
+check(view.leader.instance_id, original_leader, "own-node team edge survives")
+check(bus.agents.worker.parent_id, original_parent, "routing parent survives")
+
+local cluster = remuda.cluster
+remuda.cluster = nil
+remuda._butler_sync_team(true)
+check(last_call("worker").team.remote_leader, nil, "older core receives only supported fields")
+check(last_call("worker").team.leader.instance_id, original_leader, "older core keeps its local edge")
+remuda.cluster = cluster
+remuda._butler_sync_team(true)
+check(last_call("worker").team.remote_leader.instance_id, "i-remote", "upgrade restores saved claim")
+
+remuda._butler_team_reference("worker", "peer", "remote-lead")
+remuda._butler_team_reference("worker")
+run_callback()
+check(outcome[1], 1, "a newer clear defeats an in-flight link")
+check(last_call("worker").team.remote_leader, nil, "clear is published")
+check(saved[2], false, "clear is durable")
+
+remuda._butler_team_reference("worker", "peer", "remote-lead")
+bus.agents.worker.instance_id, live.worker = "i-worker2", "i-worker2"
+run_callback()
+check(outcome[1], 1, "member replacement during proof rejects old request")
+check(#saved, 2, "stale proof never touches the roster")
+remuda._butler_sync_team(true)
+check(last_call("worker").team.remote_leader, nil, "new incarnation has no link")
+
 remuda.session.team = nil
 remuda._butler_sync_team(true)
 

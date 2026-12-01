@@ -113,4 +113,16 @@ persist()
 assert(#adopt({ name = "lead", alive = true, instance_id = "instance-2", id = "ses_new" }) == 0,
   "an instance mismatch is not adopted")
 
+-- A display-only remote leader travels with this exact member on reload.
+local remote = { member_instance = "instance-1", name = "peer-lead", instance_id = "peer-instance",
+  node_fingerprint = "SHA256:" .. string.rep("A", 43) }
+reset(nil, { remote_leader = remote })
+persist()
+assert(rows[1].remote_leader.node_fingerprint == remote.node_fingerprint, "remote node persists")
+assert(#adopt({ name = "lead", alive = true, instance_id = "instance-1" }) == 1)
+assert(bus.agents.lead.remote_leader.instance_id == "peer-instance", "leader survives exact adoption")
+assert(#adopt({ name = "lead", alive = true, instance_id = "instance-2" }) == 0)
+reset(nil, { remote_leader = remote, instance_id = "instance-2" })
+assert(M.rows()[1].remote_leader == nil, "a replacement cannot carry the former member's proof")
+
 print("ok - native binding persists privately and adopts only the exact instance")

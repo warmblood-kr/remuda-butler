@@ -57,7 +57,7 @@ local USAGE_SECTIONS = {
       .. "  An existing root keeps its kind." },
   { id = "mail", title = "Mail", verbs = { "send", "send-to-leader", "inbox", "reply", "forward" } },
   { id = "sessions", title = "Sessions and teams",
-    verbs = { "sessions", "agents", "launch", "topic", "close", "compact" } },
+    verbs = { "sessions", "agents", "launch", "topic", "team", "close", "compact" } },
   { id = "approvals", title = "Approvals", verbs = { "approvals", "approve", "deny", "request-text-approval", "approve-text" } },
   { id = "matrix", title = "Matrix", verbs = { "matrix" },
     summary = "  remuda butler matrix [--json] [--room ROOM] <verb> [ARGS]\n"
@@ -525,6 +525,39 @@ local function verb_help(verb, about, next_command)
   return cli_parser({ name = "remuda butler", verbs = { [verb] = { about = about, next = next_command } } },
     { verb, "--help" }).text
 end
+local TEAM_CLI_SPEC = {
+  name = "remuda butler team",
+  verbs = {
+    link = {
+      about = "Record the live leader shown for a local Butler member. Mail, approvals and lifecycle keep their current parent.",
+      args = { { name = "MEMBER" }, { name = "LEADER", help = "LEADER@NODE" } },
+      next = "remuda butler team link --help",
+    },
+    clear = {
+      about = "Clear the cross-node leader displayed for a local Butler member",
+      args = { { name = "MEMBER" } },
+      next = "remuda butler team clear --help",
+    },
+  },
+}
+command(5.8, "team", "  remuda butler team link MEMBER LEADER@NODE | clear MEMBER", function(args, caller)
+  if wants_verb_help(args) then
+    return verb_help("team", "Operator on the member node: link MEMBER LEADER@NODE or clear MEMBER",
+      "remuda butler team link --help")
+  end
+  local argv = { select(2, unpack(args)) }
+  local report = cli_parser(TEAM_CLI_SPEC, argv)
+  if report.kind == "help" then return report.text end
+  if not report.ok then return remuda.fail(report.text, report.code) end
+  if resolve_principal(caller).tag ~= "operator" then
+    return remuda.fail("Cross-node team references require the operator on the member node.", 1)
+  end
+  local member = report.values.MEMBER
+  if report.verb == "clear" then return remuda._butler_team_reference(member) end
+  local leader, node = report.values.LEADER:match("^([^@]+)@([^@]+)$")
+  if not node then return remuda.fail("Use LEADER@NODE for the cross-node team leader.", 2) end
+  return remuda._butler_team_reference(member, node, leader)
+end)
 local GUARD_SUMMARY_CLI_SPEC = {
   name = "remuda butler",
   verbs = {

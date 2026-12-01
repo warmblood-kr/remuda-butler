@@ -176,17 +176,29 @@ local function team_payload(item, agent)
       team.leader = { name = leader_name, instance_id = leader_instance }
     end
   end
+  local remote = agent.remote_leader
+  if remuda.cluster and remuda.cluster._session_reference_start
+      and type(remote) == "table" and remote.member_instance == instance then
+    local node = team_text(remote.node_fingerprint, 50)
+    local name = team_text(remote.name, 256)
+    local leader_instance = team_text(remote.instance_id, 256)
+    if node and #node == 50 and node:match("^SHA256:[A-Za-z0-9+/]+$") and name and leader_instance then
+      team.remote_leader = { node_fingerprint = node, name = name, instance_id = leader_instance }
+    end
+  end
   return instance, team
+end
+local function same_leader(left, right)
+  if not left or not right then return left == right end
+  return left.name == right.name and left.instance_id == right.instance_id
+    and left.node_fingerprint == right.node_fingerprint
 end
 local function same_team(left, right)
   if not left or not right then return false end
   if left.agent_kind ~= right.agent_kind or left.model ~= right.model or left.depth ~= right.depth then
     return false
   end
-  local left_leader, right_leader = left.leader, right.leader
-  if (left_leader == nil) ~= (right_leader == nil) then return false end
-  return left_leader == nil
-    or (left_leader.name == right_leader.name and left_leader.instance_id == right_leader.instance_id)
+  return same_leader(left.leader, right.leader) and same_leader(left.remote_leader, right.remote_leader)
 end
 
 -- `force` is used at launch, reparent and exit; the reconcile tick is throttled
@@ -226,6 +238,75 @@ function remuda._butler_sync_team(force)
       team_synced[name] = nil
     end
   end
+end
+
+local function live_team_member(member, agent, instance)
+  if bus.agents[member] ~= agent or not instance or agent.instance_id ~= instance then return false end
+  local name = agent.session_name or member
+  local rows = remuda.session.list()
+  local current
+  for _, row in ipairs(rows) do
+    if row.name == name then
+      if current or not row.alive or not instance_row(agent, row) then return false end
+      current = row
+    end
+  end
+  return current ~= nil
+end
+
+local function record_remote_leader(agent, instance, reference)
+  local previous = agent.remote_leader
+  agent.remote_leader = reference and { member_instance = instance,
+    node_fingerprint = reference.node_fingerprint, name = reference.name, instance_id = reference.instance_id } or nil
+  local ok, saved, why = pcall(remuda._butler_roster.save)
+  if not ok or not saved then
+    agent.remote_leader = previous
+    return nil, "could not save team reference: " .. tostring(ok and why or saved)
+  end
+  remuda._butler_sync_team(true)
+  return true
+end
+
+local pending_team_reference = {}
+function remuda._butler_team_reference(member, node, leader)
+  local cluster = remuda.cluster
+  if not (cluster and cluster._session_reference_start and cluster._session_reference_poll) then
+    return remuda.fail("Cross-node team references require an upgraded Remuda core.", 1)
+  end
+  local agent = bus.agents[member]
+  local instance = agent and agent.instance_id
+  if not live_team_member(member, agent, instance) then
+    return remuda.fail("Team member is not a live instance managed by this Butler.", 1)
+  end
+  if not node then
+    pending_team_reference[member] = nil
+    local saved, why = record_remote_leader(agent, instance, nil)
+    if not saved then return remuda.fail(why, 1) end
+    return "Cleared cross-node team reference for " .. member
+  end
+  local ok, job = pcall(cluster._session_reference_start, node, leader)
+  if not ok then return remuda.fail(tostring(job), 1) end
+  pending_team_reference[member] = job
+  local reply = remuda.pending({ timeout = 20 })
+  local function poll()
+    local reference, why = cluster._session_reference_poll(job)
+    if not reference and not why then
+      return remuda.after(0.1, poll)
+    end
+    if pending_team_reference[member] ~= job then
+      return reply:resolve(1, "", "Team reference request superseded.\n")
+    end
+    pending_team_reference[member] = nil
+    if not reference then return reply:resolve(1, "", tostring(why) .. "\n") end
+    if not live_team_member(member, agent, instance) then
+      return reply:resolve(1, "", "Team member was replaced while checking the leader.\n")
+    end
+    local saved, save_error = record_remote_leader(agent, instance, reference)
+    if not saved then return reply:resolve(1, "", save_error .. "\n") end
+    return reply:resolve(0, "Recorded cross-node team reference for " .. member .. "\n", "")
+  end
+  remuda.after(0.1, poll)
+  return reply
 end
 
 function remuda._butler_sessions()
