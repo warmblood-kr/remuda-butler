@@ -530,12 +530,12 @@ local TEAM_CLI_SPEC = {
   verbs = {
     link = {
       about = "Record the live leader shown for a local Butler member. Mail, approvals and lifecycle keep their current parent.",
-      args = { { name = "MEMBER" }, { name = "LEADER", help = "LEADER@NODE" } },
+      args = { { name = "MEMBER", help = "Local Butler member" }, { name = "LEADER", help = "LEADER@NODE" } },
       next = "remuda butler team link --help",
     },
     clear = {
       about = "Clear the cross-node leader displayed for a local Butler member",
-      args = { { name = "MEMBER" } },
+      args = { { name = "MEMBER", help = "Local Butler member" } },
       next = "remuda butler team clear --help",
     },
   },
