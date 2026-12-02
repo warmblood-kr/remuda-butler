@@ -48,7 +48,7 @@ local RUNTIME_HELPERS = {
   "_butler_notice_after", "_butler_notice_clock", "_butler_notice_human_idle",
   "_butler_schedule_env", "_butler_telemetry_for", "_butler_agent_startup",
   "_butler_operator_mail", "_butler_paired_inbox", "_butler_operator_inbox", "_butler_peer_inbox",
-  "_butler_peer_outbox",
+  "_butler_peer_outbox", "_butler_group_mail",
 }
 
 local function restore_entries(target, snapshot)
@@ -1268,6 +1268,7 @@ an uncertain outcome requires inspection before a new request.
       { id = "inbox", order = 60, verb = "inbox", usage = "  remuda butler inbox [name]",
         run = function(_, args, caller) return host._butler_command_run("inbox", args, caller) end },
       { id = "reply", order = 70, verb = "reply", usage = "  remuda butler reply <message-id> <message...> | - | --file PATH\n"
+          .. "  remuda butler reply --all <message-id> <message...>\n"
           .. "  remuda butler reply <message-id> --attach PATH [caption...]",
         run = function(_, args, caller) return host._butler_command_run("reply", args, caller) end },
       { id = "forward", order = 80, verb = "forward", usage = "  remuda butler forward <message-id> <member> [note...]",

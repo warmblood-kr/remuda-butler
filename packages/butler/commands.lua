@@ -1019,6 +1019,7 @@ local REPLY_CLI_SPEC = {
       options = {
         { long = "file", value = "PATH", help = "Read reply text from a file" },
         { long = "attach", value = "PATH", help = "Attach a file to the Matrix thread" },
+        { long = "all", help = "Reply to the local group's sender, To and CC recipients" },
       },
       args = { { name = "MESSAGE_ID", help = "Message to reply to" },
         { name = "BODY", help = "Reply text or attachment caption", multiple = true, required = false } },
@@ -1028,6 +1029,7 @@ local REPLY_CLI_SPEC = {
 }
 command(70, "reply", "  remuda butler reply <message-id> <message...> | -\n"
   .. "  remuda butler reply --file PATH <message-id>\n"
+  .. "  remuda butler reply --all <message-id> <message...>\n"
   .. "  remuda butler reply --attach PATH <message-id> [caption...]", function(args, caller)
   local report = cli_parser(REPLY_CLI_SPEC, args)
   if report.kind == "help" then return report.text end
@@ -1040,6 +1042,7 @@ command(70, "reply", "  remuda butler reply <message-id> <message...> | -\n"
   local words = { report.values.MESSAGE_ID }
   for _, word in ipairs(body_values or {}) do words[#words + 1] = word end
   local message_id = report.values.MESSAGE_ID
+  if report.values.all and report.values.attach then return remuda.fail("reply --all cannot attach a Matrix file", 2) end
   if #words < 2 and not report.values.file and not report.values.attach then return nil end
   if report.values.attach then
     local caption = {}
@@ -1068,6 +1071,10 @@ command(70, "reply", "  remuda butler reply <message-id> <message...> | -\n"
   end
   return cli_result(function()
     local identity = current_agent(caller)
+    if report.values.all then
+      if identity then return remuda._butler_group_mail.cli_reply_all(message_id, body) end
+      return "queued " .. remuda._butler_operator_mail({kind="reply_all", message_id=message_id, text=body}).message_id
+    end
     local operator_inbox = remuda._butler_operator_inbox
     if not identity and operator_inbox and operator_inbox.enabled() then
       local sent = operator_inbox.cli_reply(message_id, body)

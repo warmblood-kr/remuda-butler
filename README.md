@@ -55,6 +55,8 @@ with `remuda butler inbox` or `remuda butler inbox MESSAGE_ID`. Replies from a
 registered session use the existing `remuda butler reply MESSAGE_ID TEXT`.
 To start a new conversation with the local user, a registered session can use
 `remuda butler send-to-user --subject TEXT MESSAGE`.
+In a local group conversation, `remuda butler reply --all MESSAGE_ID MESSAGE`
+addresses the sender and the To and CC participants, excluding the caller.
 The daemon determines the caller. The configured value identifies where mail
 is stored and can be omitted to keep the existing operator behavior.
 

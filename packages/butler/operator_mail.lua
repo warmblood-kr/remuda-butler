@@ -49,7 +49,9 @@ local function selected_member(request)
   if not agent or not config.principal.enforcing(agent) or not config.principal.live(agent) then
     error("the selected session is not the current registered Butler instance", 0)
   end
-  return config.identity.mail_address(principal.alias)
+  local address = config.identity.mail_address(principal.alias)
+  address.session, address.instance_id = agent.session_name, agent.instance_id
+  return address
 end
 
 local function body(value)
@@ -93,12 +95,23 @@ local function send(from, to, text, subject, request)
   return message
 end
 
-local function projection(row)
+local function projection(row, owner)
   local message = remuda.json.decode(row.envelope)
+  local recipients
+  if message.mail_version == 3 then
+    recipients = remuda.json.array({})
+    for _, address in ipairs(message.to) do recipients[#recipients + 1] = {role="to", address=address} end
+    for _, address in ipairs(message.cc) do recipients[#recipients + 1] = {role="cc", address=address} end
+    if owner == message.from.id then
+      local status, err = config.mail.recipient_states(row.message_id, recipients)
+      if not status then error("cannot read recipient states: " .. tostring(err), 0) end
+      for _, recipient in ipairs(recipients) do recipient.is_read = status[recipient.address.id] end
+    end
+  end
   return {message_id = row.message_id, thread_id = (message.references or {})[1] or row.message_id,
     in_reply_to = message.in_reply_to, receipt_of = message.receipt_of, from = message.from,
     to = message.to[1], subject = message.subject, created_at = message.created_at,
-    text = row.body, is_read = row.is_read == 1}
+    text = row.body, is_read = row.is_read == 1, recipients=recipients, forward_of=message.forward_of}
 end
 
 local function find(owner_id, id)
@@ -109,7 +122,7 @@ local function find(owner_id, id)
 end
 
 local function open(owner_id, id)
-  local message = projection(find(owner_id, id))
+  local message = projection(find(owner_id, id), owner_id)
   if not message.is_read then
     local ok, err = config.mail.operator_read(owner_id, id)
     if not ok then error("cannot mark the operator message read: " .. tostring(err), 0) end
@@ -175,7 +188,7 @@ local function dispatch(request, from)
     end
     return {message_id = reply(from, parent, text, pending)}
   end
-  error("unknown operator mail request", 0)
+  return remuda._butler_group_mail.run(from, request)
 end
 
 function M.run(request)
@@ -189,7 +202,8 @@ local function paired_inbox(request, mailbox_id)
   end
   local from = configured_owner()
   if mailbox_id ~= from.id then error("the paired inbox mailbox is not configured here", 0) end
-  if type(request) == "table" and (request.kind == "send" or request.kind == "reply")
+  if type(request) == "table" and (request.kind == "send" or request.kind == "reply"
+      or request.kind == "send_many" or request.kind == "reply_all" or request.kind == "forward")
       and request.request_id == nil then
     error("paired inbox writes require a request ID", 0)
   end
@@ -206,15 +220,19 @@ function M.cli_send(member, text)
   return "queued " .. message.id .. " for " .. agent.alias
 end
 
-function M.cli_send_to_user(text, subject)
+local function member_sender()
   local principal = config.principal.resolve(core_caller())
   local agent = principal.tag == "member" and config.bus.agents[principal.alias]
   if not agent or not config.principal.enforcing(agent) or not config.principal.live(agent) then
-    error("send-to-user requires a current registered Butler session", 0)
+    error("mail delivery requires a current registered Butler session", 0)
   end
   local sender = config.identity.mail_address(principal.alias)
   sender.session, sender.instance_id = agent.session_name, agent.instance_id
-  local item = send(sender, configured_owner(), body(text), checked_subject(subject))
+  return sender
+end
+
+function M.cli_send_to_user(text, subject)
+  local item = send(member_sender(), configured_owner(), body(text), checked_subject(subject))
   return "queued " .. item.id .. " for operator"
 end
 
@@ -241,4 +259,6 @@ end
 remuda._butler_operator_mail = M.run
 remuda._butler_paired_inbox = paired_inbox
 M.configured_owner = configured_owner
+M.selected_member = selected_member
+M.member_sender = member_sender
 remuda._butler_operator_inbox = M

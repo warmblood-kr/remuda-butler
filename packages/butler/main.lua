@@ -500,7 +500,10 @@ remuda.exec("butler/inbox_db")
 remuda.exec("butler/inbox_sqlite_simple")
 local simple_module = remuda._butler_simple_inbox_module
 local simple = remuda._butler_simple_inbox
-if simple then simple = { db = simple.db, store = simple_module } end
+if simple then
+  simple_module.prepare_logical(simple.db)
+  simple = { db = simple.db, store = simple_module }
+end
 -- Metadata checks avoid io.open's descriptor: closing one could drop a lock
 -- this process holds on the same file.
 local function path_present(path)
@@ -757,6 +760,11 @@ remuda._butler_peer_inbox_config = {
   notify = remuda._butler_cluster_mail_config.notify,
 }
 remuda.exec("butler/peer_inbox")
+remuda._butler_group_mail_config = {
+  principal = caller_principal, identity = identity, mail = mail,
+  operator = remuda._butler_operator_inbox, notify = remuda._butler_cluster_mail_config.notify,
+}
+remuda.exec("butler/group_mail")
 remuda._butler_read_receipts_config = {
   simple = simple,
   mail = mail,

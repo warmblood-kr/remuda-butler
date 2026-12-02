@@ -237,9 +237,9 @@ local function load_message(disk, id)
   if not object_file then return nil end
   local content = object_file:read("*a")
   object_file:close()
-  if envelope:find('"peer_thread":2', 1, true) then
+  if envelope:find('"peer_thread":2', 1, true) or envelope:find('"mail_version":3', 1, true) then
     local ok, decoded = pcall(remuda.json.decode, envelope)
-    if not ok or type(decoded) ~= "table" or decoded.peer_thread ~= 2 or decoded.id ~= id
+    if not ok or type(decoded) ~= "table" or (decoded.peer_thread ~= 2 and decoded.mail_version ~= 3) or decoded.id ~= id
         or type(decoded.body) ~= "table" or decoded.body.object_id ~= object_id then return nil end
     bus.messages[id] = decoded
     bus.objects[object_id] = { id = object_id, content = content, bytes = #content,
@@ -1030,6 +1030,21 @@ local function operator_message(name, id)
   return simple.store.operator_message(simple.db, file_component(name), id)
 end
 
+local function recipient_states(id, recipients)
+  local simple = assert(config.simple)
+  local keys, ids = {}, {}
+  for _, recipient in ipairs(recipients) do
+    local value = recipient.address.id
+    local key = file_component(value)
+    keys[#keys + 1], ids[key] = key, value
+  end
+  local rows, err = simple.store.delivery_states(simple.db, id, keys)
+  if not rows then return nil, err end
+  local result = {}
+  for _, row in ipairs(rows) do result[ids[row.recipient]] = row.is_read == 1 end
+  return result
+end
+
 local operator_requests_ready = false
 local function operator_request(name, id)
   local simple = assert(config.simple)
@@ -1065,6 +1080,47 @@ local function stage_peer_outbox(from, to, wire, references, node, payload, requ
     wire.text, delivery, node, payload, request)
 end
 
+local function queue_logical(from, recipients, text, fields, request)
+  local simple = assert(config.simple)
+  local disk = paths(from.id)
+  if not disk then return nil, "logical mail storage is unavailable" end
+  local id = message_id()
+  local object = {id="object-" .. id, content=text, bytes=#text, content_type="text/plain; charset=utf-8"}
+  local to, cc, delivered_to = remuda.json.array({}), remuda.json.array({}), {}
+  local function add_delivery(recipient, role, read)
+    delivered_to[#delivered_to + 1] = {recipient=file_component(recipient), read=read,
+      metadata=remuda.json.encode({message_id=id, role=role})}
+  end
+  add_delivery(from.id, "sent", 1)
+  for _, recipient in ipairs(recipients) do
+    local list = recipient.role == "cc" and cc or to
+    list[#list + 1] = address(recipient.address)
+    load_inbox(recipient.address.id)
+    add_delivery(recipient.address.id, recipient.role, 0)
+  end
+  local envelope = {id=id, mail_version=3, from=address(from), to=to, cc=cc, subject=fields.subject,
+    created_at=os.date("!%Y-%m-%dT%H:%M:%SZ"), in_reply_to=fields.in_reply_to,
+    references=fields.references, forward_of=fields.forward_of, content_type=object.content_type,
+    body={object_id=object.id, bytes=object.bytes, content_type=object.content_type}}
+  local json = remuda.json.encode(envelope)
+  local prepared, err = prepare_storage()
+  if prepared then prepared, err = write_atomic(disk.objects .. object.id, text, true) end
+  if prepared then prepared, err = write_atomic(disk.messages .. id .. ".json", json, true) end
+  if not prepared then return nil, err end
+  local wrote, why = simple.store.deliver_logical(simple.db, file_component(from.id),
+    id, json, text, delivered_to, request)
+  if not wrote then return nil, why end
+  bus.messages[id], bus.objects[object.id] = envelope, object
+  mark_delivered(from.id, id)
+  for _, recipient in ipairs(recipients) do
+    local target = recipient.address.id
+    local unread = mailbox(target)
+    unread[#unread + 1] = id
+    mark_delivered(target, id)
+  end
+  return envelope
+end
+
 local function operator_read(name, id)
   local simple = assert(config.simple)
   local wrote, err = simple.store.mark_read(simple.db, file_component(name), id, false)
@@ -1081,6 +1137,8 @@ remuda._butler_mail = { mailbox = mailbox, queue = queue, reply = reply, forward
   operator_page = operator_page, operator_message = operator_message, operator_read = operator_read,
   operator_request = operator_request,
   peer_delivery = peer_delivery, stage_peer_outbox = stage_peer_outbox,
+  queue_logical = queue_logical,
+  recipient_states = recipient_states,
   queue_peer = function(from, to, request, references, peer)
     return queue(from, to, request.text, request.subject, request.in_reply_to, references, nil, nil,
       { id = request.id, created_at = request.created_at, peer = peer })

@@ -44,6 +44,18 @@ local function insert_legacy(db, root, recipient, line, read, json)
     VALUES (?, ?, ?, ?, ?, ?, ?)]], {recipient, id, envelope, body, line, note or "", read[id] and 1 or 0})
 end
 
+-- New multi-recipient messages share one immutable payload. Existing rows
+-- continue to carry their payload inline, so historic mail needs no backfill.
+function M.prepare_logical(db)
+  checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS simple_messages (
+    message_id TEXT PRIMARY KEY, envelope TEXT NOT NULL, body TEXT NOT NULL)]])
+  checked(db, 'exec', [[CREATE VIEW IF NOT EXISTS readable_inbox AS
+    SELECT i.seq, i.recipient, i.message_id,
+      COALESCE(m.envelope, i.envelope) AS envelope, COALESCE(m.body, i.body) AS body,
+      i.delivery, i.note, i.is_read
+    FROM simple_inbox i LEFT JOIN simple_messages m ON m.message_id = i.message_id]])
+end
+
 -- The inbox directory uses hex-encoded recipient names. Import all logs once;
 -- the SQLite transaction commits both the data and the completion marker.
 function M.import(db, root, filenames, json)
@@ -55,6 +67,7 @@ function M.import(db, root, filenames, json)
       delivery TEXT NOT NULL, note TEXT, is_read INTEGER NOT NULL DEFAULT 0,
       UNIQUE(recipient, message_id))]])
     checked(db, 'exec', 'CREATE TABLE IF NOT EXISTS simple_inbox_meta (key TEXT PRIMARY KEY)')
+    M.prepare_logical(db)
     local done = checked(db, 'query', "SELECT key FROM simple_inbox_meta WHERE key = 'imported'")
     if #done == 0 then
       for _, filename in ipairs(filenames) do
@@ -79,7 +92,7 @@ function M.import(db, root, filenames, json)
 end
 
 function M.unread(db, recipient)
-  return db:query('SELECT message_id, envelope, body, delivery, note FROM simple_inbox WHERE recipient = ? AND is_read = 0 ORDER BY seq', {recipient})
+  return db:query('SELECT message_id, envelope, body, delivery, note FROM readable_inbox WHERE recipient = ? AND is_read = 0 ORDER BY seq', {recipient})
 end
 
 function M.deliver(db, recipient, id, envelope, body, delivery, note, sender_copy)
@@ -107,7 +120,7 @@ function M.operator_request(db, owner, request_id)
   -- Body bytes are already in the committed sent copy; keep only the other
   -- request fields in the ledger to compare every caller-supplied field.
   local rows, err = db:query([[SELECT requests.metadata, requests.message_id, sent.body
-    FROM operator_requests AS requests LEFT JOIN simple_inbox AS sent
+    FROM operator_requests AS requests LEFT JOIN readable_inbox AS sent
       ON sent.recipient = requests.owner AND sent.message_id = requests.message_id
     WHERE requests.owner = ? AND requests.request_id = ?]], {owner, request_id})
   if not rows then return nil, err end
@@ -139,6 +152,18 @@ end
 local function record_operator_request(db, sender, id, request)
   checked(db, 'exec', [[INSERT INTO operator_requests (owner, request_id, metadata, message_id)
     VALUES (?, ?, ?, ?)]], {sender, request.id, request.metadata, id})
+end
+
+function M.deliver_logical(db, sender, id, envelope, body, deliveries, request)
+  return transaction(db, function()
+    checked(db, 'exec', 'INSERT INTO simple_messages (message_id, envelope, body) VALUES (?, ?, ?)',
+      {id, envelope, body})
+    for _, delivery in ipairs(deliveries) do
+      checked(db, 'exec', [[INSERT INTO simple_inbox (recipient, message_id, envelope, body, delivery, is_read)
+        VALUES (?, ?, '', '', ?, ?)]], {delivery.recipient, id, delivery.metadata, delivery.read})
+    end
+    if request then record_operator_request(db, sender, id, request) end
+  end)
 end
 
 function M.deliver_operator_request(db, recipient, id, envelope, body, delivery, sender, request)
@@ -215,7 +240,7 @@ function M.deliver_peer(db, recipient, id, envelope, body, delivery, peer)
 end
 
 function M.operator_page(db, operator, peer, after, limit, thread)
-  local sql = [[SELECT seq, message_id, envelope, body, is_read FROM simple_inbox
+  local sql = [[SELECT seq, message_id, envelope, body, is_read FROM readable_inbox
     WHERE recipient = ? AND seq > ?]]
   local params = {operator, after}
   if type(peer) == 'table' then
@@ -227,8 +252,9 @@ function M.operator_page(db, operator, peer, after, limit, thread)
       peer.host, peer.session, peer.instance_id}
   elseif peer then
     sql = sql .. [[ AND (json_extract(envelope, '$.from.id') = ?
-      OR json_extract(envelope, '$.to[0].id') = ?)]]
-    params[#params + 1], params[#params + 2] = peer, peer
+      OR EXISTS (SELECT 1 FROM json_each(envelope, '$.to') AS addr WHERE json_extract(addr.value, '$.id') = ?)
+      OR EXISTS (SELECT 1 FROM json_each(envelope, '$.cc') AS addr WHERE json_extract(addr.value, '$.id') = ?))]]
+    params[#params + 1], params[#params + 2], params[#params + 3] = peer, peer, peer
   end
   if thread then
     sql = sql .. [[ AND COALESCE(json_extract(envelope, '$.references[0]'), message_id) = ?]]
@@ -239,10 +265,19 @@ function M.operator_page(db, operator, peer, after, limit, thread)
 end
 
 function M.operator_message(db, operator, id)
-  local rows, err = db:query([[SELECT message_id, envelope, body, is_read FROM simple_inbox
+  local rows, err = db:query([[SELECT message_id, envelope, body, is_read FROM readable_inbox
     WHERE recipient = ? AND message_id = ?]], {operator, id})
   if not rows then return nil, err end
   return rows[1]
+end
+
+function M.delivery_states(db, id, recipients)
+  local sql = 'SELECT recipient, is_read FROM simple_inbox WHERE message_id = ? AND recipient IN ('
+  local params, placeholders = {id}, {}
+  for _, recipient in ipairs(recipients) do
+    params[#params + 1], placeholders[#placeholders + 1] = recipient, '?'
+  end
+  return db:query(sql .. table.concat(placeholders, ',') .. ')', params)
 end
 
 -- The caller owns the transaction: a caller that reads messages opens one
@@ -304,7 +339,7 @@ function M.pending_local_intent_details(db, recipient)
       i.read_at AS read_at, i.receipt_id AS receipt_id, i.receipt_body AS receipt_body,
       s.envelope AS envelope
     FROM read_receipt_intents i
-    LEFT JOIN simple_inbox s
+    LEFT JOIN readable_inbox s
       ON s.recipient = i.recipient AND s.message_id = i.message_id
     WHERE i.recipient = ? AND i.status = 'pending'
     ORDER BY (i.deferred_at IS NOT NULL),
@@ -318,7 +353,7 @@ function M.pending_intent_details(db, recipient)
       i.matrix_state AS matrix_state, i.matrix_txn_id AS matrix_txn_id,
       i.matrix_event_id AS matrix_event_id, s.envelope AS envelope
     FROM read_receipt_intents i
-    LEFT JOIN simple_inbox s
+    LEFT JOIN readable_inbox s
       ON s.recipient = i.recipient AND s.message_id = i.message_id
     WHERE i.recipient = ? AND i.status = 'pending'
     ORDER BY (i.deferred_at IS NOT NULL),

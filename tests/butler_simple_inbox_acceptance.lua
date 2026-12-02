@@ -233,6 +233,56 @@ local function peer_outbox_cases()
   cluster._peer_inbox_start,cluster._peer_inbox_poll=start,poll
   cluster._peer_inbox_validate=preflight
 end
+
+local function group_mail_cases()
+  local run=remuda._butler_operator_mail
+  local marker=os.getenv('XDG_DATA_HOME')..'/group-mail.json'
+  if phase==2 then
+    local f=assert(io.open(marker,'rb'));local saved=remuda.json.decode(f:read('*a'));f:close()
+    local page=run({kind='archive',thread_id=saved.root,member_id=saved.cc})
+    assert(#page.messages==2 and page.messages[2].in_reply_to==saved.root,'group archive lost To/CC thread')
+    local projected=run({kind='open',message_id=saved.forward})
+    assert(projected.forward_of==saved.root and projected.thread_id==saved.forward,'forward relationship lost')
+    return
+  end
+  remuda.butler.project_home(os.getenv('XDG_DATA_HOME')..'/group-workspace')
+  remuda._butler_agent_builders.codex=function() return {'sleep','60'} end
+  remuda._butler_launch('codex','group-cc')
+  local a,b=remuda._butler_bus.agents.butler,remuda._butler_bus.agents['group-cc']
+  assert(a.instance_id and b.instance_id,'group fixture needs two exact registrations')
+  local recipients=remuda.json.array({
+    {role='to',session=a.session_name,instance_id=a.instance_id},
+    {role='cc',session=b.session_name,instance_id=b.instance_id},
+  })
+  local send={kind='send_many',request_id='group-proof',recipients=recipients,text='Group original',subject='Group test'}
+  local root=run(send).message_id
+  assert(run(send).message_id==root,'same group request staged twice')
+  assert(#assert(db:query('SELECT body FROM simple_messages WHERE message_id=?',{root}))==1)
+  assert(#assert(db:query('SELECT recipient FROM simple_inbox WHERE message_id=?',{root}))==3)
+  assert(mail.is_unread(a.id,root) and mail.is_unread(b.id,root))
+  local original=mail.inbox(a.id,{only=root})
+  assert(original:find('Group original',1,true) and not mail.is_unread(a.id,root) and mail.is_unread(b.id,root),
+    'one To recipient read changed CC state')
+  local states=run({kind='open',message_id=root}).recipients
+  assert(states[1].is_read==true and states[2].is_read==false,'sender saw incorrect recipient states')
+  local reply=run({kind='reply_all',message_id=root,text='Group answer'}).message_id
+  local page=run({kind='archive',thread_id=root,member_id=b.id})
+  assert(page.messages[1].recipients[1].role=='to' and page.messages[1].recipients[2].role=='cc')
+  assert(page.messages[2].message_id==reply and page.messages[2].in_reply_to==root)
+  local forwarded=run({kind='forward',message_id=root,recipients={recipients[2]},text='Handoff'}).message_id
+  local opened=run({kind='open',message_id=forwarded})
+  assert(opened.thread_id==forwarded and opened.forward_of==root and opened.text=='Handoff\n\nGroup original')
+  assert(#opened.recipients==1 and opened.recipients[1].address.id==b.id)
+  assert(db:exec([[CREATE TEMP TRIGGER drop_cc_delivery BEFORE INSERT ON simple_inbox
+    WHEN json_extract(NEW.delivery,'$.role')='cc' BEGIN SELECT RAISE(ABORT,'failed CC'); END]],{}))
+  send.request_id,send.text='failed-group','Group rollback'
+  local ok,why=pcall(run,send)
+  assert(not ok and tostring(why):find('failed CC',1,true),'expected failed CC transaction')
+  assert(#assert(db:query('SELECT message_id FROM simple_messages WHERE body=?',{send.text}))==0,
+    'failed recipient left a partial group message')
+  assert(db:exec('DROP TRIGGER drop_cc_delivery',{}))
+  local f=assert(io.open(marker,'wb'));f:write(remuda.json.encode({root=root,cc=b.id,forward=forwarded}));f:close()
+end
 if phase==1 then
   assert(mail.unread('aa')==1,'legacy unread missing before restart')
   local sent,err=mail.queue(sender,recipient,'new before restart')
@@ -249,6 +299,7 @@ if phase==1 then
   operator_request_cases()
   peer_thread_cases()
   peer_outbox_cases()
+  group_mail_cases()
 elseif phase==2 then
   local f=assert(io.open(os.getenv('XDG_DATA_HOME')..'/sent-id','rb'))
   local id=f:read('*a');f:close()
@@ -276,6 +327,7 @@ elseif phase==2 then
   operator_request_cases()
   peer_thread_cases()
   peer_outbox_cases()
+  group_mail_cases()
 elseif phase==3 then
   assert(mail.unread('aa')==0,'read state did not survive second process restart')
   assert(mail.inbox('aa')=='inbox empty','read messages returned again')
