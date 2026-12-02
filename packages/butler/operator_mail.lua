@@ -108,7 +108,12 @@ function M.run(request)
   elseif request.kind == "send" then
     return {message_id = send(from, selected_member(request), request.text, request.subject).id}
   elseif request.kind == "reply" then
-    return {message_id = reply(from, projection(find(from.id, request.message_id)), request.text)}
+    local agent = selected_member(request)
+    local parent = projection(find(from.id, request.message_id))
+    if parent.from.host ~= "local" or parent.from.id ~= agent.id then
+      error("the selected session did not send this message", 0)
+    end
+    return {message_id = reply(from, parent, request.text)}
   end
   error("unknown operator mail request", 0)
 end
