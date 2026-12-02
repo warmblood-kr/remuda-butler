@@ -158,6 +158,76 @@ local function peer_thread_cases()
   assert(db:exec('DROP TRIGGER stop_peer_delivery',{}))
   assert(receive(send,peer_a).message_id==send.id and notices==2,'retry must reuse prepared files and notify once')
 end
+
+local function peer_outbox_cases()
+  -- Swap only the native transport. The FIFO, commit, retry, and reopen are real.
+  local cluster=remuda.cluster
+  local start,poll=cluster._peer_inbox_start,cluster._peer_inbox_poll
+  local preflight=cluster._peer_inbox_validate
+  local outbox=remuda._butler_peer_outbox
+  local marker=os.getenv('XDG_DATA_HOME')..'/outbox-replay.json'
+  local expected,wire,calls=nil,nil,0
+  local validated={}
+  if phase==2 then
+    local saved=assert(io.open(marker,'rb'));expected=remuda.json.decode(saved:read('*a'));saved:close()
+    assert(db:exec('UPDATE peer_inbox_outbox SET next_attempt=0',{}))
+  end
+  cluster._peer_inbox_validate=function(payload)
+    local message=remuda.json.decode(payload)
+    if message.text=='Frame limit proof' then error('too large for peer frame',0) end
+    validated[message.id]=payload
+    return true
+  end
+  cluster._peer_inbox_start=function(node,payload)
+    local message=remuda.json.decode(payload)
+    assert(#assert(db:query('SELECT message_id FROM simple_inbox WHERE message_id=?',{message.id}))==1,
+      'transport saw an uncommitted local sent row')
+    if expected then assert(expected.id==message.id and expected.payload==payload and expected.node==node,
+      'restarted transport changed the message envelope') end
+    if not expected then assert(validated[message.id]==payload,'transport diverged from native preflight') end
+    wire=payload;calls=calls+1
+    return 1
+  end
+  cluster._peer_inbox_poll=function()
+    if phase==1 then return nil,'first acknowledgement dropped' end
+    return remuda.json.encode({message_id=expected.id,recipient_id='01ARZ3NDEKTSV4RRFFQ69G5FAA'})
+  end
+  local node='SHA256:'..('C'):rep(43)
+  local request={kind='send',request_id='peer-outbox-proof',session='butler',instance_id='remote-instance',
+    node=node,text='Durable peer request',subject='Round trip'}
+  local run=remuda._butler_operator_mail
+  if phase==1 then
+    local result=run(request)
+    assert(result.delivery=='queued' and calls==0,'queued result must precede network submission')
+    assert(run(request).message_id==result.message_id,'request replay did not reuse the local sent ID')
+    request.request_id,request.text='oversize-outbox-proof','Frame limit proof'
+    local valid,why=pcall(run,request)
+    assert(not valid and tostring(why):find('too large for peer frame',1,true))
+    assert(#assert(db:query('SELECT message_id FROM simple_inbox WHERE body=?',{request.text}))==0)
+    assert(db:exec([[CREATE TEMP TRIGGER stop_outbox BEFORE INSERT ON peer_inbox_outbox
+      BEGIN SELECT RAISE(ABORT,'outbox insert failed'); END]],{}))
+    request.request_id,request.text='failed-outbox-proof','Rollback outbox proof'
+    local ok,err=pcall(run,request)
+    assert(not ok and tostring(err):find('outbox insert failed',1,true))
+    assert(#assert(db:query('SELECT message_id FROM simple_inbox WHERE body=?',{request.text}))==0)
+    assert(#assert(db:query('SELECT message_id FROM operator_requests WHERE request_id=?',{request.request_id}))==0)
+    assert(db:exec('DROP TRIGGER stop_outbox',{}))
+    outbox.tick();outbox.tick()
+    assert(calls==1 and outbox.status(result.message_id)=='queued','lost ACK must keep one stable pending send')
+    local file=assert(io.open(marker,'wb'))
+    file:write(remuda.json.encode({id=result.message_id,node=node,payload=wire}));file:close()
+  else
+    outbox.tick();outbox.tick()
+    local result=run(request)
+    assert(calls==1 and result.message_id==expected.id and result.delivery=='accepted')
+    local page=run({kind='list',node=node,session=request.session,instance_id=request.instance_id})
+    assert(#page.messages==1 and page.messages[1].message_id==expected.id,'peer sent message missing')
+    local unrelated=run({kind='list',node=node,session=request.session,instance_id='replacement'})
+    assert(#unrelated.messages==0,'replacement session inherited the prior conversation')
+  end
+  cluster._peer_inbox_start,cluster._peer_inbox_poll=start,poll
+  cluster._peer_inbox_validate=preflight
+end
 if phase==1 then
   assert(mail.unread('aa')==1,'legacy unread missing before restart')
   local sent,err=mail.queue(sender,recipient,'new before restart')
@@ -173,6 +243,7 @@ if phase==1 then
   assert(#legacy_intent==0,'already-read legacy message got a receipt intent')
   operator_request_cases()
   peer_thread_cases()
+  peer_outbox_cases()
 elseif phase==2 then
   local f=assert(io.open(os.getenv('XDG_DATA_HOME')..'/sent-id','rb'))
   local id=f:read('*a');f:close()
@@ -199,6 +270,7 @@ elseif phase==2 then
   assert(#intents==3,'a later new read should add exactly one intent')
   operator_request_cases()
   peer_thread_cases()
+  peer_outbox_cases()
 elseif phase==3 then
   assert(mail.unread('aa')==0,'read state did not survive second process restart')
   assert(mail.inbox('aa')=='inbox empty','read messages returned again')

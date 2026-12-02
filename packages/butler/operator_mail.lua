@@ -73,8 +73,9 @@ local function existing_request(from, request, text, subject, parent)
   selection(request)
   -- The receiver executes the lookup and subsequent write on its single Lua
   -- image lane. The original result remains valid after the target exits.
-  local metadata = remuda.json.encode(remuda.json.array({1, request.kind, request.session, request.instance_id,
-    subject or "", parent or ""}))
+  local fields = {1, request.kind, request.session, request.instance_id, subject or "", parent or ""}
+  if request.node then fields[1], fields[7] = 2, request.node end
+  local metadata = remuda.json.encode(remuda.json.array(fields))
   local row, err = config.mail.operator_request(from.id, id)
   if err then error("cannot read operator mail request: " .. tostring(err), 0) end
   if not row then return {id = id, metadata = metadata} end
@@ -134,10 +135,10 @@ end
 local function dispatch(request, from)
   if type(request) ~= "table" then error("expected an operator mail request", 0) end
   if request.kind == "list" then
-    local agent = selected_member(request)
+    local target = request.node and remuda._butler_peer_outbox.target(request) or selected_member(request).id
     local after = math.tointeger(request.after_seq or 0)
     if not after or after < 0 then error("invalid message cursor", 0) end
-    local rows, err = config.mail.operator_page(from.id, agent.id, after, PAGE_SIZE + 1)
+    local rows, err = config.mail.operator_page(from.id, target, after, PAGE_SIZE + 1)
     if not rows then error("cannot list the operator inbox: " .. tostring(err), 0) end
     local messages = {}
     for i = 1, math.min(#rows, PAGE_SIZE) do messages[#messages + 1] = projection(rows[i]) end
@@ -146,10 +147,16 @@ local function dispatch(request, from)
     return open(from.id, request.message_id)
   elseif request.kind == "send" then
     local text, subject = body(request.text), checked_subject(request.subject)
+    local remote = request.node and remuda._butler_peer_outbox.target(request)
     local pending, existing = existing_request(from, request, text, subject or "Message from " .. from.alias)
+    if remote then
+      local id = existing or remuda._butler_peer_outbox.send(from, remote, text, subject, pending)
+      return {message_id = id, delivery = remuda._butler_peer_outbox.status(id)}
+    end
     if existing then return {message_id = existing} end
     return {message_id = send(from, selected_member(request), text, subject, pending).id}
   elseif request.kind == "reply" then
+    if request.node then error("peer workspace replies must come from the recipient session", 0) end
     local text, id = body(request.text), message_id(request.message_id)
     local pending, existing = existing_request(from, request, text, nil, id)
     if existing then return {message_id = existing} end

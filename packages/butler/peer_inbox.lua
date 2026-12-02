@@ -2,6 +2,10 @@
 -- aliases and receipt delivery stay on the separate cluster_mail path.
 local config = assert(remuda._butler_peer_inbox_config)
 local core_caller = assert(config.principal.core_caller)
+local outbox = {}
+local running = {}
+local outbox_ready = false
+local MAX_JOBS = 8
 
 local function id(value)
   return config.identity.is_ulid(value) and value:match("^[0-7]") ~= nil
@@ -9,6 +13,21 @@ end
 
 local function label(value)
   return type(value) == "string" and value ~= "" and #value <= 256 and not value:find("%c")
+end
+
+local function fingerprint(value)
+  return type(value) == "string" and #value <= 120 and value:match("^SHA256:[A-Za-z0-9+/=_-]+$")
+end
+
+local function outbox_store()
+  local simple = config.simple
+  if not simple then error("threaded peer mail requires SQLite", 0) end
+  if not outbox_ready then
+    local ok, err = simple.store.prepare_peer_outbox(simple.db)
+    if not ok then error("cannot prepare peer outbox: " .. tostring(err), 0) end
+    outbox_ready = true
+  end
+  return simple.store, simple.db
 end
 
 local function fields(value, allowed)
@@ -22,8 +41,7 @@ local ENVELOPE = {version=true, kind=true, id=true, created_at=true, subject=tru
 local ADDRESS = {kind=true, id=true, session=true, instance_id=true}
 
 local function validate(message, source)
-  if type(source) ~= "string" or #source > 120 or not source:match("^SHA256:[A-Za-z0-9+/=_-]+$")
-      or not fields(message, ENVELOPE) or message.version ~= 2 or not id(message.id)
+  if not fingerprint(source) or not fields(message, ENVELOPE) or message.version ~= 2 or not id(message.id)
       or not id(message.thread_id) or type(message.created_at) ~= "string"
       or not message.created_at:match("^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%dZ$")
       or type(message.subject) ~= "string" or message.subject == "" or #message.subject > 512
@@ -69,6 +87,15 @@ local function reply_target(message, source)
       and sent.instance_id == message.from.instance_id and (sent.id == "" or sent.id == message.from.id)) then
     error("peer inbox reply has no authorized sent parent", 0)
   end
+  if sent.id == "" then
+    local store, db = outbox_store()
+    local outcome, why = store.peer_outbox_outcome(db, parent.id)
+    if why then error("cannot read peer outbox outcome: " .. tostring(why), 0) end
+    if not outcome or outcome.node ~= source or not outcome.recipient_id then
+      error("peer inbox reply parent delivery is unconfirmed", 0)
+    end
+    if outcome.recipient_id ~= message.from.id then error("peer inbox reply has no authorized sent parent", 0) end
+  end
   local references, seen = {}, {}
   for _, prior in ipairs(parent.references or {}) do
     if id(prior) and prior ~= parent.id and not seen[prior] then
@@ -111,4 +138,116 @@ local function receive(message, source)
   return {message_id=committed.id, recipient_id=recipient.id}
 end
 
+local function transport()
+  local cluster = remuda.cluster
+  if cluster and type(cluster._peer_inbox_start) == "function" and type(cluster._peer_inbox_poll) == "function" then
+    return cluster
+  end
+end
+
+local function stage(sender, recipient, message, references, node, request)
+  validate(message, node)
+  local cluster = transport()
+  if not cluster then error("threaded peer mail requires an upgraded Remuda core", 0) end
+  local payload = remuda.json.encode(message)
+  if type(cluster._peer_inbox_validate) == "function" then cluster._peer_inbox_validate(payload) end
+  outbox_store()
+  local ok, err = config.mail.stage_peer_outbox(sender, recipient, message, references, node, payload, request)
+  if not ok then error("cannot queue threaded peer mail: " .. tostring(err), 0) end
+  return message.id
+end
+
+function outbox.target(request)
+  if not fingerprint(request.node) or not label(request.session) or not label(request.instance_id) then
+    error("select an exact peer session", 0)
+  end
+  return {host="cluster:" .. request.node, session=request.session, instance_id=request.instance_id, id=""}
+end
+
+function outbox.send(sender, target, text, subject, request)
+  local message_id = config.mail.new_message_id()
+  local wire = {version=2, kind="send", id=message_id, thread_id=message_id, text=text,
+    subject=subject or "Message from " .. sender.alias, created_at=os.date("!%Y-%m-%dT%H:%M:%SZ"),
+    from={kind="operator", id=sender.id, session=sender.session},
+    to={kind="session", session=target.session, instance_id=target.instance_id}}
+  return stage(sender, target, wire, nil, target.host:sub(9), request)
+end
+
+function outbox.reply(sender, message_id, text)
+  local agent = config.bus.agents[sender.alias]
+  if not agent or agent.id ~= sender.id or not config.principal.enforcing(agent) or not config.principal.live(agent) then
+    error("threaded peer reply requires the registered session that received this message", 0)
+  end
+  local row, err = config.mail.operator_message(sender.id, message_id)
+  if err then error("cannot read the peer inbox parent: " .. tostring(err), 0) end
+  local parent = row and remuda.json.decode(row.envelope)
+  local recipient = parent and parent.from
+  local target = parent and parent.to and parent.to[1]
+  local node = recipient and recipient.host:match("^cluster:(.+)$")
+  if not (parent and parent.peer_thread == 2 and parent.id == message_id and parent.in_reply_to == nil
+      and recipient and recipient.kind == "operator" and fingerprint(node)
+      and target and target.id == sender.id and target.session == agent.session_name
+      and target.instance_id == agent.instance_id) then
+    error("threaded peer reply requires a mail delivered to this exact session", 0)
+  end
+  local subject = parent.subject
+  if #subject <= 508 and not subject:match("^Re: ") then subject = "Re: " .. subject end
+  sender.session, sender.instance_id = agent.session_name, agent.instance_id
+  local wire = {version=2, kind="reply", id=config.mail.new_message_id(),
+    thread_id=parent.id, in_reply_to=parent.id, text=text, subject=subject, created_at=os.date("!%Y-%m-%dT%H:%M:%SZ"),
+    from={kind="session", id=sender.id, session=sender.session, instance_id=sender.instance_id},
+    to={kind="operator", id=recipient.id}}
+  return {id=stage(sender, recipient, wire, {parent.id}, node), peer_reply=true}
+end
+
+function outbox.status(message_id)
+  local store, db = outbox_store()
+  local saved, err = store.peer_outbox_outcome(db, message_id)
+  if not saved then error("cannot read peer outbox status: " .. tostring(err), 0) end
+  return saved.recipient_id and "accepted" or "queued"
+end
+
+local function retry(store, db, job, now)
+  local delay = math.min(60, 2 ^ math.min(job.attempts, 6))
+  store.retry_peer_outbox(db, job.message_id, now + delay)
+end
+
+function outbox.tick()
+  local cluster = transport()
+  if not cluster or not config.simple then return end
+  local store, db = outbox_store()
+  local now, active = os.time(), 0
+  for message_id, job in pairs(running) do
+    local called, answer, err = pcall(cluster._peer_inbox_poll, job.handle)
+    if called and not answer and not err then
+      active = active + 1
+    else
+      running[message_id] = nil
+      local decoded, ack = pcall(remuda.json.decode, answer)
+      if called and decoded and type(ack) == "table" and ack.message_id == message_id and id(ack.recipient_id) then
+        store.accept_peer_outbox(db, message_id, ack.recipient_id)
+      else
+        retry(store, db, job, now)
+      end
+    end
+  end
+  if active >= MAX_JOBS then return end
+  local rows, err = store.due_peer_outbox(db, now, MAX_JOBS * 2)
+  if not rows then error("cannot read peer outbox: " .. tostring(err), 0) end
+  for _, job in ipairs(rows) do
+    if not running[job.message_id] then
+      local started, handle = pcall(cluster._peer_inbox_start, job.node, job.payload)
+      if started and type(handle) == "number" then
+        job.handle = handle
+        running[job.message_id] = job
+        active = active + 1
+        if active == MAX_JOBS then break end
+      else
+        retry(store, db, job, now)
+      end
+    end
+  end
+end
+
 remuda._butler_peer_inbox = receive
+remuda._butler_peer_outbox = outbox

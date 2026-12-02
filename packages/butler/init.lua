@@ -48,6 +48,7 @@ local RUNTIME_HELPERS = {
   "_butler_notice_after", "_butler_notice_clock", "_butler_notice_human_idle",
   "_butler_schedule_env", "_butler_telemetry_for", "_butler_agent_startup",
   "_butler_operator_mail", "_butler_paired_inbox", "_butler_operator_inbox", "_butler_peer_inbox",
+  "_butler_peer_outbox",
 }
 
 local function restore_entries(target, snapshot)
@@ -864,6 +865,9 @@ return {
     end },
     { name = "butler-read-receipts", every = 30, run = function()
       if booted and host._butler_read_receipts_tick then host._butler_read_receipts_tick() end
+    end },
+    { name = "butler-peer-outbox", every = 1, run = function()
+      if booted and host._butler_peer_outbox then host._butler_peer_outbox.tick() end
     end },
     { name = "butler-schedule", every = 30, run = function()
       if booted and host._butler_schedule_tick then host._butler_schedule_tick() end

@@ -114,13 +114,11 @@ function M.operator_request(db, owner, request_id)
   return rows[1]
 end
 
-local function deliver_recorded(db, recipient, id, envelope, body, delivery, sender, record)
+local function transaction(db, work)
   local begun, err = db:exec('BEGIN IMMEDIATE', {})
   if not begun then return nil, err end
   local ok, failure = pcall(function()
-    local wrote, why = M.deliver(db, recipient, id, envelope, body, delivery, nil, sender)
-    if not wrote then error(why, 0) end
-    record()
+    work()
     checked(db, 'exec', 'COMMIT')
   end)
   if not ok then
@@ -130,11 +128,66 @@ local function deliver_recorded(db, recipient, id, envelope, body, delivery, sen
   return true
 end
 
+local function deliver_recorded(db, recipient, id, envelope, body, delivery, sender, record)
+  return transaction(db, function()
+    local wrote, why = M.deliver(db, recipient, id, envelope, body, delivery, nil, sender)
+    if not wrote then error(why, 0) end
+    record()
+  end)
+end
+
+local function record_operator_request(db, sender, id, request)
+  checked(db, 'exec', [[INSERT INTO operator_requests (owner, request_id, metadata, message_id)
+    VALUES (?, ?, ?, ?)]], {sender, request.id, request.metadata, id})
+end
+
 function M.deliver_operator_request(db, recipient, id, envelope, body, delivery, sender, request)
   return deliver_recorded(db, recipient, id, envelope, body, delivery, sender, function()
-    checked(db, 'exec', [[INSERT INTO operator_requests (owner, request_id, metadata, message_id)
-      VALUES (?, ?, ?, ?)]], {sender, request.id, request.metadata, id})
+    record_operator_request(db, sender, id, request)
   end)
+end
+
+function M.prepare_peer_outbox(db)
+  return transaction(db, function()
+    checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS peer_inbox_outbox (
+      message_id TEXT PRIMARY KEY, sender TEXT NOT NULL, node TEXT NOT NULL, payload TEXT NOT NULL,
+      next_attempt INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, recipient_id TEXT,
+      FOREIGN KEY (sender, message_id) REFERENCES simple_inbox (recipient, message_id)
+    )]])
+    checked(db, 'exec', [[CREATE INDEX IF NOT EXISTS peer_inbox_outbox_due
+      ON peer_inbox_outbox (next_attempt) WHERE recipient_id IS NULL]])
+  end)
+end
+
+function M.stage_peer_outbox(db, sender, id, envelope, body, delivery, node, payload, request)
+  return transaction(db, function()
+    checked(db, 'exec', [[INSERT INTO simple_inbox (recipient, message_id, envelope, body, delivery, is_read)
+      VALUES (?, ?, ?, ?, ?, 1)]], {sender, id, envelope, body, delivery})
+    checked(db, 'exec', [[INSERT INTO peer_inbox_outbox (message_id, sender, node, payload)
+      VALUES (?, ?, ?, ?)]], {id, sender, node, payload})
+    if request then record_operator_request(db, sender, id, request) end
+  end)
+end
+
+function M.due_peer_outbox(db, now, limit)
+  return db:query([[SELECT message_id, node, payload, attempts FROM peer_inbox_outbox
+    WHERE recipient_id IS NULL AND next_attempt <= ? ORDER BY next_attempt, rowid LIMIT ?]], {now, limit})
+end
+
+function M.peer_outbox_outcome(db, id)
+  local rows, err = db:query('SELECT node, recipient_id FROM peer_inbox_outbox WHERE message_id = ?', {id})
+  if not rows then return nil, err end
+  return rows[1]
+end
+
+function M.accept_peer_outbox(db, id, recipient_id)
+  return db:exec([[UPDATE peer_inbox_outbox SET recipient_id = ?, payload = ''
+    WHERE message_id = ? AND recipient_id IS NULL]], {recipient_id, id})
+end
+
+function M.retry_peer_outbox(db, id, next_attempt)
+  return db:exec([[UPDATE peer_inbox_outbox SET next_attempt = ?, attempts = attempts + 1
+    WHERE message_id = ? AND recipient_id IS NULL]], {next_attempt, id})
 end
 
 function M.prepare_peer_deliveries(db)
@@ -165,7 +218,14 @@ function M.operator_page(db, operator, peer, after, limit)
   local sql = [[SELECT seq, message_id, envelope, body, is_read FROM simple_inbox
     WHERE recipient = ? AND seq > ?]]
   local params = {operator, after}
-  if peer then
+  if type(peer) == 'table' then
+    sql = sql .. [[ AND ((json_extract(envelope, '$.from.host') = ?
+      AND json_extract(envelope, '$.from.session') = ? AND json_extract(envelope, '$.from.instance_id') = ?)
+      OR (json_extract(envelope, '$.to[0].host') = ? AND json_extract(envelope, '$.to[0].session') = ?
+      AND json_extract(envelope, '$.to[0].instance_id') = ?))]]
+    params = {operator, after, peer.host, peer.session, peer.instance_id,
+      peer.host, peer.session, peer.instance_id}
+  elseif peer then
     sql = sql .. [[ AND (json_extract(envelope, '$.from.id') = ?
       OR json_extract(envelope, '$.to[0].id') = ?)]]
     params[#params + 1], params[#params + 2] = peer, peer

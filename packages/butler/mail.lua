@@ -725,7 +725,7 @@ end
 
 -- RFC 5322 §3.6.4: in_reply_to is the parent; references are the parent's (or
 -- its in_reply_to), then the parent. JWZ: repeats and self-references drop.
-local function reply(caller, parent_id, text, as_operator, deliver)
+local function reply(caller, parent_id, text, as_operator, deliver, deliver_peer)
   caller = address(caller)
   local allowed, why = may_resend(caller, parent_id, as_operator)
   if not allowed then return nil, why end
@@ -742,6 +742,7 @@ local function reply(caller, parent_id, text, as_operator, deliver)
   local peer = not matrix_parent and type(to.host) == "string"
     and to.host:match("^cluster:(SHA256:[A-Za-z0-9+/=_-]+)$")
   if peer then
+    if parent.peer_thread == 2 and deliver_peer then return deliver_peer(caller, parent_id, text), nil, to end
     return nil, "Reply to cluster mail with a new message.\nNext: remuda butler send "
       .. to.id .. "@" .. peer .. " TEXT"
   end
@@ -1052,6 +1053,18 @@ local function peer_delivery(source, id)
   return simple.store.peer_delivery(simple.db, source, id)
 end
 
+local function stage_peer_outbox(from, to, wire, references, node, payload, request)
+  local simple = assert(config.simple)
+  local object = {id="object-" .. wire.id, bytes=#wire.text, content_type="text/plain; charset=utf-8"}
+  local envelope = {id=wire.id, peer_thread=2, from=address(from), to={address(to)},
+    subject=wire.subject, created_at=wire.created_at, in_reply_to=wire.in_reply_to, references=references,
+    content_type=object.content_type}
+  local sender = file_component(from.id)
+  local delivery = '{"message_id":' .. config.json_quote(wire.id) .. '}'
+  return simple.store.stage_peer_outbox(simple.db, sender, wire.id, envelope_json(envelope, object),
+    wire.text, delivery, node, payload, request)
+end
+
 local function operator_read(name, id)
   local simple = assert(config.simple)
   local wrote, err = simple.store.mark_read(simple.db, file_component(name), id, false)
@@ -1067,7 +1080,7 @@ end
 remuda._butler_mail = { mailbox = mailbox, queue = queue, reply = reply, forward = forward, forward_delivery = deliver_forward, inbox = inbox, unread = unread, append = append,
   operator_page = operator_page, operator_message = operator_message, operator_read = operator_read,
   operator_request = operator_request,
-  peer_delivery = peer_delivery,
+  peer_delivery = peer_delivery, stage_peer_outbox = stage_peer_outbox,
   queue_peer = function(from, to, request, references, peer)
     return queue(from, to, request.text, request.subject, request.in_reply_to, references, nil, nil,
       { id = request.id, created_at = request.created_at, peer = peer })
