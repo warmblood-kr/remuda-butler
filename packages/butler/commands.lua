@@ -55,7 +55,7 @@ local USAGE_SECTIONS = {
       .. " (example: remuda butler --agent codex)\n"
       .. "  --headless    start without entering the Remuda TUI\n"
       .. "  An existing root keeps its kind." },
-  { id = "mail", title = "Mail", verbs = { "send", "send-to-leader", "inbox", "reply", "forward" } },
+  { id = "mail", title = "Mail", verbs = { "send", "send-to-leader", "send-to-user", "inbox", "inbox-ready", "reply", "forward" } },
   { id = "sessions", title = "Sessions and teams",
     verbs = { "sessions", "agents", "launch", "topic", "team", "close", "compact" } },
   { id = "approvals", title = "Approvals", verbs = { "approvals", "approve", "deny", "request-text-approval", "approve-text" } },
@@ -892,6 +892,10 @@ command(40, "send", '  remuda butler send <to> <message...> | <to> - | --file PA
   if not send_sender_matches_caller(from, caller) then
     return cli_result(function() error("cannot send with a different sender", 0) end)
   end
+  local operator_inbox = remuda._butler_operator_inbox
+  if from == OPERATOR and operator_inbox and operator_inbox.enabled() and not to:find("@", 1, true) then
+    return cli_result(function() return operator_inbox.cli_send(to, body) end)
+  end
   return cli_result(function() return remuda._butler_send(from, to, body) end)
 end)
 local SEND_TO_LEADER_CLI_SPEC = {
@@ -954,6 +958,56 @@ command(50, "send-to-leader", "  remuda butler send-to-leader [--done] <message.
     return remuda._butler_report(from, body, done or nil)
   end)
 end)
+local SEND_TO_USER_CLI_SPEC = { name = "remuda butler", verbs = {
+  ["send-to-user"] = {
+    about = "Send a new message from your registered session to this node's configured user inbox.",
+    options = { { long = "file", value = "PATH", help = "Read message text from a file" },
+      { long = "subject", value = "TEXT", help = "Start a conversation with this subject" } },
+    args = { { name = "BODY", help = "Message words, or - to read stdin", multiple = true, required = false } },
+    next = "remuda butler send-to-user --help",
+  },
+} }
+command(55, "send-to-user", "  remuda butler send-to-user [--subject TEXT] <message...> | - | --file PATH", function(args, caller)
+  local report = cli_parser(SEND_TO_USER_CLI_SPEC, args)
+  if report.kind == "help" then return report.text end
+  if not report.ok then return remuda.fail(report.text, report.code) end
+  local words = report.values.BODY
+  if type(words) == "string" then words = { words } end
+  words = words or {}
+  return cli_result(function()
+    if not current_agent(caller) then error("send-to-user requires a current registered Butler session", 0) end
+    local text
+    if report.values.file then
+      if #words ~= 0 then error("send-to-user --file takes no message words", 0) end
+      text = file_message(report.values.file, caller)
+    elseif words[1] == "-" then
+      if #words ~= 1 then error("stdin message form takes no extra arguments", 0) end
+      text = stdin_message(caller)
+    else
+      text = table.concat(words, " ")
+    end
+    return remuda._butler_operator_inbox.cli_send_to_user(text, report.values.subject)
+  end)
+end)
+local INBOX_READY_USAGE = "  remuda butler inbox-ready pull | confirm ATTEMPT -"
+command(59, "inbox-ready", INBOX_READY_USAGE, function(args, caller)
+  if args[2] == "--help" or args[2] == "-h" then
+    return INBOX_READY_USAGE .. "\nRegistered harnesses call pull only when ready to receive."
+      .. "\nPull prints JSON. A full or preview result includes text, message_id and attempt_id; empty has no message."
+      .. "\nFor a full result, consume the text and pass the same bytes on stdin to confirm."
+      .. "\nA preview stays unread; use remuda butler inbox MESSAGE_ID for the full message."
+  end
+  return cli_result(function()
+    local ready = assert(remuda._butler_inline_mail, "ready delivery is unavailable")
+    local result
+    if args[2] == "pull" and #args == 2 then result = ready.pull()
+    elseif args[2] == "confirm" and args[4] == "-" and #args == 4 then
+      result = ready.confirm(args[3], stdin_message(caller))
+    else error(INBOX_READY_USAGE, 0) end
+    return remuda.json.encode(result)
+  end)
+end)
+
 local INBOX_CLI_SPEC = { name = "remuda butler", verbs = { inbox = { about = "Read your Butler inbox or show one delivered message. Examples: remuda butler inbox; remuda butler inbox 01M...",
   args = { { name = "NAME", help = "Member name or delivered message ID", required = false } }, next = "remuda butler inbox [NAME]" } } }
 command(60, "inbox", "  remuda butler inbox [name]", function(args, caller)
@@ -967,6 +1021,11 @@ command(60, "inbox", "  remuda butler inbox [name]", function(args, caller)
   end
   local selector = report.values.NAME
   local caller_identity = current_agent(caller)
+  local operator_inbox = remuda._butler_operator_inbox
+  if not caller_identity and operator_inbox and operator_inbox.enabled()
+      and (not selector or remuda._butler_identity.is_ulid(selector) and mail.find_message(selector)) then
+    return cli_result(function() return operator_inbox.cli_inbox(selector) end)
+  end
   -- Only a ULID may reach a message lookup (it opens messages/<id>.json).
   -- An agent id is also a ULID and falls through to the name form.
   if remuda._butler_identity.is_ulid(selector) and mail.find_message(selector) then
@@ -1015,6 +1074,7 @@ local REPLY_CLI_SPEC = {
       options = {
         { long = "file", value = "PATH", help = "Read reply text from a file" },
         { long = "attach", value = "PATH", help = "Attach a file to the Matrix thread" },
+        { long = "all", help = "Reply to the local group's sender, To and CC recipients" },
       },
       args = { { name = "MESSAGE_ID", help = "Message to reply to" },
         { name = "BODY", help = "Reply text or attachment caption", multiple = true, required = false } },
@@ -1024,6 +1084,7 @@ local REPLY_CLI_SPEC = {
 }
 command(70, "reply", "  remuda butler reply <message-id> <message...> | -\n"
   .. "  remuda butler reply --file PATH <message-id>\n"
+  .. "  remuda butler reply --all <message-id> <message...>\n"
   .. "  remuda butler reply --attach PATH <message-id> [caption...]", function(args, caller)
   local report = cli_parser(REPLY_CLI_SPEC, args)
   if report.kind == "help" then return report.text end
@@ -1036,6 +1097,7 @@ command(70, "reply", "  remuda butler reply <message-id> <message...> | -\n"
   local words = { report.values.MESSAGE_ID }
   for _, word in ipairs(body_values or {}) do words[#words + 1] = word end
   local message_id = report.values.MESSAGE_ID
+  if report.values.all and report.values.attach then return remuda.fail("reply --all cannot attach a Matrix file", 2) end
   if #words < 2 and not report.values.file and not report.values.attach then return nil end
   if report.values.attach then
     local caption = {}
@@ -1062,7 +1124,19 @@ command(70, "reply", "  remuda butler reply <message-id> <message...> | -\n"
   else
     body = checked_message_body(table.concat(body_words, " "))
   end
-  return cli_result(function() return remuda._butler_reply(current_agent(caller) or OPERATOR, message_id, body) end)
+  return cli_result(function()
+    local identity = current_agent(caller)
+    if report.values.all then
+      if identity then return remuda._butler_group_mail.cli_reply_all(message_id, body) end
+      return "queued " .. remuda._butler_operator_mail({kind="reply_all", message_id=message_id, text=body}).message_id
+    end
+    local operator_inbox = remuda._butler_operator_inbox
+    if not identity and operator_inbox and operator_inbox.enabled() then
+      local sent = operator_inbox.cli_reply(message_id, body)
+      if sent then return sent end
+    end
+    return remuda._butler_reply(identity or OPERATOR, message_id, body)
+  end)
 end)
 local FORWARD_CLI_SPEC = {
   name = "remuda butler",

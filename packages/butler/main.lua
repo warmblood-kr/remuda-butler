@@ -500,6 +500,10 @@ remuda.exec("butler/inbox_db")
 remuda.exec("butler/inbox_sqlite_simple")
 local simple_module = remuda._butler_simple_inbox_module
 local simple = remuda._butler_simple_inbox
+if simple then
+  simple_module.prepare_logical(simple.db)
+  simple = { db = simple.db, store = simple_module }
+end
 -- Metadata checks avoid io.open's descriptor: closing one could drop a lock
 -- this process holds on the same file.
 local function path_present(path)
@@ -577,7 +581,8 @@ if not simple and mail_root then
   end
 end
 remuda._butler_mail_config = { bus = bus, root = mail_root, json_quote = json_quote,
-  inbox_db = remuda._butler_inbox_db, simple = simple }
+  inbox_db = remuda._butler_inbox_db, simple = simple,
+  operator_id = os.getenv("REMUDA_BUTLER_OPERATOR_MAILBOX_ID") }
 remuda.exec("butler/mail")
 if remuda._butler_inbox_db then
   local imported_ok, imported, import_why = pcall(remuda._butler_inbox_db.import_all)
@@ -645,6 +650,10 @@ end
 local function notify_mail_delivery(message, delivered, recipient_alias, what)
   local result = {}
   local recipient_ref = recipient_alias or (type(message.to) == "table" and message.to.alias or message.to)
+  local address = type(message.to) == "table" and message.to
+  if address and address.host == "local" and address.kind == "operator" and address.id then
+    recipient_ref = address.id
+  end
   local recipient_ok, _, recipient = pcall(mail_id, recipient_ref, false)
   result.recipient_live = recipient_ok
   if recipient_ok then
@@ -691,7 +700,7 @@ local function inbox_delivery(message)
     delivered, why = mail.forward_delivery(message)
   else
     delivered, why = queue_message(message.from, message.to, message.text, message.subject,
-      message.in_reply_to, message.references, message.matrix)
+      message.in_reply_to, message.references, message.matrix, nil, nil, message.operator_request)
   end
   if not delivered then
     message.delivery_error = why
@@ -716,11 +725,17 @@ local function deliver_message(message)
     delivered, why = mail.forward_delivery(message)
   else
     delivered, why = queue_message(message.from, message.to, message.text, message.subject,
-      message.in_reply_to, message.references, message.matrix)
+      message.in_reply_to, message.references, message.matrix, nil, nil, message.operator_request)
   end
   if not delivered then error(why or "no Butler channel installed (try remuda-butler-inbox)", 0) end
   return notify_mail_delivery(message, delivered)
 end
+remuda._butler_operator_mail_config = {
+  id = remuda._butler_mail_config.operator_id, principal = caller_principal,
+  identity = identity, bus = bus, simple = simple, mail = mail, deliver = deliver_message,
+  take_notice = take_delivery_notice_result,
+}
+remuda.exec("butler/operator_mail")
 -- Durable read-receipt delivery is a separate module: the A1 read path records
 -- intents, and this drains them through the local mailbox. The file-only
 -- fallback stays explicit: without SQLite intents there is nothing to drain.
@@ -739,6 +754,22 @@ remuda._butler_cluster_mail_config = {
   end,
 }
 remuda.exec("butler/cluster_mail")
+remuda._butler_peer_inbox_config = {
+  principal = caller_principal, bus = bus, identity = identity, mail = mail, simple = simple,
+  configured_owner = remuda._butler_operator_inbox.configured_owner,
+  notify = remuda._butler_cluster_mail_config.notify,
+}
+remuda.exec("butler/peer_inbox")
+remuda._butler_group_mail_config = {
+  principal = caller_principal, identity = identity, mail = mail,
+  operator = remuda._butler_operator_inbox, notify = remuda._butler_cluster_mail_config.notify,
+}
+remuda.exec("butler/group_mail")
+remuda._butler_group_peer_config = {
+  principal = caller_principal, identity = identity, mail = mail, simple = simple,
+  operator = remuda._butler_operator_inbox, notify = remuda._butler_cluster_mail_config.notify,
+}
+remuda.exec("butler/group_peer")
 remuda._butler_read_receipts_config = {
   simple = simple,
   mail = mail,
@@ -978,9 +1009,11 @@ local function notify_queued(message, alias, what)
 end
 function remuda._butler_reply(from, message_id, text)
   local sender = sender_address(from)
-  local message, err, recipient = mail.reply(sender, message_id, text, from == OPERATOR, deliver_message)
+  local message, err, recipient = mail.reply(sender, message_id, text, from == OPERATOR, deliver_message,
+    remuda._butler_peer_outbox.reply)
   if not message then error(err, 0) end
   if message.matrix_reply then return "queued Matrix reply " .. message.id .. " for " .. message.source_mail_id end
+  if message.peer_reply then return "queued " .. message.id .. " for peer delivery" end
   return notify_queued(message, recipient.alias, "(reply) from " .. sender.alias)
 end
 -- The Matrix room and event of a mail the caller holds, for `reply --attach`: the file goes
@@ -1150,6 +1183,9 @@ remuda.exec("butler/owner_refresh")
 remuda.exec("butler/owner_input")
 remuda.exec("butler/input_queue_cli")
 remuda._butler_dialog_tick = function() remuda.butler.dialogs.tick() end
+remuda._butler_inline_mail_config = { principal = caller_principal, bus = bus, mail = mail,
+  hash = remuda.butler.guard_approval.sha256, random = remuda.random_bytes }
+remuda.exec("butler/inline_mail")
 remuda.exec("butler/commands")
 
 remuda.tool{
