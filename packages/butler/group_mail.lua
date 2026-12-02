@@ -56,43 +56,47 @@ local function pinned_recipients(specs)
   end
   local pins = remuda.json.array({})
   for _, spec in ipairs(specs) do
-    if type(spec) ~= "table" or spec.node ~= nil or type(spec.session) ~= "string" or spec.session == ""
+    if type(spec) ~= "table" or type(spec.session) ~= "string" or spec.session == ""
         or type(spec.instance_id) ~= "string" or spec.instance_id == ""
+        or (spec.node ~= nil and type(spec.node) ~= "string")
         or (spec.role ~= "to" and spec.role ~= "cc") then error("select exact local To or CC recipients", 0) end
-    pins[#pins + 1] = remuda.json.array({spec.role, spec.session, spec.instance_id})
+    pins[#pins + 1] = remuda.json.array({spec.role, spec.session, spec.instance_id, spec.node})
   end
   return pins
 end
 
 local function add(recipient, role, sender, all, seen)
-  if recipient.id == sender.id then return end
-  local present = seen[recipient.id]
+  if recipient.host == "local" and recipient.id == sender.id then return end
+  local key = recipient.host == "local" and recipient.id
+    or recipient.host .. "\0" .. recipient.session .. "\0" .. (recipient.instance_id or "")
+  local present = seen[key]
   if present then
     if role == "to" then present.role = "to" end
     return
   end
   local entry = {address=recipient, role=role}
-  all[#all + 1], seen[recipient.id] = entry, entry
+  all[#all + 1], seen[key] = entry, entry
 end
 
 local function resolve_prior(address)
-  if address.host ~= "local" then error("reply-all requires local recipients", 0) end
+  if address.host:match("^cluster:") then return address end
   if address.kind == "operator" then
     local owner = operator.configured_owner()
     if owner.id ~= address.id then error("the original operator inbox is unavailable", 0) end
     return owner
   end
   local exact = operator.selected_member(address)
-  if exact.id ~= address.id then error("the original recipient instance is unavailable", 0) end
+  if address.id ~= "" and exact.id ~= address.id then error("the original recipient instance is unavailable", 0) end
   return exact
 end
 
-local function stage(sender, recipients, text, fields, record)
+local function stage(sender, recipients, text, fields, record, kind)
   if #recipients == 0 then error("no other recipients are available", 0) end
+  remuda._butler_group_peer.prepare(sender, recipients, text, fields, kind)
   local result, err = config.mail.queue_logical(sender, recipients, text, fields, record)
   if not result then error("cannot save group mail: " .. tostring(err), 0) end
   for _, recipient in ipairs(recipients) do
-    if recipient.address.kind ~= "operator" then pcall(config.notify, result, recipient.address) end
+    if recipient.deliver ~= false and recipient.address.kind ~= "operator" then pcall(config.notify, result, recipient.address) end
   end
   return {message_id=result.id}
 end
@@ -105,7 +109,7 @@ local function reply_all(sender, request)
   if existing then return {message_id=existing} end
   local recipients, seen = {}, {}
   local function include(address, role)
-    if address.id ~= sender.id then add(resolve_prior(address), role, sender, recipients, seen) end
+    add(resolve_prior(address), role, sender, recipients, seen)
   end
   include(original.from, "to")
   for _, recipient in ipairs(original.to) do include(recipient, "to") end
@@ -114,7 +118,7 @@ local function reply_all(sender, request)
   for _, parent in ipairs(original.references or {}) do references[#references + 1] = parent end
   references[#references + 1] = original.id
   return stage(sender, recipients, text, {subject=thread_subject("Re: ", original.subject),
-    in_reply_to=original.id, references=references}, record)
+    in_reply_to=original.id, references=references}, record, "reply_all")
 end
 
 local function compose(sender, request)
@@ -134,9 +138,9 @@ local function compose(sender, request)
   if existing then return {message_id=existing} end
   local recipients, seen = {}, {}
   for _, spec in ipairs(request.recipients) do
-    add(operator.selected_member(spec), spec.role, sender, recipients, seen)
+    add(remuda._butler_group_peer.target(spec), spec.role, sender, recipients, seen)
   end
-  return stage(sender, recipients, text, {subject=subject, forward_of=forward_of}, record)
+  return stage(sender, recipients, text, {subject=subject, forward_of=forward_of}, record, request.kind)
 end
 
 function M.run(sender, request)

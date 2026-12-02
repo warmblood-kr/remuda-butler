@@ -54,6 +54,15 @@ function M.prepare_logical(db)
       COALESCE(m.envelope, i.envelope) AS envelope, COALESCE(m.body, i.body) AS body,
       i.delivery, i.note, i.is_read
     FROM simple_inbox i LEFT JOIN simple_messages m ON m.message_id = i.message_id]])
+  checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS peer_group_outbox (
+    message_id TEXT NOT NULL, node TEXT NOT NULL, payload TEXT NOT NULL, ack TEXT,
+    next_attempt INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (message_id, node), FOREIGN KEY (message_id) REFERENCES simple_messages(message_id))]])
+  checked(db, 'exec', [[CREATE INDEX IF NOT EXISTS peer_group_outbox_due
+    ON peer_group_outbox (next_attempt) WHERE ack IS NULL]])
+  checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS peer_group_receipts (
+    source TEXT NOT NULL, message_id TEXT NOT NULL, metadata TEXT NOT NULL, ack TEXT NOT NULL,
+    PRIMARY KEY (source, message_id), FOREIGN KEY (message_id) REFERENCES simple_messages(message_id))]])
 end
 
 -- The inbox directory uses hex-encoded recipient names. Import all logs once;
@@ -154,7 +163,7 @@ local function record_operator_request(db, sender, id, request)
     VALUES (?, ?, ?, ?)]], {sender, request.id, request.metadata, id})
 end
 
-function M.deliver_logical(db, sender, id, envelope, body, deliveries, request)
+function M.deliver_logical(db, sender, id, envelope, body, deliveries, request, group)
   return transaction(db, function()
     checked(db, 'exec', 'INSERT INTO simple_messages (message_id, envelope, body) VALUES (?, ?, ?)',
       {id, envelope, body})
@@ -163,7 +172,41 @@ function M.deliver_logical(db, sender, id, envelope, body, deliveries, request)
         VALUES (?, ?, '', '', ?, ?)]], {delivery.recipient, id, delivery.metadata, delivery.read})
     end
     if request then record_operator_request(db, sender, id, request) end
+    for _, job in ipairs(group.jobs or {}) do
+      checked(db, 'exec', 'INSERT INTO peer_group_outbox (message_id, node, payload) VALUES (?, ?, ?)',
+        {id, job.node, job.payload})
+    end
+    if group.receipt then
+      local receipt = group.receipt
+      checked(db, 'exec', [[INSERT INTO peer_group_receipts (source, message_id, metadata, ack)
+        VALUES (?, ?, ?, ?)]], {receipt.source, id, receipt.metadata, receipt.ack})
+    end
   end)
+end
+
+function M.peer_group_receipt(db, source, id)
+  local rows, err = db:query([[SELECT r.metadata, r.ack, m.body FROM peer_group_receipts r
+    JOIN simple_messages m ON r.message_id = m.message_id WHERE r.source = ? AND r.message_id = ?]], {source, id})
+  if not rows then return nil, err end
+  return rows[1]
+end
+
+function M.due_peer_groups(db, now, limit)
+  return db:query([[SELECT message_id, node, payload, attempts FROM peer_group_outbox
+    WHERE ack IS NULL AND next_attempt <= ? ORDER BY next_attempt, rowid LIMIT ?]], {now, limit})
+end
+
+function M.finish_peer_group(db, id, node, ack, next_attempt)
+  if ack then
+    return db:exec([[UPDATE peer_group_outbox SET ack = ?, payload = ''
+      WHERE message_id = ? AND node = ? AND ack IS NULL]], {ack, id, node})
+  end
+  return db:exec([[UPDATE peer_group_outbox SET next_attempt = ?, attempts = attempts + 1
+    WHERE message_id = ? AND node = ? AND ack IS NULL]], {next_attempt, id, node})
+end
+
+function M.peer_group_outcomes(db, id)
+  return db:query('SELECT node, ack FROM peer_group_outbox WHERE message_id = ?', {id})
 end
 
 function M.deliver_operator_request(db, recipient, id, envelope, body, delivery, sender, request)
@@ -246,9 +289,12 @@ function M.operator_page(db, operator, peer, after, limit, thread)
   if type(peer) == 'table' then
     sql = sql .. [[ AND ((json_extract(envelope, '$.from.host') = ?
       AND json_extract(envelope, '$.from.session') = ? AND json_extract(envelope, '$.from.instance_id') = ?)
-      OR (json_extract(envelope, '$.to[0].host') = ? AND json_extract(envelope, '$.to[0].session') = ?
-      AND json_extract(envelope, '$.to[0].instance_id') = ?))]]
+      OR EXISTS (SELECT 1 FROM json_each(envelope, '$.to') AS addr WHERE json_extract(addr.value, '$.host') = ?
+        AND json_extract(addr.value, '$.session') = ? AND json_extract(addr.value, '$.instance_id') = ?)
+      OR EXISTS (SELECT 1 FROM json_each(envelope, '$.cc') AS addr WHERE json_extract(addr.value, '$.host') = ?
+        AND json_extract(addr.value, '$.session') = ? AND json_extract(addr.value, '$.instance_id') = ?))]]
     params = {operator, after, peer.host, peer.session, peer.instance_id,
+      peer.host, peer.session, peer.instance_id,
       peer.host, peer.session, peer.instance_id}
   elseif peer then
     sql = sql .. [[ AND (json_extract(envelope, '$.from.id') = ?

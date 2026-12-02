@@ -108,6 +108,7 @@ local function reply_target(message, source)
 end
 
 local function receive(message, source)
+  if type(message) == "table" and message.version == 3 then return remuda._butler_group_peer.receive(message, source) end
   local caller = core_caller()
   if type(caller) ~= "table" or caller.kind ~= "peer_inbox" then
     error("threaded peer mail requires an authorized peer operation", 0)

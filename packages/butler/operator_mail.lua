@@ -105,7 +105,14 @@ local function projection(row, owner)
     if owner == message.from.id then
       local status, err = config.mail.recipient_states(row.message_id, recipients)
       if not status then error("cannot read recipient states: " .. tostring(err), 0) end
-      for _, recipient in ipairs(recipients) do recipient.is_read = status[recipient.address.id] end
+      local remote = remuda._butler_group_peer.delivery_states(row.message_id)
+      for _, recipient in ipairs(recipients) do
+        local address = recipient.address
+        local node = address.host:match("^cluster:(.+)$")
+        if node and remote[node] then
+          recipient.delivery = remote[node][address.session .. "\0" .. (address.instance_id or "")] or "queued"
+        else recipient.is_read = status[address.id] end
+      end
     end
   end
   return {message_id = row.message_id, thread_id = (message.references or {})[1] or row.message_id,

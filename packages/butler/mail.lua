@@ -972,7 +972,9 @@ local function inbox(name, opts)
           -- with the intent; a committed read reuses it forever.
           -- The legacy receipt route can only address registered members. A
           -- threaded peer mail may address the owner and uses a separate route.
-          local agent_receipt = receipt and bus.messages[id].peer_thread ~= 2
+          local delivered_message = bus.messages[id]
+          local remote_group = delivered_message.mail_version == 3 and delivered_message.from.host ~= "local"
+          local agent_receipt = receipt and delivered_message.peer_thread ~= 2 and not remote_group
           local receipt_id = agent_receipt and message_id() or nil
           wrote, err = config.simple.store.mark_read(config.simple.db, file_component(name), id, agent_receipt, receipt_id)
           if not wrote then break end
@@ -1034,10 +1036,13 @@ local function recipient_states(id, recipients)
   local simple = assert(config.simple)
   local keys, ids = {}, {}
   for _, recipient in ipairs(recipients) do
-    local value = recipient.address.id
-    local key = file_component(value)
-    keys[#keys + 1], ids[key] = key, value
+    if recipient.address.host == "local" and recipient.address.id ~= "" then
+      local value = recipient.address.id
+      local key = file_component(value)
+      keys[#keys + 1], ids[key] = key, value
+    end
   end
+  if #keys == 0 then return {} end
   local rows, err = simple.store.delivery_states(simple.db, id, keys)
   if not rows then return nil, err end
   local result = {}
@@ -1084,39 +1089,45 @@ local function queue_logical(from, recipients, text, fields, request)
   local simple = assert(config.simple)
   local disk = paths(from.id)
   if not disk then return nil, "logical mail storage is unavailable" end
-  local id = message_id()
+  local id = fields.id or message_id()
   local object = {id="object-" .. id, content=text, bytes=#text, content_type="text/plain; charset=utf-8"}
   local to, cc, delivered_to = remuda.json.array({}), remuda.json.array({}), {}
   local function add_delivery(recipient, role, read)
     delivered_to[#delivered_to + 1] = {recipient=file_component(recipient), read=read,
       metadata=remuda.json.encode({message_id=id, role=role})}
   end
-  add_delivery(from.id, "sent", 1)
+  if not fields.receipt then add_delivery(from.id, "sent", 1) end
   for _, recipient in ipairs(recipients) do
     local list = recipient.role == "cc" and cc or to
     list[#list + 1] = address(recipient.address)
-    load_inbox(recipient.address.id)
-    add_delivery(recipient.address.id, recipient.role, 0)
+    if recipient.deliver ~= false then
+      local target = recipient.mailbox_id or recipient.address.id
+      load_inbox(target)
+      add_delivery(target, recipient.role, 0)
+    end
   end
   local envelope = {id=id, mail_version=3, from=address(from), to=to, cc=cc, subject=fields.subject,
-    created_at=os.date("!%Y-%m-%dT%H:%M:%SZ"), in_reply_to=fields.in_reply_to,
+    created_at=fields.created_at or os.date("!%Y-%m-%dT%H:%M:%SZ"), in_reply_to=fields.in_reply_to,
     references=fields.references, forward_of=fields.forward_of, content_type=object.content_type,
     body={object_id=object.id, bytes=object.bytes, content_type=object.content_type}}
   local json = remuda.json.encode(envelope)
   local prepared, err = prepare_storage()
-  if prepared then prepared, err = write_atomic(disk.objects .. object.id, text, true) end
-  if prepared then prepared, err = write_atomic(disk.messages .. id .. ".json", json, true) end
+  local write = fields.receipt and write_same_or_new or function(path, content) return write_atomic(path, content, true) end
+  if prepared then prepared, err = write(disk.objects .. object.id, text) end
+  if prepared then prepared, err = write(disk.messages .. id .. ".json", json) end
   if not prepared then return nil, err end
   local wrote, why = simple.store.deliver_logical(simple.db, file_component(from.id),
-    id, json, text, delivered_to, request)
+    id, json, text, delivered_to, request, fields)
   if not wrote then return nil, why end
   bus.messages[id], bus.objects[object.id] = envelope, object
-  mark_delivered(from.id, id)
+  if not fields.receipt then mark_delivered(from.id, id) end
   for _, recipient in ipairs(recipients) do
-    local target = recipient.address.id
-    local unread = mailbox(target)
-    unread[#unread + 1] = id
-    mark_delivered(target, id)
+    if recipient.deliver ~= false then
+      local target = recipient.mailbox_id or recipient.address.id
+      local unread = mailbox(target)
+      unread[#unread + 1] = id
+      mark_delivered(target, id)
+    end
   end
   return envelope
 end
