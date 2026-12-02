@@ -114,14 +114,13 @@ function M.operator_request(db, owner, request_id)
   return rows[1]
 end
 
-function M.deliver_operator_request(db, recipient, id, envelope, body, delivery, sender, request)
+local function deliver_recorded(db, recipient, id, envelope, body, delivery, sender, record)
   local begun, err = db:exec('BEGIN IMMEDIATE', {})
   if not begun then return nil, err end
   local ok, failure = pcall(function()
     local wrote, why = M.deliver(db, recipient, id, envelope, body, delivery, nil, sender)
     if not wrote then error(why, 0) end
-    checked(db, 'exec', [[INSERT INTO operator_requests (owner, request_id, metadata, message_id)
-      VALUES (?, ?, ?, ?)]], {sender, request.id, request.metadata, id})
+    record()
     checked(db, 'exec', 'COMMIT')
   end)
   if not ok then
@@ -129,6 +128,37 @@ function M.deliver_operator_request(db, recipient, id, envelope, body, delivery,
     return nil, failure
   end
   return true
+end
+
+function M.deliver_operator_request(db, recipient, id, envelope, body, delivery, sender, request)
+  return deliver_recorded(db, recipient, id, envelope, body, delivery, sender, function()
+    checked(db, 'exec', [[INSERT INTO operator_requests (owner, request_id, metadata, message_id)
+      VALUES (?, ?, ?, ?)]], {sender, request.id, request.metadata, id})
+  end)
+end
+
+function M.prepare_peer_deliveries(db)
+  return db:exec([[CREATE TABLE IF NOT EXISTS peer_inbox_deliveries (
+    source TEXT NOT NULL, message_id TEXT NOT NULL, recipient TEXT NOT NULL,
+    recipient_id TEXT NOT NULL, metadata TEXT NOT NULL, PRIMARY KEY (source, message_id),
+    FOREIGN KEY (recipient, message_id) REFERENCES simple_inbox (recipient, message_id)
+  )]], {})
+end
+
+function M.peer_delivery(db, source, id)
+  local rows, err = db:query([[SELECT receipt.recipient_id, receipt.metadata, target.body
+    FROM peer_inbox_deliveries AS receipt LEFT JOIN simple_inbox AS target
+      ON target.recipient = receipt.recipient AND target.message_id = receipt.message_id
+    WHERE receipt.source = ? AND receipt.message_id = ?]], {source, id})
+  if not rows then return nil, err end
+  return rows[1]
+end
+
+function M.deliver_peer(db, recipient, id, envelope, body, delivery, peer)
+  return deliver_recorded(db, recipient, id, envelope, body, delivery, nil, function()
+    checked(db, 'exec', [[INSERT INTO peer_inbox_deliveries (source, message_id, recipient, recipient_id, metadata)
+      VALUES (?, ?, ?, ?, ?)]], {peer.source, id, recipient, peer.recipient_id, peer.metadata})
+  end)
 end
 
 function M.operator_page(db, operator, peer, after, limit)

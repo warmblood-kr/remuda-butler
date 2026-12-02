@@ -751,6 +751,12 @@ remuda._butler_cluster_mail_config = {
   end,
 }
 remuda.exec("butler/cluster_mail")
+remuda._butler_peer_inbox_config = {
+  principal = caller_principal, bus = bus, identity = identity, mail = mail,
+  configured_owner = remuda._butler_operator_inbox.configured_owner,
+  notify = remuda._butler_cluster_mail_config.notify,
+}
+remuda.exec("butler/peer_inbox")
 remuda._butler_read_receipts_config = {
   simple = simple,
   mail = mail,

@@ -213,4 +213,5 @@ end
 
 remuda._butler_operator_mail = M.run
 remuda._butler_paired_inbox = paired_inbox
+M.configured_owner = configured_owner
 remuda._butler_operator_inbox = M

@@ -65,6 +65,99 @@ local function operator_request_cases()
   assert(notices==3,'successful retry should notify once')
   remuda._butler_notify=notify
 end
+
+local function peer_thread_cases()
+  -- The source and caller context stand in for the later native listener.
+  -- The module, storage transaction and daemon restart are real.
+  local path=os.getenv('XDG_DATA_HOME')
+  local config=remuda._butler_peer_inbox_config
+  local notices=0
+  local stand_in=setmetatable({_butler_peer_inbox_config=setmetatable({
+    principal=setmetatable({core_caller=function() return {kind='peer_inbox'} end},
+      {__index=config.principal}),
+    notify=function() notices=notices+1 end,
+  },{__index=config})},{__index=remuda})
+  assert(loadfile(path..'/remuda/mods/butler/packages/butler/peer_inbox.lua','t',
+    setmetatable({remuda=stand_in},{__index=_ENV})))()
+  local receive=assert(rawget(stand_in,'_butler_peer_inbox'))
+  local marker=path..'/peer-replay.json'
+  if phase==2 then
+    local file=assert(io.open(marker,'rb'))
+    local records=remuda.json.decode(file:read('*a'));file:close()
+    for _,record in ipairs(records) do
+      assert(receive(record.message,record.source).recipient_id==record.recipient,'wrong persisted replay outcome')
+    end
+    local send=records[1].message
+    local stored=assert(mail.find_message(send.id))
+    assert(stored.peer_thread==2 and stored.to[1].instance_id==send.to.instance_id and stored.subject==send.subject)
+    assert(notices==0,'replay after restart must not notify twice')
+    return
+  end
+  local function rejects(reason,message,source,handler)
+    local ok,why=pcall(handler or receive,message,source)
+    assert(not ok and tostring(why):find(reason,1,true), tostring(why))
+  end
+  local peer_a,peer_b='SHA256:'..('A'):rep(43),'SHA256:'..('B'):rep(43)
+  local agent=assert(remuda._butler_bus.agents.butler)
+  local when=os.date('!%Y-%m-%dT%H:%M:%SZ')
+  local root_id=mail.new_message_id()
+  local send={version=2,kind='send',id=root_id,thread_id=root_id,created_at=when,subject='"peer" 제목',text='요청',
+    from={kind='operator',id='01ARZ3NDEKTSV4RRFFQ69G5FAV',session='operator'},
+    to={kind='session',session=agent.session_name,instance_id='stale'}}
+  rejects('authorized peer operation',send,peer_a,remuda._butler_peer_inbox)
+  rejects('current registered session',send,peer_a)
+  send.to.instance_id=agent.instance_id
+  assert(receive(send,peer_a).recipient_id==agent.id and receive(send,peer_a).message_id==root_id)
+  assert(notices==1,'new delivery should notify once')
+  local original=mail.inbox(agent.id,{reader_id=agent.id,only=root_id})
+  assert(original:find(send.text,1,true) and original:find(send.subject,1,true),'exact target did not read its mail')
+  assert(#assert(db:query('SELECT message_id FROM read_receipt_intents WHERE message_id=?',{root_id}))==0,
+    'threaded peer mail must not use the legacy receipt route')
+  send.text='changed'
+  rejects('different content',send,peer_a)
+  send.text='요청'
+
+  local owner=config.configured_owner()
+  local parent_id=mail.new_message_id()
+  local parent={id=parent_id,peer_thread=2,from=owner,to=remuda.json.array({{
+    host='cluster:'..peer_b,id=agent.id,session=agent.session_name,instance_id=agent.instance_id,
+  }})}
+  local owner_key=(owner.id:gsub('.',function(byte) return string.format('%02x',byte:byte()) end))
+  assert(db:exec([[INSERT INTO simple_inbox (recipient,message_id,envelope,body,delivery,is_read)
+    VALUES (?,?,?,?,?,1)]],{owner_key,parent_id,remuda.json.encode(parent),'sent','{"message_id":"'..parent_id..'"}'}))
+  local reply={version=2,kind='reply',id=mail.new_message_id(),thread_id=parent_id,in_reply_to=mail.new_message_id(),
+    created_at=when,subject='Re: "peer" 제목',text='회신',to={kind='operator',id=owner.id},
+    from={kind='session',id=agent.id,session=agent.session_name,instance_id=agent.instance_id}}
+  rejects('no authorized sent parent',reply,peer_b)
+  reply.in_reply_to=parent_id
+  rejects('no authorized sent parent',reply,peer_a)
+  reply.from.instance_id='stale'
+  rejects('no authorized sent parent',reply,peer_b)
+  reply.from.instance_id=agent.instance_id
+  reply.from.id=owner.id
+  rejects('no authorized sent parent',reply,peer_b)
+  reply.from.id=agent.id
+  reply.thread_id=mail.new_message_id()
+  rejects('thread does not match',reply,peer_b)
+  reply.thread_id=parent_id
+  assert(receive(reply,peer_b).recipient_id==owner.id and receive(reply,peer_b).message_id==reply.id)
+  local row=assert(mail.operator_message(owner.id,reply.id))
+  local received=remuda.json.decode(row.envelope)
+  assert(row.body=='회신' and received.in_reply_to==parent_id and received.references[1]==parent_id)
+  assert(received.from.host=='cluster:'..peer_b and notices==1)
+  local file=assert(io.open(marker,'wb'))
+  file:write(remuda.json.encode(remuda.json.array({
+    {message=send,source=peer_a,recipient=agent.id},{message=reply,source=peer_b,recipient=owner.id},
+  })));file:close()
+
+  send.id=mail.new_message_id();send.thread_id=send.id
+  assert(db:exec([[CREATE TEMP TRIGGER stop_peer_delivery BEFORE INSERT ON peer_inbox_deliveries
+    BEGIN SELECT RAISE(ABORT,'peer ledger failure'); END]],{}))
+  rejects('peer ledger failure',send,peer_a)
+  assert(#assert(db:query('SELECT message_id FROM simple_inbox WHERE message_id=?',{send.id}))==0 and notices==1)
+  assert(db:exec('DROP TRIGGER stop_peer_delivery',{}))
+  assert(receive(send,peer_a).message_id==send.id and notices==2,'retry must reuse prepared files and notify once')
+end
 if phase==1 then
   assert(mail.unread('aa')==1,'legacy unread missing before restart')
   local sent,err=mail.queue(sender,recipient,'new before restart')
@@ -79,6 +172,7 @@ if phase==1 then
   local legacy_intent=assert(db:query('SELECT message_id FROM read_receipt_intents WHERE recipient=? AND message_id=?',{'6161','B'}))
   assert(#legacy_intent==0,'already-read legacy message got a receipt intent')
   operator_request_cases()
+  peer_thread_cases()
 elseif phase==2 then
   local f=assert(io.open(os.getenv('XDG_DATA_HOME')..'/sent-id','rb'))
   local id=f:read('*a');f:close()
@@ -104,6 +198,7 @@ elseif phase==2 then
   intents=assert(db:query('SELECT message_id FROM read_receipt_intents WHERE recipient=?',{'6161'}))
   assert(#intents==3,'a later new read should add exactly one intent')
   operator_request_cases()
+  peer_thread_cases()
 elseif phase==3 then
   assert(mail.unread('aa')==0,'read state did not survive second process restart')
   assert(mail.inbox('aa')=='inbox empty','read messages returned again')

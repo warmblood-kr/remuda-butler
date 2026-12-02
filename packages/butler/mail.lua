@@ -149,6 +149,7 @@ end
 -- Optional RFC 5322 §3.6.4 / §3.6.2 fields; an envelope without them is a root.
 local function thread_json(message, address_json)
   local out = ""
+  if message.peer_thread == 2 then out = out .. ',"peer_thread":2' end
   if message.in_reply_to then out = out .. ',"in_reply_to":' .. config.json_quote(message.in_reply_to) end
   if message.references and #message.references > 0 then
     local quoted = {}
@@ -165,7 +166,8 @@ end
 local function address_json(item)
   return '{"host":' .. config.json_quote(item.host) .. ',"id":' .. config.json_quote(item.id)
     .. ',"alias":' .. config.json_quote(item.alias) .. ',"kind":' .. config.json_quote(item.kind)
-    .. ',"leader":' .. config.json_quote(item.leader) .. ',"session":' .. config.json_quote(item.session) .. '}'
+    .. ',"leader":' .. config.json_quote(item.leader) .. ',"session":' .. config.json_quote(item.session)
+    .. (item.instance_id and ',"instance_id":' .. config.json_quote(item.instance_id) or '') .. '}'
 end
 
 local function envelope_json(message, object)
@@ -235,6 +237,15 @@ local function load_message(disk, id)
   if not object_file then return nil end
   local content = object_file:read("*a")
   object_file:close()
+  if envelope:find('"peer_thread":2', 1, true) then
+    local ok, decoded = pcall(remuda.json.decode, envelope)
+    if not ok or type(decoded) ~= "table" or decoded.peer_thread ~= 2 or decoded.id ~= id
+        or type(decoded.body) ~= "table" or decoded.body.object_id ~= object_id then return nil end
+    bus.messages[id] = decoded
+    bus.objects[object_id] = { id = object_id, content = content, bytes = #content,
+      content_type = "text/plain; charset=utf-8" }
+    return decoded
+  end
   local from = envelope:match('"from":(%b{})') or "{}"
   local sender = from:match('"session":"([^"]+)"') or "unknown"
   local sender_alias = from:match('"alias":"([^"]+)"') or sender
@@ -513,10 +524,21 @@ local function queue_fail(err, code)
   return nil, err, nil, nil, code
 end
 
+local function write_same_or_new(path, contents)
+  local previous = read_text(path)
+  if previous == nil then return write_atomic(path, contents, true) end
+  if previous == contents then return true end
+  return nil, "peer message ID already has different content"
+end
+
 local function queue(from, to, text, subject, in_reply_to, references, matrix, receipt_of, stable, request)
   local stable_id = stable and stable.id
+  local peer = stable and stable.peer
   from, to = address(from), address(to)
   if to.id == "" then return queue_fail("recipient has no Butler ULID", "recipient") end
+  if peer and (not config.simple or not config.root) then
+    return queue_fail("peer thread delivery requires the SQLite inbox", "storage")
+  end
   local sent = config.simple and from.host == "local" and from.kind == "operator"
     and from.id ~= "" and from.id == config.operator_id and file_component(from.id) or nil
   if request and (not sent or not config.root or stable_id or from.id == to.id) then
@@ -548,6 +570,7 @@ local function queue(from, to, text, subject, in_reply_to, references, matrix, r
   local object = { id = object_id, content = body, bytes = #body,
     content_type = "text/plain; charset=utf-8", content_hash = nil }
   local message = { id = id, from = from, to = { to },
+    peer_thread = peer and 2 or nil,
     subject = subject or ("Message from " .. sender),
     created_at = stable and stable.created_at
       or (matrix and matrix.created_at or os.date("!%Y-%m-%dT%H:%M:%SZ")),
@@ -564,7 +587,7 @@ local function queue(from, to, text, subject, in_reply_to, references, matrix, r
     } or nil }
   -- A stable ID makes delivery idempotent across a retry or restart. An
   -- existing message at that ID is reused only after identity verification.
-  local existing = stable_id and (bus.messages[id]
+  local existing = stable_id and not peer and (bus.messages[id]
     or (config.root and load_message(paths(""), id))) or nil
   if existing then
     if not stable_receipt_matches(existing, receipt_of, from, to, message.subject, message.created_at) then
@@ -604,7 +627,11 @@ local function queue(from, to, text, subject, in_reply_to, references, matrix, r
     local ready, ready_err = prepare_storage()
     if not ready then diagnostic("error", "storage_prepare", id); return queue_fail("cannot prepare Butler mail storage: " .. tostring(ready_err), "storage") end
     if not existing then
-      if stable_id then
+      if peer then
+        local wrote, err = write_same_or_new(disk.objects .. object_id, body)
+        if wrote then wrote, err = write_same_or_new(disk.messages .. id .. ".json", envelope_json(message, object)) end
+        if not wrote then return queue_fail("cannot prepare peer mail: " .. tostring(err), "peer_conflict") end
+      elseif stable_id then
         -- A crash can leave one of the two files behind. Identical content is
         -- a safe retry; different content at the fixed ID is a collision.
         local prior_body = read_text(disk.objects .. object_id)
@@ -634,7 +661,10 @@ local function queue(from, to, text, subject, in_reply_to, references, matrix, r
     if config.simple then
       local store, db = config.simple.store, config.simple.db
       local row = '{"message_id":' .. config.json_quote(id) .. '}'
-      if request then
+      if peer then
+        wrote, err = store.deliver_peer(db, file_component(recipient_id),
+          id, envelope_json(message, object), body, row, peer)
+      elseif request then
         wrote, err = store.deliver_operator_request(db, file_component(recipient_id),
           id, envelope_json(message, object), body, row, sent, request)
       else
@@ -939,8 +969,11 @@ local function inbox(name, opts)
           -- The receipt's stable identity is a normal Butler ULID, generated
           -- here and committed with the intent. A rolled-back read discards it
           -- with the intent; a committed read reuses it forever.
-          local receipt_id = receipt and message_id() or nil
-          wrote, err = config.simple.store.mark_read(config.simple.db, file_component(name), id, receipt, receipt_id)
+          -- The legacy receipt route can only address registered members. A
+          -- threaded peer mail may address the owner and uses a separate route.
+          local agent_receipt = receipt and bus.messages[id].peer_thread ~= 2
+          local receipt_id = agent_receipt and message_id() or nil
+          wrote, err = config.simple.store.mark_read(config.simple.db, file_component(name), id, agent_receipt, receipt_id)
           if not wrote then break end
         end
         if wrote then wrote, err = config.simple.db:exec("COMMIT", {}) end
@@ -1007,6 +1040,18 @@ local function operator_request(name, id)
   return simple.store.operator_request(simple.db, file_component(name), id)
 end
 
+local peer_ready = false
+local function peer_delivery(source, id)
+  local simple = config.simple
+  if not simple then return nil, "peer thread delivery requires the SQLite inbox" end
+  if not peer_ready then
+    local ready, err = simple.store.prepare_peer_deliveries(simple.db)
+    if not ready then return nil, err end
+    peer_ready = true
+  end
+  return simple.store.peer_delivery(simple.db, source, id)
+end
+
 local function operator_read(name, id)
   local simple = assert(config.simple)
   local wrote, err = simple.store.mark_read(simple.db, file_component(name), id, false)
@@ -1022,6 +1067,11 @@ end
 remuda._butler_mail = { mailbox = mailbox, queue = queue, reply = reply, forward = forward, forward_delivery = deliver_forward, inbox = inbox, unread = unread, append = append,
   operator_page = operator_page, operator_message = operator_message, operator_read = operator_read,
   operator_request = operator_request,
+  peer_delivery = peer_delivery,
+  queue_peer = function(from, to, request, references, peer)
+    return queue(from, to, request.text, request.subject, request.in_reply_to, references, nil, nil,
+      { id = request.id, created_at = request.created_at, peer = peer })
+  end,
   -- Local, idempotent receipt delivery. The caller supplies a deterministic
   -- message ID and the original message ID stored as structured `receipt_of`.
   queue_cluster = function(from, to, text, receipt_of, stable_id, created_at)
