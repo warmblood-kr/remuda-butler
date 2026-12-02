@@ -16,7 +16,7 @@ local function operator_request_cases()
       assert(run(command.request).message_id==command.id, 'replay after restart lost its committed outcome')
     end
     local archive=run({kind='archive',thread_id=commands[1].id})
-    assert(#archive.messages==3,'archived thread should contain request and both replies')
+    assert(#archive.messages==4,'archived thread should contain request, follow-up, and both replies')
     for _,item in ipairs(archive.messages) do assert(item.thread_id==commands[1].id) end
     assert(#run({kind='archive',member_id='01ARZ3NDEKTSV4RRFFQ69G5FAA'}).messages==0,
       'an unrelated archive filter must not show this thread')
@@ -45,12 +45,20 @@ local function operator_request_cases()
   ok,err=pcall(run,send)
   assert(not ok and tostring(err):find('different content',1,true), 'changed subject should be refused')
   send.subject='Replay proof'
+  local followup={kind='reply',session=agent.session_name,instance_id=agent.instance_id,
+    message_id=id,text='Operator follow-up',request_id='followup-replay'}
+  local continued=run(followup).message_id
+  assert(run(followup).message_id==continued and notices==2,'follow-up replay duplicated a notice')
+  local thread=run({kind='archive',thread_id=id})
+  assert(#thread.messages==2 and thread.messages[2].in_reply_to==id
+    and thread.messages[2].message_id==continued,'sent follow-up created a separate thread')
+  assert(mail.is_unread(agent.id,continued),'the selected session did not receive the follow-up')
   local answer=remuda._butler_reply('butler',id,'Agent reply'):match('^queued (%S+)')
   local reply={kind='reply',session=agent.session_name,instance_id=agent.instance_id,
     message_id=answer,text='Operator reply',request_id='reply-replay'}
   local response=run(reply).message_id
-  assert(run(reply).message_id==response and notices==2, 'replayed reply duplicated a notice')
-  local commands=remuda.json.array({{request=send,id=id},{request=reply,id=response}})
+  assert(run(reply).message_id==response and notices==3, 'replayed reply duplicated a notice')
+  local commands=remuda.json.array({{request=send,id=id},{request=followup,id=continued},{request=reply,id=response}})
   local file=assert(io.open(path,'wb'));file:write(remuda.json.encode(commands));file:close()
 
   assert(db:exec([[CREATE TEMP TRIGGER stop_operator_request BEFORE INSERT ON operator_requests
@@ -58,7 +66,7 @@ local function operator_request_cases()
   send.request_id,send.text='failed-request','Rollback proof'
   local sent,why=pcall(run,send)
   assert(not sent and tostring(why):find('simulated ledger failure',1,true), 'must return a failed commit')
-  assert(notices==2,'failed commit added a notice')
+  assert(notices==3,'failed commit added a notice')
   assert(#assert(db:query('SELECT message_id FROM operator_requests WHERE request_id=?',{send.request_id}))==0)
   assert(#assert(db:query('SELECT message_id FROM simple_inbox WHERE body=?',{send.text}))==0,
     'failed ledger insert left a delivered message')
@@ -67,7 +75,7 @@ local function operator_request_cases()
   local rows=assert(db:query('SELECT message_id FROM simple_inbox WHERE body=?',{send.text}))
   assert(recovered and #rows==2 and rows[1].message_id==recovered and rows[2].message_id==recovered,
     'successful retry should commit one message and two mailbox rows')
-  assert(notices==3,'successful retry should notify once')
+  assert(notices==4,'successful retry should notify once')
   remuda._butler_notify=notify
 end
 
@@ -121,6 +129,24 @@ local function peer_thread_cases()
   send.text='changed'
   rejects('different content',send,peer_a)
   send.text='요청'
+  local continued={version=2,kind='reply',id=mail.new_message_id(),thread_id=root_id,in_reply_to=root_id,
+    created_at=when,subject='Re: "peer" 제목',text='Follow-up',from=send.from,
+    to={kind='session',id=agent.id,session=agent.session_name,instance_id=agent.instance_id}}
+  rejects('no authorized sent parent',continued,peer_b)
+  continued.from={kind='operator',id='01ARZ3NDEKTSV4RRFFQ69G5FAW',session='operator'}
+  rejects('no authorized sent parent',continued,peer_a)
+  continued.from=send.from
+  continued.to.instance_id='stale'
+  rejects('current registered session',continued,peer_a)
+  continued.to.instance_id=agent.instance_id
+  continued.thread_id=mail.new_message_id()
+  rejects('thread does not match',continued,peer_a)
+  continued.thread_id=root_id
+  assert(receive(continued,peer_a).message_id==continued.id)
+  assert(receive(continued,peer_a).recipient_id==agent.id and notices==2)
+  local followup=assert(mail.operator_message(agent.id,continued.id))
+  local envelope=remuda.json.decode(followup.envelope)
+  assert(envelope.in_reply_to==root_id and envelope.references[1]==root_id and followup.body==continued.text)
 
   local owner=config.configured_owner()
   local parent_id=mail.new_message_id()
@@ -149,19 +175,20 @@ local function peer_thread_cases()
   local row=assert(mail.operator_message(owner.id,reply.id))
   local received=remuda.json.decode(row.envelope)
   assert(row.body=='회신' and received.in_reply_to==parent_id and received.references[1]==parent_id)
-  assert(received.from.host=='cluster:'..peer_b and notices==1)
+  assert(received.from.host=='cluster:'..peer_b and notices==2)
   local file=assert(io.open(marker,'wb'))
   file:write(remuda.json.encode(remuda.json.array({
-    {message=send,source=peer_a,recipient=agent.id},{message=reply,source=peer_b,recipient=owner.id},
+    {message=send,source=peer_a,recipient=agent.id},{message=continued,source=peer_a,recipient=agent.id},
+    {message=reply,source=peer_b,recipient=owner.id},
   })));file:close()
 
   send.id=mail.new_message_id();send.thread_id=send.id
   assert(db:exec([[CREATE TEMP TRIGGER stop_peer_delivery BEFORE INSERT ON peer_inbox_deliveries
     BEGIN SELECT RAISE(ABORT,'peer ledger failure'); END]],{}))
   rejects('peer ledger failure',send,peer_a)
-  assert(#assert(db:query('SELECT message_id FROM simple_inbox WHERE message_id=?',{send.id}))==0 and notices==1)
+  assert(#assert(db:query('SELECT message_id FROM simple_inbox WHERE message_id=?',{send.id}))==0 and notices==2)
   assert(db:exec('DROP TRIGGER stop_peer_delivery',{}))
-  assert(receive(send,peer_a).message_id==send.id and notices==2,'retry must reuse prepared files and notify once')
+  assert(receive(send,peer_a).message_id==send.id and notices==3,'retry must reuse prepared files and notify once')
 end
 
 local function peer_outbox_cases()
@@ -205,6 +232,10 @@ local function peer_outbox_cases()
     local result=run(request)
     assert(result.delivery=='queued' and calls==0,'queued result must precede network submission')
     assert(run(request).message_id==result.message_id,'request replay did not reuse the local sent ID')
+    local before_ack={kind='reply',message_id=result.message_id,request_id='peer-followup-unconfirmed',
+      session=request.session,instance_id=request.instance_id,node=node,text='Wait for delivery'}
+    local accepted,refused=pcall(run,before_ack)
+    assert(not accepted and tostring(refused):find('still queued',1,true),tostring(refused))
     request.request_id,request.text='oversize-outbox-proof','Frame limit proof'
     local valid,why=pcall(run,request)
     assert(not valid and tostring(why):find('too large for peer frame',1,true))
@@ -229,6 +260,17 @@ local function peer_outbox_cases()
     assert(#page.messages==1 and page.messages[1].message_id==expected.id,'peer sent message missing')
     local unrelated=run({kind='list',node=node,session=request.session,instance_id='replacement'})
     assert(#unrelated.messages==0,'replacement session inherited the prior conversation')
+    local followup={kind='reply',message_id=result.message_id,request_id='peer-followup-proof',
+      session=request.session,instance_id='replacement',node=node,text='Continue this thread'}
+    local accepted,refused=pcall(run,followup)
+    assert(not accepted and tostring(refused):find('not sent directly',1,true),tostring(refused))
+    followup.instance_id=request.instance_id
+    local continued=run(followup)
+    assert(continued.delivery=='queued' and run(followup).message_id==continued.message_id)
+    local pending=assert(db:query('SELECT payload FROM peer_inbox_outbox WHERE message_id=?',{continued.message_id}))
+    local wire=remuda.json.decode(pending[1].payload)
+    assert(wire.kind=='reply' and wire.thread_id==result.message_id and wire.in_reply_to==result.message_id)
+    assert(wire.to.id=='01ARZ3NDEKTSV4RRFFQ69G5FAA' and wire.to.instance_id==request.instance_id)
   end
   cluster._peer_inbox_start,cluster._peer_inbox_poll=start,poll
   cluster._peer_inbox_validate=preflight
@@ -256,6 +298,14 @@ local function group_mail_cases()
   })
   local send={kind='send_many',request_id='group-proof',recipients=recipients,text='Group original',subject='Group test'}
   local root=run(send).message_id
+  local direct={kind='send',session=a.session_name,instance_id=a.instance_id,text='Original to one session'}
+  local function reject_other(parent, target)
+    local ok,err=pcall(run,{kind='reply',message_id=parent,session=target.session_name,
+      instance_id=target.instance_id,text='Follow-up cannot widen the audience'})
+    assert(not ok and tostring(err):find('not sent directly',1,true),tostring(err))
+  end
+  reject_other(run(direct).message_id,b)
+  reject_other(root,a)
   assert(run(send).message_id==root,'same group request staged twice')
   assert(#assert(db:query('SELECT body FROM simple_messages WHERE message_id=?',{root}))==1)
   assert(#assert(db:query('SELECT recipient FROM simple_inbox WHERE message_id=?',{root}))==3)

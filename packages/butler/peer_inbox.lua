@@ -88,6 +88,20 @@ local function references_for(parent)
   return references
 end
 
+local function same_session(address, target)
+  return address and address.host == target.host and address.id == target.id
+    and address.session == target.session and address.instance_id == target.instance_id
+end
+
+local function same_operator(address, host, operator_id)
+  return address and address.kind == "operator" and address.host == host and address.id == operator_id
+end
+
+local function direct_parent(parent, message_id)
+  return parent and parent.peer_thread == 2 and parent.id == message_id and not parent.receipt_of
+    and not parent.mail_version and parent.to and #parent.to == 1
+end
+
 local function reply_target(message, source)
   local owner = config.configured_owner()
   if message.to.id ~= owner.id then error("peer inbox reply has no authorized sent parent", 0) end
@@ -123,10 +137,10 @@ local function session_reply_target(message, source)
   local parent = row and remuda.json.decode(row.envelope)
   local to = parent and parent.to and parent.to[1]
   local from = parent and parent.from
-  if not (parent and parent.peer_thread == 2 and parent.id == message.in_reply_to
-      and from and from.host == "local" and from.id == recipient.id and from.session == recipient.session
-      and from.instance_id == recipient.instance_id and to and to.kind == "operator"
-      and to.host == "cluster:" .. source and to.id == message.from.id) then
+  local host = "cluster:" .. source
+  local sent = same_session(from, recipient) and same_operator(to, host, message.from.id)
+  local received = same_operator(from, host, message.from.id) and same_session(to, recipient)
+  if not (direct_parent(parent, message.in_reply_to) and (sent or received)) then
     error("peer inbox reply has no authorized sent parent", 0)
   end
   local references = references_for(parent)
@@ -208,17 +222,39 @@ local function reply_subject(parent)
   return subject
 end
 
+local function follow_up_recipient(parent, target)
+  local sent = parent.to[1]
+  if not (sent.host == target.host and sent.session == target.session
+      and sent.instance_id == target.instance_id) then
+    error("this message was not sent directly to the selected peer session", 0)
+  end
+  if id(sent.id) then return sent.id end
+  local store, db = outbox_store()
+  local outcome, err = store.peer_outbox_outcome(db, parent.id)
+  if err then error("cannot read the peer reply parent delivery: " .. tostring(err), 0) end
+  if not (outcome and "cluster:" .. outcome.node == target.host and id(outcome.recipient_id)) then
+    error("the original message is still queued for the selected peer session", 0)
+  end
+  return outcome.recipient_id
+end
+
 function outbox.operator_reply(sender, target, message_id, text, request)
   local row, err = config.mail.operator_message(sender.id, message_id)
   if err then error("cannot read the peer reply parent: " .. tostring(err), 0) end
   local parent = row and remuda.json.decode(row.envelope)
   local from = parent and parent.from
-  if not (parent and parent.peer_thread == 2 and parent.id == message_id and from and from.kind == "session"
-      and id(from.id) and from.host == target.host and from.session == target.session
-      and from.instance_id == target.instance_id) then
+  if not direct_parent(parent, message_id) then
     error("the selected peer session did not send this message", 0)
   end
-  target.id, target.kind = from.id, from.kind
+  if same_operator(from, "local", sender.id) then
+    target.id = follow_up_recipient(parent, target)
+  elseif from and from.kind == "session" and id(from.id) and from.host == target.host
+      and from.session == target.session and from.instance_id == target.instance_id then
+    target.id = from.id
+  else
+    error("the selected peer session did not send this message", 0)
+  end
+  target.kind = "session"
   local references = references_for(parent)
   local wire = {version=2, kind="reply", id=config.mail.new_message_id(), thread_id=references[1],
     in_reply_to=parent.id, text=text, subject=reply_subject(parent), created_at=os.date("!%Y-%m-%dT%H:%M:%SZ"),

@@ -92,9 +92,14 @@ local function existing_request(from, request, text, subject, parent)
   return nil, row.message_id
 end
 
-local function send(from, to, text, subject, request)
-  local message = config.deliver({kind = "mail", from = from, to = to, text = text, subject = subject,
-    operator_request = request})
+local function send(from, to, text, subject, request, parent)
+  local draft = {kind = "mail", from = from, to = to, text = text, subject = subject,
+    operator_request = request}
+  if parent then
+    draft.in_reply_to = parent.id
+    draft.references, draft.subject = config.mail.reply_context(parent)
+  end
+  local message = config.deliver(draft)
   config.take_notice(message, to.alias)
   return message
 end
@@ -142,7 +147,7 @@ local function open(owner_id, id)
   return message
 end
 
-local function reply(from, parent, text, request)
+local function reply(from, id, parent, text, request)
   if parent.from.id == from.id or parent.receipt_of then
     error("reply needs an incoming message from a session", 0)
   end
@@ -150,10 +155,21 @@ local function reply(from, parent, text, request)
     message.operator_request = request
     return config.deliver(message)
   end
-  local message, err, recipient = config.mail.reply(from, parent.message_id, text, false, deliver)
+  local message, err, recipient = config.mail.reply(from, id, text, false, deliver)
   if not message then error(err, 0) end
   config.take_notice(message, recipient.alias)
   return message.id
+end
+
+local function follow_up(from, to, id, parent, text, request)
+  local sent = parent.to and #parent.to == 1 and parent.to[1]
+  if not (parent.id == id and parent.from.kind == "operator" and parent.from.host == "local"
+      and not (parent.receipt_of or parent.mail_version or parent.peer_thread or parent.matrix)
+      and sent and sent.host == to.host and sent.id == to.id and sent.session == to.session
+      and sent.instance_id == to.instance_id) then
+    error("this message was not sent directly to the selected session", 0)
+  end
+  return send(from, to, text, nil, request, parent).id
 end
 
 local function page(from, target, request, thread)
@@ -197,11 +213,14 @@ local function dispatch(request, from)
     end
     if existing then return {message_id = existing} end
     local agent = selected_member(request)
-    local parent = projection(find(from.id, id))
+    local parent = remuda.json.decode(find(from.id, id).envelope)
+    if parent.from.id == from.id then
+      return {message_id = follow_up(from, agent, id, parent, text, pending)}
+    end
     if parent.from.host ~= "local" or parent.from.id ~= agent.id then
       error("the selected session did not send this message", 0)
     end
-    return {message_id = reply(from, parent, text, pending)}
+    return {message_id = reply(from, id, parent, text, pending)}
   end
   return remuda._butler_group_mail.run(from, request)
 end
@@ -268,7 +287,7 @@ function M.cli_reply(id, text)
   if not config.identity.is_ulid(id) then return nil end
   local row, err = config.mail.operator_message(from.id, id)
   if err then error("cannot read the operator inbox: " .. tostring(err), 0) end
-  if row then return "queued " .. reply(from, projection(row), body(text)) end
+  if row then return "queued " .. reply(from, id, remuda.json.decode(row.envelope), body(text)) end
 end
 
 remuda._butler_operator_mail = M.run
