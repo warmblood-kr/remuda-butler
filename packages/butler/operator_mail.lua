@@ -2,16 +2,20 @@
 -- own durable ID and caller admission. It has no terminal or roster row.
 local config = assert(remuda._butler_operator_mail_config)
 local core_caller = assert(config.principal.core_caller)
-local operator_id = config.id
+local function operator_mailbox_id()
+  if config.resolve_id then return config.resolve_id() end
+  return config.id
+end
 local M = {}
 local PAGE_SIZE = 10
 
 function M.enabled()
-  return operator_id ~= nil
+  return operator_mailbox_id() ~= nil
 end
 
 local function configured_owner()
-  if not M.enabled() then error("the local operator inbox is not configured", 0) end
+  local operator_id = operator_mailbox_id()
+  if operator_id == nil then error("the local operator inbox is not configured", 0) end
   if not config.simple then error("the local operator inbox requires SQLite", 0) end
   if not config.identity.is_ulid(operator_id) or not operator_id:match("^[0-7]")
       or config.bus.identity_ids[operator_id] then
