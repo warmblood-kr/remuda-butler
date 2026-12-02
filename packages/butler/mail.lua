@@ -513,10 +513,15 @@ local function queue_fail(err, code)
   return nil, err, nil, nil, code
 end
 
-local function queue(from, to, text, subject, in_reply_to, references, matrix, receipt_of, stable)
+local function queue(from, to, text, subject, in_reply_to, references, matrix, receipt_of, stable, request)
   local stable_id = stable and stable.id
   from, to = address(from), address(to)
   if to.id == "" then return queue_fail("recipient has no Butler ULID", "recipient") end
+  local sent = config.simple and from.host == "local" and from.kind == "operator"
+    and from.id ~= "" and from.id == config.operator_id and file_component(from.id) or nil
+  if request and (not sent or not config.root or stable_id or from.id == to.id) then
+    return queue_fail("operator request needs a SQLite sent copy and a distinct recipient", "storage")
+  end
   if from.alias == "" then from.alias, from.session = from.session, from.session end
   if stable and stable_id ~= nil then
     if type(stable_id) ~= "string" or stable_id == "" or #stable_id > 200
@@ -627,11 +632,15 @@ local function queue(from, to, text, subject, in_reply_to, references, matrix, r
     end
     local wrote, err
     if config.simple then
+      local store, db = config.simple.store, config.simple.db
       local row = '{"message_id":' .. config.json_quote(id) .. '}'
-      local sent = from.host == "local" and from.kind == "operator"
-        and from.id ~= "" and from.id == config.operator_id and file_component(from.id) or nil
-      wrote, err = config.simple.store.deliver(config.simple.db, file_component(recipient_id),
-        id, envelope_json(message, object), body, row, nil, sent)
+      if request then
+        wrote, err = store.deliver_operator_request(db, file_component(recipient_id),
+          id, envelope_json(message, object), body, row, sent, request)
+      else
+        wrote, err = store.deliver(db, file_component(recipient_id),
+          id, envelope_json(message, object), body, row, nil, sent)
+      end
     else
       wrote, err = append(disk.inbox, '{"message_id":' .. config.json_quote(id) .. '}\n')
     end
@@ -987,6 +996,17 @@ local function operator_message(name, id)
   return simple.store.operator_message(simple.db, file_component(name), id)
 end
 
+local operator_requests_ready = false
+local function operator_request(name, id)
+  local simple = assert(config.simple)
+  if not operator_requests_ready then
+    local ready, err = simple.store.prepare_operator_requests(simple.db)
+    if not ready then return nil, err end
+    operator_requests_ready = true
+  end
+  return simple.store.operator_request(simple.db, file_component(name), id)
+end
+
 local function operator_read(name, id)
   local simple = assert(config.simple)
   local wrote, err = simple.store.mark_read(simple.db, file_component(name), id, false)
@@ -1001,6 +1021,7 @@ end
 
 remuda._butler_mail = { mailbox = mailbox, queue = queue, reply = reply, forward = forward, forward_delivery = deliver_forward, inbox = inbox, unread = unread, append = append,
   operator_page = operator_page, operator_message = operator_message, operator_read = operator_read,
+  operator_request = operator_request,
   -- Local, idempotent receipt delivery. The caller supplies a deterministic
   -- message ID and the original message ID stored as structured `receipt_of`.
   queue_cluster = function(from, to, text, receipt_of, stable_id, created_at)

@@ -500,6 +500,7 @@ remuda.exec("butler/inbox_db")
 remuda.exec("butler/inbox_sqlite_simple")
 local simple_module = remuda._butler_simple_inbox_module
 local simple = remuda._butler_simple_inbox
+if simple then simple = { db = simple.db, store = simple_module } end
 -- Metadata checks avoid io.open's descriptor: closing one could drop a lock
 -- this process holds on the same file.
 local function path_present(path)
@@ -696,7 +697,7 @@ local function inbox_delivery(message)
     delivered, why = mail.forward_delivery(message)
   else
     delivered, why = queue_message(message.from, message.to, message.text, message.subject,
-      message.in_reply_to, message.references, message.matrix)
+      message.in_reply_to, message.references, message.matrix, nil, nil, message.operator_request)
   end
   if not delivered then
     message.delivery_error = why
@@ -721,7 +722,7 @@ local function deliver_message(message)
     delivered, why = mail.forward_delivery(message)
   else
     delivered, why = queue_message(message.from, message.to, message.text, message.subject,
-      message.in_reply_to, message.references, message.matrix)
+      message.in_reply_to, message.references, message.matrix, nil, nil, message.operator_request)
   end
   if not delivered then error(why or "no Butler channel installed (try remuda-butler-inbox)", 0) end
   return notify_mail_delivery(message, delivered)

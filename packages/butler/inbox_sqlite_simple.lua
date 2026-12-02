@@ -95,6 +95,42 @@ function M.deliver(db, recipient, id, envelope, body, delivery, note, sender_cop
     VALUES (?, ?, ?, ?, ?, ?, 0)]], {recipient, id, envelope, body, delivery, note or ''})
 end
 
+function M.prepare_operator_requests(db)
+  return db:exec([[CREATE TABLE IF NOT EXISTS operator_requests (
+    owner TEXT NOT NULL, request_id TEXT NOT NULL, metadata TEXT NOT NULL,
+    message_id TEXT NOT NULL, PRIMARY KEY (owner, request_id),
+    FOREIGN KEY (owner, message_id) REFERENCES simple_inbox (recipient, message_id)
+  )]], {})
+end
+
+function M.operator_request(db, owner, request_id)
+  -- Body bytes are already in the committed sent copy; keep only the other
+  -- request fields in the ledger to compare every caller-supplied field.
+  local rows, err = db:query([[SELECT requests.metadata, requests.message_id, sent.body
+    FROM operator_requests AS requests LEFT JOIN simple_inbox AS sent
+      ON sent.recipient = requests.owner AND sent.message_id = requests.message_id
+    WHERE requests.owner = ? AND requests.request_id = ?]], {owner, request_id})
+  if not rows then return nil, err end
+  return rows[1]
+end
+
+function M.deliver_operator_request(db, recipient, id, envelope, body, delivery, sender, request)
+  local begun, err = db:exec('BEGIN IMMEDIATE', {})
+  if not begun then return nil, err end
+  local ok, failure = pcall(function()
+    local wrote, why = M.deliver(db, recipient, id, envelope, body, delivery, nil, sender)
+    if not wrote then error(why, 0) end
+    checked(db, 'exec', [[INSERT INTO operator_requests (owner, request_id, metadata, message_id)
+      VALUES (?, ?, ?, ?)]], {sender, request.id, request.metadata, id})
+    checked(db, 'exec', 'COMMIT')
+  end)
+  if not ok then
+    pcall(db.exec, db, 'ROLLBACK', {})
+    return nil, failure
+  end
+  return true
+end
+
 function M.operator_page(db, operator, peer, after, limit)
   local sql = [[SELECT seq, message_id, envelope, body, is_read FROM simple_inbox
     WHERE recipient = ? AND seq > ?]]

@@ -26,11 +26,15 @@ local function message_id(value)
   return value
 end
 
-local function selected_member(request)
+local function selection(request)
   if type(request.session) ~= "string" or request.session == ""
       or type(request.instance_id) ~= "string" or request.instance_id == "" then
     error("select a session with its instance ID", 0)
   end
+end
+
+local function selected_member(request)
+  selection(request)
   -- Resolve the requested target from the current roster after authenticating the caller.
   local principal = config.principal.resolve({
     kind = "session", session = request.session, instance_id = request.instance_id,
@@ -48,10 +52,36 @@ local function body(value)
   return value
 end
 
-local function send(from, to, text, subject)
+local function checked_subject(subject)
   if subject ~= nil and (type(subject) ~= "string" or subject == "" or #subject > 512
       or subject:find("%c")) then error("invalid message subject", 0) end
-  local message = config.deliver({kind = "mail", from = from, to = to, text = body(text), subject = subject})
+  return subject
+end
+
+local function existing_request(from, request, text, subject, parent)
+  if request.request_id == nil then return nil end
+  local id = request.request_id
+  if type(id) ~= "string" or #id > 128 or not id:match("^[A-Za-z0-9_-]+$") then
+    error("invalid operator mail request ID", 0)
+  end
+  selection(request)
+  -- The receiver executes the lookup and subsequent write on its single Lua
+  -- image lane. The original result remains valid after the target exits.
+  local metadata = remuda.json.encode(remuda.json.array({1, request.kind, request.session, request.instance_id,
+    subject or "", parent or ""}))
+  local row, err = config.mail.operator_request(from.id, id)
+  if err then error("cannot read operator mail request: " .. tostring(err), 0) end
+  if not row then return {id = id, metadata = metadata} end
+  if row.body == nil then error("the committed operator mail request has no sent copy", 0) end
+  if row.metadata ~= metadata or row.body ~= text then
+    error("operator mail request ID already has different content", 0)
+  end
+  return nil, row.message_id
+end
+
+local function send(from, to, text, subject, request)
+  local message = config.deliver({kind = "mail", from = from, to = to, text = text, subject = subject,
+    operator_request = request})
   config.take_notice(message, to.alias)
   return message
 end
@@ -81,18 +111,21 @@ local function open(owner_id, id)
   return message
 end
 
-local function reply(from, parent, text)
+local function reply(from, parent, text, request)
   if parent.from.id == from.id or parent.receipt_of then
     error("reply needs an incoming message from a session", 0)
   end
-  local message, err, recipient = config.mail.reply(from, parent.message_id, body(text), false, config.deliver)
+  local function deliver(message)
+    message.operator_request = request
+    return config.deliver(message)
+  end
+  local message, err, recipient = config.mail.reply(from, parent.message_id, text, false, deliver)
   if not message then error(err, 0) end
   config.take_notice(message, recipient.alias)
   return message.id
 end
 
-function M.run(request)
-  local from = owner()
+local function dispatch(request, from)
   if type(request) ~= "table" then error("expected an operator mail request", 0) end
   if request.kind == "list" then
     local agent = selected_member(request)
@@ -106,16 +139,26 @@ function M.run(request)
   elseif request.kind == "open" then
     return open(from.id, request.message_id)
   elseif request.kind == "send" then
-    return {message_id = send(from, selected_member(request), request.text, request.subject).id}
+    local text, subject = body(request.text), checked_subject(request.subject)
+    local pending, existing = existing_request(from, request, text, subject or "Message from " .. from.alias)
+    if existing then return {message_id = existing} end
+    return {message_id = send(from, selected_member(request), text, subject, pending).id}
   elseif request.kind == "reply" then
+    local text, id = body(request.text), message_id(request.message_id)
+    local pending, existing = existing_request(from, request, text, nil, id)
+    if existing then return {message_id = existing} end
     local agent = selected_member(request)
-    local parent = projection(find(from.id, request.message_id))
+    local parent = projection(find(from.id, id))
     if parent.from.host ~= "local" or parent.from.id ~= agent.id then
       error("the selected session did not send this message", 0)
     end
-    return {message_id = reply(from, parent, request.text)}
+    return {message_id = reply(from, parent, text, pending)}
   end
   error("unknown operator mail request", 0)
+end
+
+function M.run(request)
+  return dispatch(request, owner())
 end
 
 function M.cli_send(member, text)
@@ -124,7 +167,7 @@ function M.cli_send(member, text)
   if not config.principal.enforcing(agent) or not config.principal.live(agent) then
     error("the recipient is not the current registered Butler instance", 0)
   end
-  local message = send(from, config.identity.mail_address(agent.alias), text)
+  local message = send(from, config.identity.mail_address(agent.alias), body(text))
   return "queued " .. message.id .. " for " .. agent.alias
 end
 
@@ -145,7 +188,7 @@ function M.cli_reply(id, text)
   if not config.identity.is_ulid(id) then return nil end
   local row, err = config.mail.operator_message(from.id, id)
   if err then error("cannot read the operator inbox: " .. tostring(err), 0) end
-  if row then return "queued " .. reply(from, projection(row), text) end
+  if row then return "queued " .. reply(from, projection(row), body(text)) end
 end
 
 remuda._butler_operator_mail = M.run

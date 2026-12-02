@@ -4,6 +4,59 @@ assert(remuda._butler_simple_inbox, "SQLite inbox did not start")
 local db=remuda._butler_simple_inbox.db
 local sender={host='local',id='sender',alias='sender',session='sender'}
 local recipient={host='local',id='aa',alias='aa',session='aa'}
+local function operator_request_cases()
+  local run=assert(remuda._butler_operator_mail)
+  local path=os.getenv('XDG_DATA_HOME')..'/operator-replay.json'
+  local agent=assert(remuda._butler_bus.agents.butler)
+  if phase==2 then
+    local file=assert(io.open(path,'rb'))
+    local commands=remuda.json.decode(file:read('*a'));file:close()
+    assert(agent.instance_id~=commands[1].request.instance_id, 'restart needs a new target instance')
+    for _,command in ipairs(commands) do
+      assert(run(command.request).message_id==command.id, 'replay after restart lost its committed outcome')
+    end
+    return
+  end
+  local notices=0
+  local notify=remuda._butler_notify
+  remuda._butler_notify=function() notices=notices+1 end
+  local send={kind='send',session=agent.session_name,instance_id=agent.instance_id,
+    subject='Replay proof',text='Operator request',request_id='send-replay'}
+  local id=run(send).message_id
+  assert(run(send).message_id==id and notices==1, 'replay duplicated a message or notice')
+  send.text='Changed request'
+  local ok,err=pcall(run,send)
+  assert(not ok and tostring(err):find('different content',1,true), 'changed replay should be refused')
+  send.text='Operator request'
+  send.subject='Changed subject'
+  ok,err=pcall(run,send)
+  assert(not ok and tostring(err):find('different content',1,true), 'changed subject should be refused')
+  send.subject='Replay proof'
+  local answer=remuda._butler_reply('butler',id,'Agent reply'):match('^queued (%S+)')
+  local reply={kind='reply',session=agent.session_name,instance_id=agent.instance_id,
+    message_id=answer,text='Operator reply',request_id='reply-replay'}
+  local response=run(reply).message_id
+  assert(run(reply).message_id==response and notices==2, 'replayed reply duplicated a notice')
+  local commands=remuda.json.array({{request=send,id=id},{request=reply,id=response}})
+  local file=assert(io.open(path,'wb'));file:write(remuda.json.encode(commands));file:close()
+
+  assert(db:exec([[CREATE TEMP TRIGGER stop_operator_request BEFORE INSERT ON operator_requests
+    BEGIN SELECT RAISE(ABORT,'simulated ledger failure'); END]], {}))
+  send.request_id,send.text='failed-request','Rollback proof'
+  local sent,why=pcall(run,send)
+  assert(not sent and tostring(why):find('simulated ledger failure',1,true), 'must return a failed commit')
+  assert(notices==2,'failed commit added a notice')
+  assert(#assert(db:query('SELECT message_id FROM operator_requests WHERE request_id=?',{send.request_id}))==0)
+  assert(#assert(db:query('SELECT message_id FROM simple_inbox WHERE body=?',{send.text}))==0,
+    'failed ledger insert left a delivered message')
+  assert(db:exec('DROP TRIGGER stop_operator_request', {}))
+  local recovered=run(send).message_id
+  local rows=assert(db:query('SELECT message_id FROM simple_inbox WHERE body=?',{send.text}))
+  assert(recovered and #rows==2 and rows[1].message_id==recovered and rows[2].message_id==recovered,
+    'successful retry should commit one message and two mailbox rows')
+  assert(notices==3,'successful retry should notify once')
+  remuda._butler_notify=notify
+end
 if phase==1 then
   assert(mail.unread('aa')==1,'legacy unread missing before restart')
   local sent,err=mail.queue(sender,recipient,'new before restart')
@@ -17,6 +70,7 @@ if phase==1 then
   assert(#intents==0,'legacy import must not backfill receipt intents')
   local legacy_intent=assert(db:query('SELECT message_id FROM read_receipt_intents WHERE recipient=? AND message_id=?',{'6161','B'}))
   assert(#legacy_intent==0,'already-read legacy message got a receipt intent')
+  operator_request_cases()
 elseif phase==2 then
   local f=assert(io.open(os.getenv('XDG_DATA_HOME')..'/sent-id','rb'))
   local id=f:read('*a');f:close()
@@ -41,6 +95,7 @@ elseif phase==2 then
   assert(mail.unread('aa')==0,'new read state missing')
   intents=assert(db:query('SELECT message_id FROM read_receipt_intents WHERE recipient=?',{'6161'}))
   assert(#intents==3,'a later new read should add exactly one intent')
+  operator_request_cases()
 elseif phase==3 then
   assert(mail.unread('aa')==0,'read state did not survive second process restart')
   assert(mail.inbox('aa')=='inbox empty','read messages returned again')
