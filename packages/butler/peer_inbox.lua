@@ -56,8 +56,12 @@ local function validate(message, source)
       and from.kind == "operator" and from.instance_id == nil and to.kind == "session"
       and label(to.session) and label(to.instance_id) and (to.id == nil or id(to.id)) then return end
   if message.kind == "reply" and id(message.in_reply_to) and message.in_reply_to ~= message.id
-      and message.thread_id ~= message.id and from.kind == "session" and label(from.instance_id)
-      and to.kind == "operator" and id(to.id) and to.session == nil and to.instance_id == nil then return end
+      and message.thread_id ~= message.id then
+    if from.kind == "session" and label(from.instance_id)
+        and to.kind == "operator" and id(to.id) and to.session == nil and to.instance_id == nil then return end
+    if from.kind == "operator" and from.instance_id == nil and to.kind == "session"
+        and id(to.id) and label(to.session) and label(to.instance_id) then return end
+  end
   error("invalid peer inbox message direction or thread", 0)
 end
 
@@ -71,6 +75,17 @@ local function live_target(target)
   local address = config.identity.mail_address(principal.alias)
   address.session, address.instance_id = target.session, target.instance_id
   return address
+end
+
+local function references_for(parent)
+  local references, seen = {}, {}
+  for _, prior in ipairs(parent.references or {}) do
+    if id(prior) and prior ~= parent.id and not seen[prior] then
+      references[#references + 1], seen[prior] = prior, true
+    end
+  end
+  references[#references + 1] = parent.id
+  return references
 end
 
 local function reply_target(message, source)
@@ -96,15 +111,27 @@ local function reply_target(message, source)
     end
     if outcome.recipient_id ~= message.from.id then error("peer inbox reply has no authorized sent parent", 0) end
   end
-  local references, seen = {}, {}
-  for _, prior in ipairs(parent.references or {}) do
-    if id(prior) and prior ~= parent.id and not seen[prior] then
-      references[#references + 1], seen[prior] = prior, true
-    end
-  end
-  references[#references + 1] = parent.id
+  local references = references_for(parent)
   if references[1] ~= message.thread_id then error("peer inbox reply thread does not match its parent", 0) end
   return owner, references
+end
+
+local function session_reply_target(message, source)
+  local recipient = live_target(message.to)
+  local row, err = config.mail.operator_message(recipient.id, message.in_reply_to)
+  if err then error("cannot read the peer reply parent: " .. tostring(err), 0) end
+  local parent = row and remuda.json.decode(row.envelope)
+  local to = parent and parent.to and parent.to[1]
+  local from = parent and parent.from
+  if not (parent and parent.peer_thread == 2 and parent.id == message.in_reply_to
+      and from and from.host == "local" and from.id == recipient.id and from.session == recipient.session
+      and from.instance_id == recipient.instance_id and to and to.kind == "operator"
+      and to.host == "cluster:" .. source and to.id == message.from.id) then
+    error("peer inbox reply has no authorized sent parent", 0)
+  end
+  local references = references_for(parent)
+  if references[1] ~= message.thread_id then error("peer inbox reply thread does not match its parent", 0) end
+  return recipient, references
 end
 
 local function receive(message, source)
@@ -129,13 +156,14 @@ local function receive(message, source)
   end
   local recipient, references
   if message.kind == "send" then recipient = live_target(target)
-  else recipient, references = reply_target(message, source) end
+  elseif target.kind == "operator" then recipient, references = reply_target(message, source)
+  else recipient, references = session_reply_target(message, source) end
   local from = {host="cluster:" .. source, kind=sender.kind, id=sender.id, alias=sender.session,
     session=sender.session, instance_id=sender.instance_id}
   local committed, why = config.mail.queue_peer(from, recipient, message, references,
     {source=source, metadata=metadata, recipient_id=recipient.id})
   if not committed then error(why, 0) end
-  if message.kind == "send" then pcall(config.notify, committed, recipient) end
+  if target.kind == "session" then pcall(config.notify, committed, recipient) end
   return {message_id=committed.id, recipient_id=recipient.id}
 end
 
@@ -174,6 +202,31 @@ function outbox.send(sender, target, text, subject, request)
   return stage(sender, target, wire, nil, target.host:sub(9), request)
 end
 
+local function reply_subject(parent)
+  local subject = parent.subject
+  if #subject <= 508 and not subject:match("^Re: ") then return "Re: " .. subject end
+  return subject
+end
+
+function outbox.operator_reply(sender, target, message_id, text, request)
+  local row, err = config.mail.operator_message(sender.id, message_id)
+  if err then error("cannot read the peer reply parent: " .. tostring(err), 0) end
+  local parent = row and remuda.json.decode(row.envelope)
+  local from = parent and parent.from
+  if not (parent and parent.peer_thread == 2 and parent.id == message_id and from and from.kind == "session"
+      and id(from.id) and from.host == target.host and from.session == target.session
+      and from.instance_id == target.instance_id) then
+    error("the selected peer session did not send this message", 0)
+  end
+  target.id, target.kind = from.id, from.kind
+  local references = references_for(parent)
+  local wire = {version=2, kind="reply", id=config.mail.new_message_id(), thread_id=references[1],
+    in_reply_to=parent.id, text=text, subject=reply_subject(parent), created_at=os.date("!%Y-%m-%dT%H:%M:%SZ"),
+    from={kind="operator", id=sender.id, session=sender.session},
+    to={kind="session", id=target.id, session=target.session, instance_id=target.instance_id}}
+  return stage(sender, target, wire, references, target.host:sub(9), request)
+end
+
 function outbox.reply(sender, message_id, text)
   local agent = config.bus.agents[sender.alias]
   if not agent or agent.id ~= sender.id or not config.principal.enforcing(agent) or not config.principal.live(agent) then
@@ -185,20 +238,19 @@ function outbox.reply(sender, message_id, text)
   local recipient = parent and parent.from
   local target = parent and parent.to and parent.to[1]
   local node = recipient and recipient.host:match("^cluster:(.+)$")
-  if not (parent and parent.peer_thread == 2 and parent.id == message_id and parent.in_reply_to == nil
+  if not (parent and parent.peer_thread == 2 and parent.id == message_id
       and recipient and recipient.kind == "operator" and fingerprint(node)
       and target and target.id == sender.id and target.session == agent.session_name
       and target.instance_id == agent.instance_id) then
     error("threaded peer reply requires a mail delivered to this exact session", 0)
   end
-  local subject = parent.subject
-  if #subject <= 508 and not subject:match("^Re: ") then subject = "Re: " .. subject end
+  local references = references_for(parent)
   sender.session, sender.instance_id = agent.session_name, agent.instance_id
   local wire = {version=2, kind="reply", id=config.mail.new_message_id(),
-    thread_id=parent.id, in_reply_to=parent.id, text=text, subject=subject, created_at=os.date("!%Y-%m-%dT%H:%M:%SZ"),
+    thread_id=references[1], in_reply_to=parent.id, text=text, subject=reply_subject(parent), created_at=os.date("!%Y-%m-%dT%H:%M:%SZ"),
     from={kind="session", id=sender.id, session=sender.session, instance_id=sender.instance_id},
     to={kind="operator", id=recipient.id}}
-  return {id=stage(sender, recipient, wire, {parent.id}, node), peer_reply=true}
+  return {id=stage(sender, recipient, wire, references, node), peer_reply=true}
 end
 
 function outbox.status(message_id)

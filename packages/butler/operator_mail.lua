@@ -184,9 +184,13 @@ local function dispatch(request, from)
     if existing then return {message_id = existing} end
     return {message_id = send(from, selected_member(request), text, subject, pending).id}
   elseif request.kind == "reply" then
-    if request.node then error("peer workspace replies must come from the recipient session", 0) end
     local text, id = body(request.text), message_id(request.message_id)
+    local remote = request.node and remuda._butler_peer_outbox.target(request)
     local pending, existing = existing_request(from, request, text, nil, id)
+    if remote then
+      local sent = existing or remuda._butler_peer_outbox.operator_reply(from, remote, id, text, pending)
+      return {message_id=sent, delivery=remuda._butler_peer_outbox.status(sent)}
+    end
     if existing then return {message_id = existing} end
     local agent = selected_member(request)
     local parent = projection(find(from.id, id))
