@@ -283,6 +283,77 @@ local function group_mail_cases()
   assert(db:exec('DROP TRIGGER drop_cc_delivery',{}))
   local f=assert(io.open(marker,'wb'));f:write(remuda.json.encode({root=root,cc=b.id,forward=forwarded}));f:close()
 end
+local function inline_mail_cases()
+  local agent=assert(remuda._butler_bus.agents.butler)
+  local config=remuda._butler_inline_mail_config
+  local inline=remuda._butler_inline_mail
+  local function reject(fn,reason)
+    local ok,why=pcall(fn)
+    assert(not ok and tostring(why):find(reason,1,true),tostring(why))
+  end
+  reject(inline.pull,'exact live registered Butler session')
+  local principal=config.principal
+  local source=principal.core_caller
+  principal.core_caller=function()
+    return {kind='session',session=agent.session_name,instance_id=agent.instance_id}
+  end
+  local function send(text)
+    return remuda._butler_operator_mail({kind='send',session=agent.session_name,
+      instance_id=agent.instance_id,text=text}).message_id
+  end
+  local marker=os.getenv('XDG_DATA_HOME')..'/inline-restart.json'
+  if phase==2 then
+    local file=assert(io.open(marker,'rb'))
+    local pending=remuda.json.decode(file:read('*a'));file:close()
+    assert(inline.pull().message_id~=pending.message_id,'restart resent uncertain input')
+    reject(function() inline.confirm(pending.attempt_id,pending.text) end,'not current')
+    assert(mail.is_unread(agent.id,pending.message_id),'uncertain input must remain unread')
+  else
+    local body='지금 준비되어 있으면 이 작업을 수행해 주세요.'
+    local id=send(body)
+    local pulled=inline.pull()
+    assert(pulled.status=='full' and pulled.message_id==id and mail.is_unread(agent.id,id))
+    assert(pulled.text:sub(1,#body)==body and pulled.text:find(' · reply to '..id,1,true))
+    assert(inline.pull().status=='empty','the same input was reserved twice')
+    reject(function() inline.confirm(pulled.attempt_id,body) end,'exact pulled text')
+    assert(db:exec([[CREATE TEMP TRIGGER stop_inline BEFORE UPDATE OF confirmed
+      ON inline_mail_attempts BEGIN SELECT RAISE(ABORT,'test rollback'); END]],{}))
+    reject(function() inline.confirm(pulled.attempt_id,pulled.text) end,'test rollback')
+    assert(mail.is_unread(agent.id,id))
+    assert(db:exec('DROP TRIGGER stop_inline',{}))
+    for _=1,2 do assert(inline.confirm(pulled.attempt_id,pulled.text).message_id==id) end
+    assert(not mail.is_unread(agent.id,id))
+    local long_body=('a'):rep(510)..('🧑‍💻한글'):rep(20)
+    local long_id=send(long_body)
+    local preview=inline.pull()
+    assert(preview.status=='preview' and preview.message_id==long_id)
+    assert(preview.text:sub(1,513)==('a'):rep(510)..'…')
+    assert(preview.text:find('remuda butler inbox '..long_id,1,true))
+    reject(function() inline.confirm(preview.attempt_id,preview.text) end,'preview cannot mark mail read')
+    assert(mail.is_unread(agent.id,long_id))
+    assert(mail.inbox(agent.id,{only=long_id}):find(long_body,1,true))
+    assert(not mail.is_unread(agent.id,long_id))
+    local pending=send('응답 유실 뒤에도 같은 본문은 한 번만 예약합니다.')
+    local reservation=inline.pull()
+    assert(reservation.message_id==pending and mail.is_unread(agent.id,pending))
+    local file=assert(io.open(marker,'wb'))
+    file:write(remuda.json.encode(reservation));file:close()
+  end
+  principal.core_caller=source
+end
+
+local function conversation_cases()
+  if not remuda._butler_bus.agents.butler.instance_id then
+    assert(os.getenv('REMUDA_REQUIRE_CONVERSATION')~='1','core did not register a session instance')
+    return
+  end
+  inline_mail_cases()
+  operator_request_cases()
+  peer_thread_cases()
+  peer_outbox_cases()
+  group_mail_cases()
+end
+
 if phase==1 then
   assert(mail.unread('aa')==1,'legacy unread missing before restart')
   local sent,err=mail.queue(sender,recipient,'new before restart')
@@ -296,10 +367,7 @@ if phase==1 then
   assert(#intents==0,'legacy import must not backfill receipt intents')
   local legacy_intent=assert(db:query('SELECT message_id FROM read_receipt_intents WHERE recipient=? AND message_id=?',{'6161','B'}))
   assert(#legacy_intent==0,'already-read legacy message got a receipt intent')
-  operator_request_cases()
-  peer_thread_cases()
-  peer_outbox_cases()
-  group_mail_cases()
+  conversation_cases()
 elseif phase==2 then
   local f=assert(io.open(os.getenv('XDG_DATA_HOME')..'/sent-id','rb'))
   local id=f:read('*a');f:close()
@@ -324,14 +392,11 @@ elseif phase==2 then
   assert(mail.unread('aa')==0,'new read state missing')
   intents=assert(db:query('SELECT message_id FROM read_receipt_intents WHERE recipient=?',{'6161'}))
   assert(#intents==3,'a later new read should add exactly one intent')
-  operator_request_cases()
-  peer_thread_cases()
-  peer_outbox_cases()
-  group_mail_cases()
+  conversation_cases()
 elseif phase==3 then
   assert(mail.unread('aa')==0,'read state did not survive second process restart')
   assert(mail.inbox('aa')=='inbox empty','read messages returned again')
-  local intents=assert(db:query('SELECT message_id FROM read_receipt_intents'))
+  local intents=assert(db:query('SELECT message_id FROM read_receipt_intents WHERE recipient IN (?,?)',{'6161','6262'}))
   assert(#intents==4,'receipt intents did not survive restart exactly once')
   local legacy_intent=assert(db:query('SELECT message_id FROM read_receipt_intents WHERE recipient=? AND message_id=?',{'6161','B'}))
   assert(#legacy_intent==0,'restart backfilled an already-read message')

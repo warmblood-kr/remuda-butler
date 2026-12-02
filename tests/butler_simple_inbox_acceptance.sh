@@ -27,6 +27,8 @@ start_daemon() {
   isolated_env_check_daemon
   "$REMUDA_BIN" -s "$S" -e 'remuda._butler_argv={"sh","-c","sleep 60"}; remuda._butler_skip_relay=true; return remuda.exec("butler")' >/dev/null
 }
+stop_options=(-f)
+if "$REMUDA_BIN" stop --help | grep -q -- '--yes'; then stop_options+=(--yes); fi
 start_daemon
 if [[ ${SIMPLE_BAD_LEGACY:-0} == 1 ]]; then
   "$REMUDA_BIN" -s "$S" -e 'assert(not remuda._butler_simple_inbox, "incomplete import must remain file authoritative"); local s=remuda._butler_mail.inbox("aa"); assert(s:find("body",1,true),s); return "legacy message remains accessible"'
@@ -34,17 +36,17 @@ if [[ ${SIMPLE_BAD_LEGACY:-0} == 1 ]]; then
   exit 0
 fi
 "$REMUDA_BIN" -s "$S" -e "remuda._qa_restart_phase=1; return dofile('$REPO/tests/butler_simple_inbox_acceptance.lua')"
-"$REMUDA_BIN" -s "$S" stop -f --yes
+"$REMUDA_BIN" -s "$S" stop "${stop_options[@]}"
 wait "$ISOLATED_DAEMON_PID" || true
 ISOLATED_DAEMON_PID=
 start_daemon
 "$REMUDA_BIN" -s "$S" -e "remuda._qa_restart_phase=2; return dofile('$REPO/tests/butler_simple_inbox_acceptance.lua')"
-"$REMUDA_BIN" -s "$S" stop -f --yes
+"$REMUDA_BIN" -s "$S" stop "${stop_options[@]}"
 wait "$ISOLATED_DAEMON_PID" || true
 ISOLATED_DAEMON_PID=
 start_daemon
 "$REMUDA_BIN" -s "$S" -e "remuda._qa_restart_phase=3; return dofile('$REPO/tests/butler_simple_inbox_acceptance.lua')"
-"$REMUDA_BIN" -s "$S" stop -f --yes
+"$REMUDA_BIN" -s "$S" stop "${stop_options[@]}"
 wait "$ISOLATED_DAEMON_PID" || true
 ISOLATED_DAEMON_PID=
 "$REMUDA_BIN" -s "$S" daemon >"$T/daemon.log" 2>&1 &
