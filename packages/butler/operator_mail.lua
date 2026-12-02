@@ -1,0 +1,275 @@
+-- The optional local operator mailbox lives beside agent mailboxes, with its
+-- own durable ID and caller admission. It has no terminal or roster row.
+local config = assert(remuda._butler_operator_mail_config)
+local core_caller = assert(config.principal.core_caller)
+local operator_id = config.id
+local M = {}
+local PAGE_SIZE = 10
+
+function M.enabled()
+  return operator_id ~= nil
+end
+
+local function configured_owner()
+  if not M.enabled() then error("the local operator inbox is not configured", 0) end
+  if not config.simple then error("the local operator inbox requires SQLite", 0) end
+  if not config.identity.is_ulid(operator_id) or not operator_id:match("^[0-7]")
+      or config.bus.identity_ids[operator_id] then
+    error("configure a distinct canonical ULID for REMUDA_BUTLER_OPERATOR_MAILBOX_ID", 0)
+  end
+  return {host = "local", id = operator_id, alias = "operator", session = "operator", kind = "operator"}
+end
+
+local function owner()
+  if config.principal.resolve(core_caller()).tag ~= "operator" then
+    error("the operator inbox requires a local operator caller", 0)
+  end
+  return configured_owner()
+end
+
+local function message_id(value)
+  if not config.identity.is_ulid(value) then error("expected a Butler message ID", 0) end
+  return value
+end
+
+local function selection(request)
+  if type(request.session) ~= "string" or request.session == ""
+      or type(request.instance_id) ~= "string" or request.instance_id == "" then
+    error("select a session with its instance ID", 0)
+  end
+end
+
+local function selected_member(request)
+  selection(request)
+  -- Resolve the requested target from the current roster after authenticating the caller.
+  local principal = config.principal.resolve({
+    kind = "session", session = request.session, instance_id = request.instance_id,
+  })
+  local agent = principal.tag == "member" and config.bus.agents[principal.alias]
+  if not agent or not config.principal.enforcing(agent) or not config.principal.live(agent) then
+    error("the selected session is not the current registered Butler instance", 0)
+  end
+  local address = config.identity.mail_address(principal.alias)
+  address.session, address.instance_id = agent.session_name, agent.instance_id
+  return address
+end
+
+local function body(value)
+  if type(value) ~= "string" or #value == 0 then error("message body must not be empty", 0) end
+  if #value > 65536 then error("message body exceeds the 64 KiB limit", 0) end
+  return value
+end
+
+local function checked_subject(subject)
+  if subject ~= nil and (type(subject) ~= "string" or subject == "" or #subject > 512
+      or subject:find("%c")) then error("invalid message subject", 0) end
+  return subject
+end
+
+local function existing_request(from, request, text, subject, parent)
+  if request.request_id == nil then return nil end
+  local id = request.request_id
+  if type(id) ~= "string" or #id > 128 or not id:match("^[A-Za-z0-9_-]+$") then
+    error("invalid operator mail request ID", 0)
+  end
+  selection(request)
+  -- The receiver executes the lookup and subsequent write on its single Lua
+  -- image lane. The original result remains valid after the target exits.
+  local fields = {1, request.kind, request.session, request.instance_id, subject or "", parent or ""}
+  if request.node then fields[1], fields[7] = 2, request.node end
+  local metadata = remuda.json.encode(remuda.json.array(fields))
+  local row, err = config.mail.operator_request(from.id, id)
+  if err then error("cannot read operator mail request: " .. tostring(err), 0) end
+  if not row then return {id = id, metadata = metadata} end
+  if row.body == nil then error("the committed operator mail request has no sent copy", 0) end
+  if row.metadata ~= metadata or row.body ~= text then
+    error("operator mail request ID already has different content", 0)
+  end
+  return nil, row.message_id
+end
+
+local function send(from, to, text, subject, request)
+  local message = config.deliver({kind = "mail", from = from, to = to, text = text, subject = subject,
+    operator_request = request})
+  config.take_notice(message, to.alias)
+  return message
+end
+
+local function projection(row, owner)
+  local message = remuda.json.decode(row.envelope)
+  local recipients
+  if message.mail_version == 3 then
+    recipients = remuda.json.array({})
+    for _, address in ipairs(message.to) do recipients[#recipients + 1] = {role="to", address=address} end
+    for _, address in ipairs(message.cc) do recipients[#recipients + 1] = {role="cc", address=address} end
+    if owner == message.from.id then
+      local status, err = config.mail.recipient_states(row.message_id, recipients)
+      if not status then error("cannot read recipient states: " .. tostring(err), 0) end
+      local remote = remuda._butler_group_peer.delivery_states(row.message_id)
+      for _, recipient in ipairs(recipients) do
+        local address = recipient.address
+        local node = address.host:match("^cluster:(.+)$")
+        if node and remote[node] then
+          recipient.delivery = remote[node][address.session .. "\0" .. (address.instance_id or "")] or "queued"
+        else recipient.is_read = status[address.id] end
+      end
+    end
+  end
+  return {message_id = row.message_id, thread_id = (message.references or {})[1] or row.message_id,
+    in_reply_to = message.in_reply_to, receipt_of = message.receipt_of, from = message.from,
+    to = message.to[1], subject = message.subject, created_at = message.created_at,
+    text = row.body, is_read = row.is_read == 1, recipients=recipients, forward_of=message.forward_of}
+end
+
+local function find(owner_id, id)
+  local row, err = config.mail.operator_message(owner_id, message_id(id))
+  if err then error("cannot read the operator inbox: " .. tostring(err), 0) end
+  if not row then error("message was not delivered to this operator inbox", 0) end
+  return row
+end
+
+local function open(owner_id, id)
+  local message = projection(find(owner_id, id), owner_id)
+  if not message.is_read then
+    local ok, err = config.mail.operator_read(owner_id, id)
+    if not ok then error("cannot mark the operator message read: " .. tostring(err), 0) end
+    message.is_read = true
+  end
+  return message
+end
+
+local function reply(from, parent, text, request)
+  if parent.from.id == from.id or parent.receipt_of then
+    error("reply needs an incoming message from a session", 0)
+  end
+  local function deliver(message)
+    message.operator_request = request
+    return config.deliver(message)
+  end
+  local message, err, recipient = config.mail.reply(from, parent.message_id, text, false, deliver)
+  if not message then error(err, 0) end
+  config.take_notice(message, recipient.alias)
+  return message.id
+end
+
+local function page(from, target, request, thread)
+  local after = math.tointeger(request.after_seq or 0)
+  if not after or after < 0 then error("invalid message cursor", 0) end
+  local rows, err = config.mail.operator_page(from.id, target, after, PAGE_SIZE + 1, thread)
+  if not rows then error("cannot list the operator inbox: " .. tostring(err), 0) end
+  local messages = {}
+  for i = 1, math.min(#rows, PAGE_SIZE) do messages[#messages + 1] = projection(rows[i]) end
+  return {messages = remuda.json.array(messages), next_after_seq = #rows > PAGE_SIZE and rows[PAGE_SIZE].seq or nil}
+end
+
+local function dispatch(request, from)
+  if type(request) ~= "table" then error("expected an operator mail request", 0) end
+  if request.kind == "list" then
+    local target = request.node and remuda._butler_peer_outbox.target(request) or selected_member(request).id
+    return page(from, target, request)
+  elseif request.kind == "archive" then
+    local member = request.member_id ~= nil and message_id(request.member_id) or nil
+    local thread = request.thread_id ~= nil and message_id(request.thread_id) or nil
+    return page(from, member, request, thread)
+  elseif request.kind == "open" then
+    return open(from.id, request.message_id)
+  elseif request.kind == "send" then
+    local text, subject = body(request.text), checked_subject(request.subject)
+    local remote = request.node and remuda._butler_peer_outbox.target(request)
+    local pending, existing = existing_request(from, request, text, subject or "Message from " .. from.alias)
+    if remote then
+      local id = existing or remuda._butler_peer_outbox.send(from, remote, text, subject, pending)
+      return {message_id = id, delivery = remuda._butler_peer_outbox.status(id)}
+    end
+    if existing then return {message_id = existing} end
+    return {message_id = send(from, selected_member(request), text, subject, pending).id}
+  elseif request.kind == "reply" then
+    local text, id = body(request.text), message_id(request.message_id)
+    local remote = request.node and remuda._butler_peer_outbox.target(request)
+    local pending, existing = existing_request(from, request, text, nil, id)
+    if remote then
+      local sent = existing or remuda._butler_peer_outbox.operator_reply(from, remote, id, text, pending)
+      return {message_id=sent, delivery=remuda._butler_peer_outbox.status(sent)}
+    end
+    if existing then return {message_id = existing} end
+    local agent = selected_member(request)
+    local parent = projection(find(from.id, id))
+    if parent.from.host ~= "local" or parent.from.id ~= agent.id then
+      error("the selected session did not send this message", 0)
+    end
+    return {message_id = reply(from, parent, text, pending)}
+  end
+  return remuda._butler_group_mail.run(from, request)
+end
+
+function M.run(request)
+  return dispatch(request, owner())
+end
+
+local function paired_inbox(request, mailbox_id)
+  local caller = core_caller()
+  if type(caller) ~= "table" or caller.kind ~= "paired_inbox" then
+    error("the paired inbox requires an authorized paired operation", 0)
+  end
+  local from = configured_owner()
+  if mailbox_id ~= from.id then error("the paired inbox mailbox is not configured here", 0) end
+  if type(request) == "table" and (request.kind == "send" or request.kind == "reply"
+      or request.kind == "send_many" or request.kind == "reply_all" or request.kind == "forward")
+      and request.request_id == nil then
+    error("paired inbox writes require a request ID", 0)
+  end
+  return dispatch(request, from)
+end
+
+function M.cli_send(member, text)
+  local from = owner()
+  local _, agent = config.identity.mail_id(member, false)
+  if not config.principal.enforcing(agent) or not config.principal.live(agent) then
+    error("the recipient is not the current registered Butler instance", 0)
+  end
+  local message = send(from, config.identity.mail_address(agent.alias), body(text))
+  return "queued " .. message.id .. " for " .. agent.alias
+end
+
+local function member_sender()
+  local principal = config.principal.resolve(core_caller())
+  local agent = principal.tag == "member" and config.bus.agents[principal.alias]
+  if not agent or not config.principal.enforcing(agent) or not config.principal.live(agent) then
+    error("mail delivery requires a current registered Butler session", 0)
+  end
+  local sender = config.identity.mail_address(principal.alias)
+  sender.session, sender.instance_id = agent.session_name, agent.instance_id
+  return sender
+end
+
+function M.cli_send_to_user(text, subject)
+  local item = send(member_sender(), configured_owner(), body(text), checked_subject(subject))
+  return "queued " .. item.id .. " for operator"
+end
+
+function M.cli_inbox(id)
+  local from = owner()
+  if not id then return config.mail.inbox(from.id, {}) end
+  local item = open(from.id, id)
+  local header = "[" .. item.message_id .. " from " .. item.from.host .. "/" .. item.from.session
+    .. " · " .. item.created_at .. "] " .. item.subject
+  if item.in_reply_to then
+    header = header .. "\n  in reply to " .. item.in_reply_to .. " (thread " .. item.thread_id .. ")"
+  end
+  return header .. "\n" .. item.text
+end
+
+function M.cli_reply(id, text)
+  local from = owner()
+  if not config.identity.is_ulid(id) then return nil end
+  local row, err = config.mail.operator_message(from.id, id)
+  if err then error("cannot read the operator inbox: " .. tostring(err), 0) end
+  if row then return "queued " .. reply(from, projection(row), body(text)) end
+end
+
+remuda._butler_operator_mail = M.run
+remuda._butler_paired_inbox = paired_inbox
+M.configured_owner = configured_owner
+M.selected_member = selected_member
+M.member_sender = member_sender
+remuda._butler_operator_inbox = M

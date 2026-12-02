@@ -1,0 +1,162 @@
+-- Local group conversations share one immutable message and one delivery
+-- record per mailbox. Peer envelopes stay on their versioned path.
+local config = assert(remuda._butler_group_mail_config)
+local operator = assert(config.operator)
+local core_caller = assert(config.principal.core_caller)
+local M = {}
+
+local function identifier(value)
+  if not config.identity.is_ulid(value) then error("expected a Butler message ID", 0) end
+  return value
+end
+
+local function text_body(text)
+  if type(text) ~= "string" or text == "" then error("message body must not be empty", 0) end
+  if #text > 65536 then error("message body exceeds the 64 KiB limit", 0) end
+  return text
+end
+
+local function subject_text(subject)
+  if type(subject) ~= "string" or subject == "" or #subject > 512 or subject:find("%c") then
+    error("invalid message subject", 0)
+  end
+  return subject
+end
+
+local function thread_subject(prefix, subject)
+  if #subject + #prefix <= 512 and subject:sub(1, #prefix) ~= prefix then return prefix .. subject end
+  return subject
+end
+
+local function held_message(sender, id)
+  local row, err = config.mail.operator_message(sender.id, identifier(id))
+  if err then error("cannot read this conversation: " .. tostring(err), 0) end
+  if not row then error("message was not delivered to this mailbox", 0) end
+  return remuda.json.decode(row.envelope), row.body
+end
+
+local function request_record(sender, key, fields, text)
+  if key == nil then return end
+  if type(key) ~= "string" or #key > 128 or not key:match("^[A-Za-z0-9_-]+$") then
+    error("invalid operator mail request ID", 0)
+  end
+  local metadata = remuda.json.encode(remuda.json.array(fields))
+  local prior, err = config.mail.operator_request(sender.id, key)
+  if err then error("cannot read group mail request: " .. tostring(err), 0) end
+  if not prior then return {id=key, metadata=metadata} end
+  if prior.metadata ~= metadata or prior.body ~= text then
+    error("operator mail request ID already has different content", 0)
+  end
+  return nil, prior.message_id
+end
+
+local function pinned_recipients(specs)
+  if type(specs) ~= "table" or #specs == 0 or #specs > 64 then
+    error("select 1 to 64 local recipients", 0)
+  end
+  local pins = remuda.json.array({})
+  for _, spec in ipairs(specs) do
+    if type(spec) ~= "table" or type(spec.session) ~= "string" or spec.session == ""
+        or type(spec.instance_id) ~= "string" or spec.instance_id == ""
+        or (spec.node ~= nil and type(spec.node) ~= "string")
+        or (spec.role ~= "to" and spec.role ~= "cc") then error("select exact local To or CC recipients", 0) end
+    pins[#pins + 1] = remuda.json.array({spec.role, spec.session, spec.instance_id, spec.node})
+  end
+  return pins
+end
+
+local function add(recipient, role, sender, all, seen)
+  if recipient.host == "local" and recipient.id == sender.id then return end
+  local key = recipient.host == "local" and recipient.id
+    or recipient.host .. "\0" .. recipient.session .. "\0" .. (recipient.instance_id or "")
+  local present = seen[key]
+  if present then
+    if role == "to" then present.role = "to" end
+    return
+  end
+  local entry = {address=recipient, role=role}
+  all[#all + 1], seen[key] = entry, entry
+end
+
+local function resolve_prior(address)
+  if address.host:match("^cluster:") then return address end
+  if address.kind == "operator" then
+    local owner = operator.configured_owner()
+    if owner.id ~= address.id then error("the original operator inbox is unavailable", 0) end
+    return owner
+  end
+  local exact = operator.selected_member(address)
+  if address.id ~= "" and exact.id ~= address.id then error("the original recipient instance is unavailable", 0) end
+  return exact
+end
+
+local function stage(sender, recipients, text, fields, record, kind)
+  if #recipients == 0 then error("no other recipients are available", 0) end
+  remuda._butler_group_peer.prepare(sender, recipients, text, fields, kind)
+  local result, err = config.mail.queue_logical(sender, recipients, text, fields, record)
+  if not result then error("cannot save group mail: " .. tostring(err), 0) end
+  for _, recipient in ipairs(recipients) do
+    if recipient.deliver ~= false and recipient.address.kind ~= "operator" then pcall(config.notify, result, recipient.address) end
+  end
+  return {message_id=result.id}
+end
+
+local function reply_all(sender, request)
+  local original = held_message(sender, request.message_id)
+  if original.mail_version ~= 3 then error("reply-all needs a group message", 0) end
+  local text = text_body(request.text)
+  local record, existing = request_record(sender, request.request_id, {3, "reply_all", original.id}, text)
+  if existing then return {message_id=existing} end
+  local recipients, seen = {}, {}
+  local function include(address, role)
+    add(resolve_prior(address), role, sender, recipients, seen)
+  end
+  include(original.from, "to")
+  for _, recipient in ipairs(original.to) do include(recipient, "to") end
+  for _, recipient in ipairs(original.cc) do include(recipient, "cc") end
+  local references = remuda.json.array({})
+  for _, parent in ipairs(original.references or {}) do references[#references + 1] = parent end
+  references[#references + 1] = original.id
+  return stage(sender, recipients, text, {subject=thread_subject("Re: ", original.subject),
+    in_reply_to=original.id, references=references}, record, "reply_all")
+end
+
+local function compose(sender, request)
+  local text, subject, forward_of
+  if request.kind == "forward" then
+    local original, body = held_message(sender, request.message_id)
+    local note = request.text or ""
+    if type(note) ~= "string" then error("invalid forwarding note", 0) end
+    text = text_body(note ~= "" and note .. "\n\n" .. body or body)
+    subject, forward_of = thread_subject("Fwd: ", original.subject), original.id
+  else
+    text = text_body(request.text)
+    subject = subject_text(request.subject or "Message from " .. sender.alias)
+  end
+  local pins = pinned_recipients(request.recipients)
+  local record, existing = request_record(sender, request.request_id, {3, request.kind, subject, forward_of or "", pins}, text)
+  if existing then return {message_id=existing} end
+  local recipients, seen = {}, {}
+  for _, spec in ipairs(request.recipients) do
+    add(remuda._butler_group_peer.target(spec), spec.role, sender, recipients, seen)
+  end
+  return stage(sender, recipients, text, {subject=subject, forward_of=forward_of}, record, request.kind)
+end
+
+function M.run(sender, request)
+  local caller = core_caller()
+  if type(caller) ~= "table" or (caller.kind ~= "outside" and caller.kind ~= "paired_inbox") then
+    error("group mail requires an operator inbox", 0)
+  end
+  local owner = operator.configured_owner()
+  if sender.id ~= owner.id then error("group mail requires an operator inbox", 0) end
+  if request.kind == "reply_all" then return reply_all(owner, request) end
+  if request.kind == "send_many" or request.kind == "forward" then return compose(owner, request) end
+  error("unknown operator mail request", 0)
+end
+
+function M.cli_reply_all(id, text)
+  return "queued " .. reply_all(operator.member_sender(), {message_id=id, text=text}).message_id
+end
+
+remuda._butler_group_mail = M

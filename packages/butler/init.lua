@@ -47,6 +47,8 @@ local RUNTIME_HELPERS = {
   "_butler_task_retry_policy", "_butler_human_active", "_butler_prompt_is_empty",
   "_butler_notice_after", "_butler_notice_clock", "_butler_notice_human_idle",
   "_butler_schedule_env", "_butler_telemetry_for", "_butler_agent_startup",
+  "_butler_operator_mail", "_butler_paired_inbox", "_butler_operator_inbox", "_butler_peer_inbox",
+  "_butler_peer_outbox", "_butler_group_mail", "_butler_group_peer", "_butler_inline_mail",
 }
 
 local function restore_entries(target, snapshot)
@@ -864,6 +866,10 @@ return {
     { name = "butler-read-receipts", every = 30, run = function()
       if booted and host._butler_read_receipts_tick then host._butler_read_receipts_tick() end
     end },
+    { name = "butler-peer-outbox", every = 1, run = function()
+      if booted and host._butler_peer_outbox then host._butler_peer_outbox.tick() end
+      if booted and host._butler_group_peer then host._butler_group_peer.tick() end
+    end },
     { name = "butler-schedule", every = 30, run = function()
       if booted and host._butler_schedule_tick then host._butler_schedule_tick() end
     end },
@@ -1260,9 +1266,16 @@ an uncertain outcome requires inspection before a new request.
           .. "  Without --done, creates no new auto-close request and keeps an earlier one.\n"
           .. "  To send text that starts with -, put -- first: remuda butler send-to-leader -- -text",
         run = function(_, args, caller) return host._butler_command_run("send-to-leader", args, caller) end },
+      { id = "send-to-user", order = 55, verb = "send-to-user",
+        usage = "  remuda butler send-to-user [--subject TEXT] <message...> | - | --file PATH",
+        run = function(_, args, caller) return host._butler_command_run("send-to-user", args, caller) end },
+      { id = "inbox-ready", order = 59, verb = "inbox-ready",
+        usage = "  remuda butler inbox-ready pull | confirm ATTEMPT -",
+        run = function(_, args, caller) return host._butler_command_run("inbox-ready", args, caller) end },
       { id = "inbox", order = 60, verb = "inbox", usage = "  remuda butler inbox [name]",
         run = function(_, args, caller) return host._butler_command_run("inbox", args, caller) end },
       { id = "reply", order = 70, verb = "reply", usage = "  remuda butler reply <message-id> <message...> | - | --file PATH\n"
+          .. "  remuda butler reply --all <message-id> <message...>\n"
           .. "  remuda butler reply <message-id> --attach PATH [caption...]",
         run = function(_, args, caller) return host._butler_command_run("reply", args, caller) end },
       { id = "forward", order = 80, verb = "forward", usage = "  remuda butler forward <message-id> <member> [note...]",

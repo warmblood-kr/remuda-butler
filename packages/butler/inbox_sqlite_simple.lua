@@ -44,6 +44,27 @@ local function insert_legacy(db, root, recipient, line, read, json)
     VALUES (?, ?, ?, ?, ?, ?, ?)]], {recipient, id, envelope, body, line, note or "", read[id] and 1 or 0})
 end
 
+-- New multi-recipient messages share one immutable payload. Existing rows
+-- continue to carry their payload inline, so historic mail needs no backfill.
+function M.prepare_logical(db)
+  checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS simple_messages (
+    message_id TEXT PRIMARY KEY, envelope TEXT NOT NULL, body TEXT NOT NULL)]])
+  checked(db, 'exec', [[CREATE VIEW IF NOT EXISTS readable_inbox AS
+    SELECT i.seq, i.recipient, i.message_id,
+      COALESCE(m.envelope, i.envelope) AS envelope, COALESCE(m.body, i.body) AS body,
+      i.delivery, i.note, i.is_read
+    FROM simple_inbox i LEFT JOIN simple_messages m ON m.message_id = i.message_id]])
+  checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS peer_group_outbox (
+    message_id TEXT NOT NULL, node TEXT NOT NULL, payload TEXT NOT NULL, ack TEXT,
+    next_attempt INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (message_id, node), FOREIGN KEY (message_id) REFERENCES simple_messages(message_id))]])
+  checked(db, 'exec', [[CREATE INDEX IF NOT EXISTS peer_group_outbox_due
+    ON peer_group_outbox (next_attempt) WHERE ack IS NULL]])
+  checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS peer_group_receipts (
+    source TEXT NOT NULL, message_id TEXT NOT NULL, metadata TEXT NOT NULL, ack TEXT NOT NULL,
+    PRIMARY KEY (source, message_id), FOREIGN KEY (message_id) REFERENCES simple_messages(message_id))]])
+end
+
 -- The inbox directory uses hex-encoded recipient names. Import all logs once;
 -- the SQLite transaction commits both the data and the completion marker.
 function M.import(db, root, filenames, json)
@@ -55,6 +76,7 @@ function M.import(db, root, filenames, json)
       delivery TEXT NOT NULL, note TEXT, is_read INTEGER NOT NULL DEFAULT 0,
       UNIQUE(recipient, message_id))]])
     checked(db, 'exec', 'CREATE TABLE IF NOT EXISTS simple_inbox_meta (key TEXT PRIMARY KEY)')
+    M.prepare_logical(db)
     local done = checked(db, 'query', "SELECT key FROM simple_inbox_meta WHERE key = 'imported'")
     if #done == 0 then
       for _, filename in ipairs(filenames) do
@@ -79,13 +101,229 @@ function M.import(db, root, filenames, json)
 end
 
 function M.unread(db, recipient)
-  return db:query('SELECT message_id, envelope, body, delivery, note FROM simple_inbox WHERE recipient = ? AND is_read = 0 ORDER BY seq', {recipient})
+  return db:query('SELECT message_id, envelope, body, delivery, note FROM readable_inbox WHERE recipient = ? AND is_read = 0 ORDER BY seq', {recipient})
 end
 
-function M.deliver(db, recipient, id, envelope, body, delivery, note)
+function M.deliver(db, recipient, id, envelope, body, delivery, note, sender_copy)
+  if sender_copy and sender_copy ~= recipient then
+    -- The operator's sent copy and the member's unread delivery share one commit.
+    return db:exec([[INSERT INTO simple_inbox
+      (recipient, message_id, envelope, body, delivery, note, is_read)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0), (?7, ?2, ?3, ?4, ?5, ?6, 1)]],
+      {recipient, id, envelope, body, delivery, note or '', sender_copy})
+  end
   return db:exec([[INSERT INTO simple_inbox
     (recipient, message_id, envelope, body, delivery, note, is_read)
     VALUES (?, ?, ?, ?, ?, ?, 0)]], {recipient, id, envelope, body, delivery, note or ''})
+end
+
+function M.prepare_operator_requests(db)
+  return db:exec([[CREATE TABLE IF NOT EXISTS operator_requests (
+    owner TEXT NOT NULL, request_id TEXT NOT NULL, metadata TEXT NOT NULL,
+    message_id TEXT NOT NULL, PRIMARY KEY (owner, request_id),
+    FOREIGN KEY (owner, message_id) REFERENCES simple_inbox (recipient, message_id)
+  )]], {})
+end
+
+function M.operator_request(db, owner, request_id)
+  -- Body bytes are already in the committed sent copy; keep only the other
+  -- request fields in the ledger to compare every caller-supplied field.
+  local rows, err = db:query([[SELECT requests.metadata, requests.message_id, sent.body
+    FROM operator_requests AS requests LEFT JOIN readable_inbox AS sent
+      ON sent.recipient = requests.owner AND sent.message_id = requests.message_id
+    WHERE requests.owner = ? AND requests.request_id = ?]], {owner, request_id})
+  if not rows then return nil, err end
+  return rows[1]
+end
+
+local function transaction(db, work)
+  local begun, err = db:exec('BEGIN IMMEDIATE', {})
+  if not begun then return nil, err end
+  local ok, failure = pcall(function()
+    work()
+    checked(db, 'exec', 'COMMIT')
+  end)
+  if not ok then
+    pcall(db.exec, db, 'ROLLBACK', {})
+    return nil, failure
+  end
+  return true
+end
+
+local function deliver_recorded(db, recipient, id, envelope, body, delivery, sender, record)
+  return transaction(db, function()
+    local wrote, why = M.deliver(db, recipient, id, envelope, body, delivery, nil, sender)
+    if not wrote then error(why, 0) end
+    record()
+  end)
+end
+
+local function record_operator_request(db, sender, id, request)
+  checked(db, 'exec', [[INSERT INTO operator_requests (owner, request_id, metadata, message_id)
+    VALUES (?, ?, ?, ?)]], {sender, request.id, request.metadata, id})
+end
+
+function M.deliver_logical(db, sender, id, envelope, body, deliveries, request, group)
+  return transaction(db, function()
+    checked(db, 'exec', 'INSERT INTO simple_messages (message_id, envelope, body) VALUES (?, ?, ?)',
+      {id, envelope, body})
+    for _, delivery in ipairs(deliveries) do
+      checked(db, 'exec', [[INSERT INTO simple_inbox (recipient, message_id, envelope, body, delivery, is_read)
+        VALUES (?, ?, '', '', ?, ?)]], {delivery.recipient, id, delivery.metadata, delivery.read})
+    end
+    if request then record_operator_request(db, sender, id, request) end
+    for _, job in ipairs(group.jobs or {}) do
+      checked(db, 'exec', 'INSERT INTO peer_group_outbox (message_id, node, payload) VALUES (?, ?, ?)',
+        {id, job.node, job.payload})
+    end
+    if group.receipt then
+      local receipt = group.receipt
+      checked(db, 'exec', [[INSERT INTO peer_group_receipts (source, message_id, metadata, ack)
+        VALUES (?, ?, ?, ?)]], {receipt.source, id, receipt.metadata, receipt.ack})
+    end
+  end)
+end
+
+function M.peer_group_receipt(db, source, id)
+  local rows, err = db:query([[SELECT r.metadata, r.ack, m.body FROM peer_group_receipts r
+    JOIN simple_messages m ON r.message_id = m.message_id WHERE r.source = ? AND r.message_id = ?]], {source, id})
+  if not rows then return nil, err end
+  return rows[1]
+end
+
+function M.due_peer_groups(db, now, limit)
+  return db:query([[SELECT message_id, node, payload, attempts FROM peer_group_outbox
+    WHERE ack IS NULL AND next_attempt <= ? ORDER BY next_attempt, rowid LIMIT ?]], {now, limit})
+end
+
+function M.finish_peer_group(db, id, node, ack, next_attempt)
+  if ack then
+    return db:exec([[UPDATE peer_group_outbox SET ack = ?, payload = ''
+      WHERE message_id = ? AND node = ? AND ack IS NULL]], {ack, id, node})
+  end
+  return db:exec([[UPDATE peer_group_outbox SET next_attempt = ?, attempts = attempts + 1
+    WHERE message_id = ? AND node = ? AND ack IS NULL]], {next_attempt, id, node})
+end
+
+function M.peer_group_outcomes(db, id)
+  return db:query('SELECT node, ack FROM peer_group_outbox WHERE message_id = ?', {id})
+end
+
+function M.deliver_operator_request(db, recipient, id, envelope, body, delivery, sender, request)
+  return deliver_recorded(db, recipient, id, envelope, body, delivery, sender, function()
+    record_operator_request(db, sender, id, request)
+  end)
+end
+
+function M.prepare_peer_outbox(db)
+  return transaction(db, function()
+    checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS peer_inbox_outbox (
+      message_id TEXT PRIMARY KEY, sender TEXT NOT NULL, node TEXT NOT NULL, payload TEXT NOT NULL,
+      next_attempt INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, recipient_id TEXT,
+      FOREIGN KEY (sender, message_id) REFERENCES simple_inbox (recipient, message_id)
+    )]])
+    checked(db, 'exec', [[CREATE INDEX IF NOT EXISTS peer_inbox_outbox_due
+      ON peer_inbox_outbox (next_attempt) WHERE recipient_id IS NULL]])
+  end)
+end
+
+function M.stage_peer_outbox(db, sender, id, envelope, body, delivery, node, payload, request)
+  return transaction(db, function()
+    checked(db, 'exec', [[INSERT INTO simple_inbox (recipient, message_id, envelope, body, delivery, is_read)
+      VALUES (?, ?, ?, ?, ?, 1)]], {sender, id, envelope, body, delivery})
+    checked(db, 'exec', [[INSERT INTO peer_inbox_outbox (message_id, sender, node, payload)
+      VALUES (?, ?, ?, ?)]], {id, sender, node, payload})
+    if request then record_operator_request(db, sender, id, request) end
+  end)
+end
+
+function M.due_peer_outbox(db, now, limit)
+  return db:query([[SELECT message_id, node, payload, attempts FROM peer_inbox_outbox
+    WHERE recipient_id IS NULL AND next_attempt <= ? ORDER BY next_attempt, rowid LIMIT ?]], {now, limit})
+end
+
+function M.peer_outbox_outcome(db, id)
+  local rows, err = db:query('SELECT node, recipient_id FROM peer_inbox_outbox WHERE message_id = ?', {id})
+  if not rows then return nil, err end
+  return rows[1]
+end
+
+function M.accept_peer_outbox(db, id, recipient_id)
+  return db:exec([[UPDATE peer_inbox_outbox SET recipient_id = ?, payload = ''
+    WHERE message_id = ? AND recipient_id IS NULL]], {recipient_id, id})
+end
+
+function M.retry_peer_outbox(db, id, next_attempt)
+  return db:exec([[UPDATE peer_inbox_outbox SET next_attempt = ?, attempts = attempts + 1
+    WHERE message_id = ? AND recipient_id IS NULL]], {next_attempt, id})
+end
+
+function M.prepare_peer_deliveries(db)
+  return db:exec([[CREATE TABLE IF NOT EXISTS peer_inbox_deliveries (
+    source TEXT NOT NULL, message_id TEXT NOT NULL, recipient TEXT NOT NULL,
+    recipient_id TEXT NOT NULL, metadata TEXT NOT NULL, PRIMARY KEY (source, message_id),
+    FOREIGN KEY (recipient, message_id) REFERENCES simple_inbox (recipient, message_id)
+  )]], {})
+end
+
+function M.peer_delivery(db, source, id)
+  local rows, err = db:query([[SELECT receipt.recipient_id, receipt.metadata, target.body
+    FROM peer_inbox_deliveries AS receipt LEFT JOIN simple_inbox AS target
+      ON target.recipient = receipt.recipient AND target.message_id = receipt.message_id
+    WHERE receipt.source = ? AND receipt.message_id = ?]], {source, id})
+  if not rows then return nil, err end
+  return rows[1]
+end
+
+function M.deliver_peer(db, recipient, id, envelope, body, delivery, peer)
+  return deliver_recorded(db, recipient, id, envelope, body, delivery, nil, function()
+    checked(db, 'exec', [[INSERT INTO peer_inbox_deliveries (source, message_id, recipient, recipient_id, metadata)
+      VALUES (?, ?, ?, ?, ?)]], {peer.source, id, recipient, peer.recipient_id, peer.metadata})
+  end)
+end
+
+function M.operator_page(db, operator, peer, after, limit, thread)
+  local sql = [[SELECT seq, message_id, envelope, body, is_read FROM readable_inbox
+    WHERE recipient = ? AND seq > ?]]
+  local params = {operator, after}
+  if type(peer) == 'table' then
+    sql = sql .. [[ AND ((json_extract(envelope, '$.from.host') = ?
+      AND json_extract(envelope, '$.from.session') = ? AND json_extract(envelope, '$.from.instance_id') = ?)
+      OR EXISTS (SELECT 1 FROM json_each(envelope, '$.to') AS addr WHERE json_extract(addr.value, '$.host') = ?
+        AND json_extract(addr.value, '$.session') = ? AND json_extract(addr.value, '$.instance_id') = ?)
+      OR EXISTS (SELECT 1 FROM json_each(envelope, '$.cc') AS addr WHERE json_extract(addr.value, '$.host') = ?
+        AND json_extract(addr.value, '$.session') = ? AND json_extract(addr.value, '$.instance_id') = ?))]]
+    params = {operator, after, peer.host, peer.session, peer.instance_id,
+      peer.host, peer.session, peer.instance_id,
+      peer.host, peer.session, peer.instance_id}
+  elseif peer then
+    sql = sql .. [[ AND (json_extract(envelope, '$.from.id') = ?
+      OR EXISTS (SELECT 1 FROM json_each(envelope, '$.to') AS addr WHERE json_extract(addr.value, '$.id') = ?)
+      OR EXISTS (SELECT 1 FROM json_each(envelope, '$.cc') AS addr WHERE json_extract(addr.value, '$.id') = ?))]]
+    params[#params + 1], params[#params + 2], params[#params + 3] = peer, peer, peer
+  end
+  if thread then
+    sql = sql .. [[ AND COALESCE(json_extract(envelope, '$.references[0]'), message_id) = ?]]
+    params[#params + 1] = thread
+  end
+  params[#params + 1] = limit
+  return db:query(sql .. ' ORDER BY seq LIMIT ?', params)
+end
+
+function M.operator_message(db, operator, id)
+  local rows, err = db:query([[SELECT message_id, envelope, body, is_read FROM readable_inbox
+    WHERE recipient = ? AND message_id = ?]], {operator, id})
+  if not rows then return nil, err end
+  return rows[1]
+end
+
+function M.delivery_states(db, id, recipients)
+  local sql = 'SELECT recipient, is_read FROM simple_inbox WHERE message_id = ? AND recipient IN ('
+  local params, placeholders = {id}, {}
+  for _, recipient in ipairs(recipients) do
+    params[#params + 1], placeholders[#placeholders + 1] = recipient, '?'
+  end
+  return db:query(sql .. table.concat(placeholders, ',') .. ')', params)
 end
 
 -- The caller owns the transaction: a caller that reads messages opens one
@@ -121,6 +359,50 @@ function M.mark_read(db, recipient, id, receipt, receipt_id)
     {recipient, id})
 end
 
+-- A ready pull is reserved on the same inbox connection before its payload
+-- can leave the Lua FIFO. A lost result never makes the same delivery due.
+function M.prepare_inline_attempts(db)
+  return db:exec([[CREATE TABLE IF NOT EXISTS inline_mail_attempts (
+    recipient TEXT NOT NULL, message_id TEXT NOT NULL, instance_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL UNIQUE, digest TEXT NOT NULL, receipt INTEGER NOT NULL,
+    confirmed INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (recipient, message_id),
+    FOREIGN KEY (recipient, message_id) REFERENCES simple_inbox (recipient, message_id)
+  )]], {})
+end
+
+function M.inline_candidates(db, recipient)
+  return db:query([[SELECT s.message_id FROM simple_inbox AS s
+    WHERE s.recipient = ? AND s.is_read = 0 AND NOT EXISTS (
+      SELECT 1 FROM inline_mail_attempts AS a
+      WHERE a.recipient = s.recipient AND a.message_id = s.message_id)
+    ORDER BY s.seq]], {recipient})
+end
+
+function M.reserve_inline(db, recipient, id, instance, attempt, digest, receipt)
+  return db:exec([[INSERT OR IGNORE INTO inline_mail_attempts
+    (recipient, message_id, instance_id, attempt_id, digest, receipt)
+    SELECT recipient, message_id, ?, ?, ?, ? FROM simple_inbox
+    WHERE recipient = ? AND message_id = ? AND is_read = 0]],
+    {instance, attempt, digest, receipt and 1 or 0, recipient, id})
+end
+
+function M.inline_attempt(db, recipient, token)
+  local rows, err = db:query([[SELECT message_id, instance_id, digest, receipt, confirmed
+    FROM inline_mail_attempts WHERE recipient = ? AND attempt_id = ?]], {recipient, token})
+  if not rows then return nil, err end
+  return rows[1]
+end
+
+function M.confirm_inline(db, recipient, token, attempt, receipt_id)
+  return transaction(db, function()
+    local wrote, why = M.mark_read(db, recipient, attempt.message_id, attempt.receipt == 1, receipt_id)
+    if not wrote then error(why, 0) end
+    checked(db, 'exec', [[UPDATE inline_mail_attempts SET confirmed = 1
+      WHERE recipient = ? AND attempt_id = ?]], {recipient, token})
+  end)
+end
+
 -- Delivery scan. `recipient` is the hex-encoded mailbox component stored by
 -- mark_read. The original envelope is joined rather than copied into the
 -- intent, so the sender and route come from the durable delivered row.
@@ -147,7 +429,7 @@ function M.pending_local_intent_details(db, recipient)
       i.read_at AS read_at, i.receipt_id AS receipt_id, i.receipt_body AS receipt_body,
       s.envelope AS envelope
     FROM read_receipt_intents i
-    LEFT JOIN simple_inbox s
+    LEFT JOIN readable_inbox s
       ON s.recipient = i.recipient AND s.message_id = i.message_id
     WHERE i.recipient = ? AND i.status = 'pending'
     ORDER BY (i.deferred_at IS NOT NULL),
@@ -161,7 +443,7 @@ function M.pending_intent_details(db, recipient)
       i.matrix_state AS matrix_state, i.matrix_txn_id AS matrix_txn_id,
       i.matrix_event_id AS matrix_event_id, s.envelope AS envelope
     FROM read_receipt_intents i
-    LEFT JOIN simple_inbox s
+    LEFT JOIN readable_inbox s
       ON s.recipient = i.recipient AND s.message_id = i.message_id
     WHERE i.recipient = ? AND i.status = 'pending'
     ORDER BY (i.deferred_at IS NOT NULL),

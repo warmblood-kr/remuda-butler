@@ -8,6 +8,7 @@ core_ref_check
 source "$REPO/tests/lib/isolated_env.sh"
 isolated_env_prepare bir bir
 export REMUDA_NO_UPDATE_CHECK=1
+export REMUDA_BUTLER_OPERATOR_MAILBOX_ID=01ARZ3NDEKTSV4RRFFQ69G5FAV
 mkdir -p "$XDG_DATA_HOME/remuda/mods/butler" "$XDG_DATA_HOME/remuda/butler/mail"/{inboxes,read,messages,objects}
 cp "$REPO/extension.toml" "$XDG_DATA_HOME/remuda/mods/butler/extension.toml"
 cp -R "$REPO/packages" "$XDG_DATA_HOME/remuda/mods/butler/packages"
