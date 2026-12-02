@@ -47,7 +47,7 @@ local RUNTIME_HELPERS = {
   "_butler_task_retry_policy", "_butler_human_active", "_butler_prompt_is_empty",
   "_butler_notice_after", "_butler_notice_clock", "_butler_notice_human_idle",
   "_butler_schedule_env", "_butler_telemetry_for", "_butler_agent_startup",
-  "_butler_operator_mail", "_butler_operator_inbox",
+  "_butler_operator_mail", "_butler_paired_inbox", "_butler_operator_inbox",
 }
 
 local function restore_entries(target, snapshot)

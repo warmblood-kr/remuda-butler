@@ -17,6 +17,14 @@ local function operator_request_cases()
     end
     return
   end
+  local get_caller=remuda.caller
+  remuda.caller=function() return {kind='paired_inbox'} end
+  local accepted,refusal=pcall(remuda._butler_paired_inbox,
+    {kind='list',session=agent.session_name,instance_id=agent.instance_id},
+    os.getenv('REMUDA_BUTLER_OPERATOR_MAILBOX_ID'),{kind='paired_inbox'})
+  remuda.caller=get_caller
+  assert(not accepted and tostring(refusal):find('authorized paired operation',1,true),
+    'ordinary Eval must not be able to impersonate the paired inbox lane')
   local notices=0
   local notify=remuda._butler_notify
   remuda._butler_notify=function() notices=notices+1 end

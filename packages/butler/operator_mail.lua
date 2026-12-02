@@ -1,24 +1,30 @@
 -- The optional local operator mailbox lives beside agent mailboxes, with its
 -- own durable ID and caller admission. It has no terminal or roster row.
 local config = assert(remuda._butler_operator_mail_config)
+local core_caller = assert(config.principal.core_caller)
+local operator_id = config.id
 local M = {}
 local PAGE_SIZE = 10
 
 function M.enabled()
-  return config.id ~= nil
+  return operator_id ~= nil
+end
+
+local function configured_owner()
+  if not M.enabled() then error("the local operator inbox is not configured", 0) end
+  if not config.simple then error("the local operator inbox requires SQLite", 0) end
+  if not config.identity.is_ulid(operator_id) or not operator_id:match("^[0-7]")
+      or config.bus.identity_ids[operator_id] then
+    error("configure a distinct canonical ULID for REMUDA_BUTLER_OPERATOR_MAILBOX_ID", 0)
+  end
+  return {host = "local", id = operator_id, alias = "operator", session = "operator", kind = "operator"}
 end
 
 local function owner()
-  if config.principal.resolve(config.principal.core_caller()).tag ~= "operator" then
+  if config.principal.resolve(core_caller()).tag ~= "operator" then
     error("the operator inbox requires a local operator caller", 0)
   end
-  if not M.enabled() then error("the local operator inbox is not configured", 0) end
-  if not config.simple then error("the local operator inbox requires SQLite", 0) end
-  if not config.identity.is_ulid(config.id) or not config.id:match("^[0-7]")
-      or config.bus.identity_ids[config.id] then
-    error("configure a distinct canonical ULID for REMUDA_BUTLER_OPERATOR_MAILBOX_ID", 0)
-  end
-  return {host = "local", id = config.id, alias = "operator", session = "operator", kind = "operator"}
+  return configured_owner()
 end
 
 local function message_id(value)
@@ -161,6 +167,20 @@ function M.run(request)
   return dispatch(request, owner())
 end
 
+local function paired_inbox(request, mailbox_id)
+  local caller = core_caller()
+  if type(caller) ~= "table" or caller.kind ~= "paired_inbox" then
+    error("the paired inbox requires an authorized paired operation", 0)
+  end
+  local from = configured_owner()
+  if mailbox_id ~= from.id then error("the paired inbox mailbox is not configured here", 0) end
+  if type(request) == "table" and (request.kind == "send" or request.kind == "reply")
+      and request.request_id == nil then
+    error("paired inbox writes require a request ID", 0)
+  end
+  return dispatch(request, from)
+end
+
 function M.cli_send(member, text)
   local from = owner()
   local _, agent = config.identity.mail_id(member, false)
@@ -192,4 +212,5 @@ function M.cli_reply(id, text)
 end
 
 remuda._butler_operator_mail = M.run
+remuda._butler_paired_inbox = paired_inbox
 remuda._butler_operator_inbox = M
