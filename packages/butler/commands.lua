@@ -55,7 +55,7 @@ local USAGE_SECTIONS = {
       .. " (example: remuda butler --agent codex)\n"
       .. "  --headless    start without entering the Remuda TUI\n"
       .. "  An existing root keeps its kind." },
-  { id = "mail", title = "Mail", verbs = { "send", "send-to-leader", "send-to-user", "inbox", "reply", "forward" } },
+  { id = "mail", title = "Mail", verbs = { "send", "send-to-leader", "send-to-user", "inbox", "inbox-ready", "reply", "forward" } },
   { id = "sessions", title = "Sessions and teams",
     verbs = { "sessions", "agents", "launch", "topic", "close", "compact" } },
   { id = "approvals", title = "Approvals", verbs = { "approvals", "approve", "deny", "request-text-approval", "approve-text" } },
@@ -953,6 +953,25 @@ command(55, "send-to-user", "  remuda butler send-to-user [--subject TEXT] <mess
     return remuda._butler_operator_inbox.cli_send_to_user(text, report.values.subject)
   end)
 end)
+local INBOX_READY_USAGE = "  remuda butler inbox-ready pull | confirm ATTEMPT -"
+command(59, "inbox-ready", INBOX_READY_USAGE, function(args, caller)
+  if args[2] == "--help" or args[2] == "-h" then
+    return INBOX_READY_USAGE .. "\nRegistered harnesses call pull only when ready to receive."
+      .. "\nPull prints JSON. A full or preview result includes text, message_id and attempt_id; empty has no message."
+      .. "\nFor a full result, consume the text and pass the same bytes on stdin to confirm."
+      .. "\nA preview stays unread; use remuda butler inbox MESSAGE_ID for the full message."
+  end
+  return cli_result(function()
+    local ready = assert(remuda._butler_inline_mail, "ready delivery is unavailable")
+    local result
+    if args[2] == "pull" and #args == 2 then result = ready.pull()
+    elseif args[2] == "confirm" and args[4] == "-" and #args == 4 then
+      result = ready.confirm(args[3], stdin_message(caller))
+    else error(INBOX_READY_USAGE, 0) end
+    return remuda.json.encode(result)
+  end)
+end)
+
 local INBOX_CLI_SPEC = { name = "remuda butler", verbs = { inbox = { about = "Read your Butler inbox or show one delivered message. Examples: remuda butler inbox; remuda butler inbox 01M...",
   args = { { name = "NAME", help = "Member name or delivered message ID", required = false } }, next = "remuda butler inbox [NAME]" } } }
 command(60, "inbox", "  remuda butler inbox [name]", function(args, caller)

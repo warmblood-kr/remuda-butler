@@ -1132,20 +1132,62 @@ local function queue_logical(from, recipients, text, fields, request)
   return envelope
 end
 
-local function operator_read(name, id)
-  local simple = assert(config.simple)
-  local wrote, err = simple.store.mark_read(simple.db, file_component(name), id, false)
-  if not wrote then return nil, err end
+local function cache_read(name, id)
   if bus.mail_read[name] then bus.mail_read[name][id] = true end
   local unread = mailbox(name)
   for i, message in ipairs(unread) do
     if message == id then table.remove(unread, i); break end
   end
+end
+
+local function operator_read(name, id)
+  local simple = assert(config.simple)
+  local wrote, err = simple.store.mark_read(simple.db, file_component(name), id, false)
+  if not wrote then return nil, err end
+  cache_read(name, id)
+  return true
+end
+
+local inline_ready = false
+local function inline_store()
+  local simple = config.simple
+  if not simple then error("ready delivery requires the SQLite inbox. Next: remuda butler inbox", 0) end
+  if not inline_ready then
+    local ok, err = simple.store.prepare_inline_attempts(simple.db)
+    if not ok then error("cannot prepare ready delivery: " .. tostring(err), 0) end
+    inline_ready = true
+  end
+  return simple.store, simple.db
+end
+
+local function inline_candidates(name)
+  local store, db = inline_store()
+  return store.inline_candidates(db, file_component(name))
+end
+
+local function reserve_inline(name, id, instance, token, digest, receipt)
+  local store, db = inline_store()
+  return store.reserve_inline(db, file_component(name), id, instance, token, digest, receipt)
+end
+
+local function inline_attempt(name, token)
+  local store, db = inline_store()
+  return store.inline_attempt(db, file_component(name), token)
+end
+
+local function confirm_inline(name, token, attempt)
+  local store, db = inline_store()
+  local receipt_id = attempt.receipt == 1 and message_id() or nil
+  local ok, err = store.confirm_inline(db, file_component(name), token, attempt, receipt_id)
+  if not ok then return nil, err end
+  cache_read(name, attempt.message_id)
   return true
 end
 
 remuda._butler_mail = { mailbox = mailbox, queue = queue, reply = reply, forward = forward, forward_delivery = deliver_forward, inbox = inbox, unread = unread, append = append,
   operator_page = operator_page, operator_message = operator_message, operator_read = operator_read,
+  inline_candidates = inline_candidates, reserve_inline = reserve_inline,
+  inline_attempt = inline_attempt, confirm_inline = confirm_inline,
   operator_request = operator_request,
   peer_delivery = peer_delivery, stage_peer_outbox = stage_peer_outbox,
   queue_logical = queue_logical,

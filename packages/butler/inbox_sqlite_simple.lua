@@ -359,6 +359,50 @@ function M.mark_read(db, recipient, id, receipt, receipt_id)
     {recipient, id})
 end
 
+-- A ready pull is reserved on the same inbox connection before its payload
+-- can leave the Lua FIFO. A lost result never makes the same delivery due.
+function M.prepare_inline_attempts(db)
+  return db:exec([[CREATE TABLE IF NOT EXISTS inline_mail_attempts (
+    recipient TEXT NOT NULL, message_id TEXT NOT NULL, instance_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL UNIQUE, digest TEXT NOT NULL, receipt INTEGER NOT NULL,
+    confirmed INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (recipient, message_id),
+    FOREIGN KEY (recipient, message_id) REFERENCES simple_inbox (recipient, message_id)
+  )]], {})
+end
+
+function M.inline_candidates(db, recipient)
+  return db:query([[SELECT s.message_id FROM simple_inbox AS s
+    WHERE s.recipient = ? AND s.is_read = 0 AND NOT EXISTS (
+      SELECT 1 FROM inline_mail_attempts AS a
+      WHERE a.recipient = s.recipient AND a.message_id = s.message_id)
+    ORDER BY s.seq]], {recipient})
+end
+
+function M.reserve_inline(db, recipient, id, instance, attempt, digest, receipt)
+  return db:exec([[INSERT OR IGNORE INTO inline_mail_attempts
+    (recipient, message_id, instance_id, attempt_id, digest, receipt)
+    SELECT recipient, message_id, ?, ?, ?, ? FROM simple_inbox
+    WHERE recipient = ? AND message_id = ? AND is_read = 0]],
+    {instance, attempt, digest, receipt and 1 or 0, recipient, id})
+end
+
+function M.inline_attempt(db, recipient, token)
+  local rows, err = db:query([[SELECT message_id, instance_id, digest, receipt, confirmed
+    FROM inline_mail_attempts WHERE recipient = ? AND attempt_id = ?]], {recipient, token})
+  if not rows then return nil, err end
+  return rows[1]
+end
+
+function M.confirm_inline(db, recipient, token, attempt, receipt_id)
+  return transaction(db, function()
+    local wrote, why = M.mark_read(db, recipient, attempt.message_id, attempt.receipt == 1, receipt_id)
+    if not wrote then error(why, 0) end
+    checked(db, 'exec', [[UPDATE inline_mail_attempts SET confirmed = 1
+      WHERE recipient = ? AND attempt_id = ?]], {recipient, token})
+  end)
+end
+
 -- Delivery scan. `recipient` is the hex-encoded mailbox component stored by
 -- mark_read. The original envelope is joined rather than copied into the
 -- intent, so the sender and route come from the durable delivered row.
