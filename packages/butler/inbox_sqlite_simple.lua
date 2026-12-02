@@ -214,7 +214,7 @@ function M.deliver_peer(db, recipient, id, envelope, body, delivery, peer)
   end)
 end
 
-function M.operator_page(db, operator, peer, after, limit)
+function M.operator_page(db, operator, peer, after, limit, thread)
   local sql = [[SELECT seq, message_id, envelope, body, is_read FROM simple_inbox
     WHERE recipient = ? AND seq > ?]]
   local params = {operator, after}
@@ -229,6 +229,10 @@ function M.operator_page(db, operator, peer, after, limit)
     sql = sql .. [[ AND (json_extract(envelope, '$.from.id') = ?
       OR json_extract(envelope, '$.to[0].id') = ?)]]
     params[#params + 1], params[#params + 2] = peer, peer
+  end
+  if thread then
+    sql = sql .. [[ AND COALESCE(json_extract(envelope, '$.references[0]'), message_id) = ?]]
+    params[#params + 1] = thread
   end
   params[#params + 1] = limit
   return db:query(sql .. ' ORDER BY seq LIMIT ?', params)

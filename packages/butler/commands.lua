@@ -55,7 +55,7 @@ local USAGE_SECTIONS = {
       .. " (example: remuda butler --agent codex)\n"
       .. "  --headless    start without entering the Remuda TUI\n"
       .. "  An existing root keeps its kind." },
-  { id = "mail", title = "Mail", verbs = { "send", "send-to-leader", "inbox", "reply", "forward" } },
+  { id = "mail", title = "Mail", verbs = { "send", "send-to-leader", "send-to-user", "inbox", "reply", "forward" } },
   { id = "sessions", title = "Sessions and teams",
     verbs = { "sessions", "agents", "launch", "topic", "close", "compact" } },
   { id = "approvals", title = "Approvals", verbs = { "approvals", "approve", "deny", "request-text-approval", "approve-text" } },
@@ -920,6 +920,37 @@ command(50, "send-to-leader", "  remuda butler send-to-leader [--done] <message.
       body = checked_message_body(body)
     end
     return remuda._butler_report(from, body, done or nil)
+  end)
+end)
+local SEND_TO_USER_CLI_SPEC = { name = "remuda butler", verbs = {
+  ["send-to-user"] = {
+    about = "Send a new message from your registered session to this node's configured user inbox.",
+    options = { { long = "file", value = "PATH", help = "Read message text from a file" },
+      { long = "subject", value = "TEXT", help = "Start a conversation with this subject" } },
+    args = { { name = "BODY", help = "Message words, or - to read stdin", multiple = true, required = false } },
+    next = "remuda butler send-to-user --help",
+  },
+} }
+command(55, "send-to-user", "  remuda butler send-to-user [--subject TEXT] <message...> | - | --file PATH", function(args, caller)
+  local report = cli_parser(SEND_TO_USER_CLI_SPEC, args)
+  if report.kind == "help" then return report.text end
+  if not report.ok then return remuda.fail(report.text, report.code) end
+  local words = report.values.BODY
+  if type(words) == "string" then words = { words } end
+  words = words or {}
+  return cli_result(function()
+    if not current_agent(caller) then error("send-to-user requires a current registered Butler session", 0) end
+    local text
+    if report.values.file then
+      if #words ~= 0 then error("send-to-user --file takes no message words", 0) end
+      text = file_message(report.values.file, caller)
+    elseif words[1] == "-" then
+      if #words ~= 1 then error("stdin message form takes no extra arguments", 0) end
+      text = stdin_message(caller)
+    else
+      text = table.concat(words, " ")
+    end
+    return remuda._butler_operator_inbox.cli_send_to_user(text, report.values.subject)
   end)
 end)
 local INBOX_CLI_SPEC = { name = "remuda butler", verbs = { inbox = { about = "Read your Butler inbox or show one delivered message. Examples: remuda butler inbox; remuda butler inbox 01M...",

@@ -132,17 +132,25 @@ local function reply(from, parent, text, request)
   return message.id
 end
 
+local function page(from, target, request, thread)
+  local after = math.tointeger(request.after_seq or 0)
+  if not after or after < 0 then error("invalid message cursor", 0) end
+  local rows, err = config.mail.operator_page(from.id, target, after, PAGE_SIZE + 1, thread)
+  if not rows then error("cannot list the operator inbox: " .. tostring(err), 0) end
+  local messages = {}
+  for i = 1, math.min(#rows, PAGE_SIZE) do messages[#messages + 1] = projection(rows[i]) end
+  return {messages = remuda.json.array(messages), next_after_seq = #rows > PAGE_SIZE and rows[PAGE_SIZE].seq or nil}
+end
+
 local function dispatch(request, from)
   if type(request) ~= "table" then error("expected an operator mail request", 0) end
   if request.kind == "list" then
     local target = request.node and remuda._butler_peer_outbox.target(request) or selected_member(request).id
-    local after = math.tointeger(request.after_seq or 0)
-    if not after or after < 0 then error("invalid message cursor", 0) end
-    local rows, err = config.mail.operator_page(from.id, target, after, PAGE_SIZE + 1)
-    if not rows then error("cannot list the operator inbox: " .. tostring(err), 0) end
-    local messages = {}
-    for i = 1, math.min(#rows, PAGE_SIZE) do messages[#messages + 1] = projection(rows[i]) end
-    return {messages = remuda.json.array(messages), next_after_seq = #rows > PAGE_SIZE and rows[PAGE_SIZE].seq or nil}
+    return page(from, target, request)
+  elseif request.kind == "archive" then
+    local member = request.member_id ~= nil and message_id(request.member_id) or nil
+    local thread = request.thread_id ~= nil and message_id(request.thread_id) or nil
+    return page(from, member, request, thread)
   elseif request.kind == "open" then
     return open(from.id, request.message_id)
   elseif request.kind == "send" then
@@ -196,6 +204,18 @@ function M.cli_send(member, text)
   end
   local message = send(from, config.identity.mail_address(agent.alias), body(text))
   return "queued " .. message.id .. " for " .. agent.alias
+end
+
+function M.cli_send_to_user(text, subject)
+  local principal = config.principal.resolve(core_caller())
+  local agent = principal.tag == "member" and config.bus.agents[principal.alias]
+  if not agent or not config.principal.enforcing(agent) or not config.principal.live(agent) then
+    error("send-to-user requires a current registered Butler session", 0)
+  end
+  local sender = config.identity.mail_address(principal.alias)
+  sender.session, sender.instance_id = agent.session_name, agent.instance_id
+  local item = send(sender, configured_owner(), body(text), checked_subject(subject))
+  return "queued " .. item.id .. " for operator"
 end
 
 function M.cli_inbox(id)

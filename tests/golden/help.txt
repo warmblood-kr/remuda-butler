@@ -13,6 +13,7 @@ Mail:
   remuda butler send-to-leader [--done] <message...> | - | --file PATH
   Without --done, creates no new auto-close request and keeps an earlier one.
   To send text that starts with -, put -- first: remuda butler send-to-leader -- -text
+  remuda butler send-to-user [--subject TEXT] <message...> | - | --file PATH
   remuda butler inbox [name]
   remuda butler reply <message-id> <message...> | - | --file PATH
   remuda butler reply <message-id> --attach PATH [caption...]

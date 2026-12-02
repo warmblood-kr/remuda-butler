@@ -1020,9 +1020,9 @@ local function is_unread(name, id)
   return false
 end
 
-local function operator_page(name, peer, after, limit)
+local function operator_page(name, peer, after, limit, thread)
   local simple = assert(config.simple)
-  return simple.store.operator_page(simple.db, file_component(name), peer, after, limit)
+  return simple.store.operator_page(simple.db, file_component(name), peer, after, limit, thread)
 end
 
 local function operator_message(name, id)

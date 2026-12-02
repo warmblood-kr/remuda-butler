@@ -1262,6 +1262,9 @@ an uncertain outcome requires inspection before a new request.
           .. "  Without --done, creates no new auto-close request and keeps an earlier one.\n"
           .. "  To send text that starts with -, put -- first: remuda butler send-to-leader -- -text",
         run = function(_, args, caller) return host._butler_command_run("send-to-leader", args, caller) end },
+      { id = "send-to-user", order = 55, verb = "send-to-user",
+        usage = "  remuda butler send-to-user [--subject TEXT] <message...> | - | --file PATH",
+        run = function(_, args, caller) return host._butler_command_run("send-to-user", args, caller) end },
       { id = "inbox", order = 60, verb = "inbox", usage = "  remuda butler inbox [name]",
         run = function(_, args, caller) return host._butler_command_run("inbox", args, caller) end },
       { id = "reply", order = 70, verb = "reply", usage = "  remuda butler reply <message-id> <message...> | - | --file PATH\n"

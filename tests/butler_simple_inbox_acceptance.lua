@@ -15,6 +15,11 @@ local function operator_request_cases()
     for _,command in ipairs(commands) do
       assert(run(command.request).message_id==command.id, 'replay after restart lost its committed outcome')
     end
+    local archive=run({kind='archive',thread_id=commands[1].id})
+    assert(#archive.messages==3,'archived thread should contain request and both replies')
+    for _,item in ipairs(archive.messages) do assert(item.thread_id==commands[1].id) end
+    assert(#run({kind='archive',member_id='01ARZ3NDEKTSV4RRFFQ69G5FAA'}).messages==0,
+      'an unrelated archive filter must not show this thread')
     return
   end
   local get_caller=remuda.caller
