@@ -628,8 +628,10 @@ local function queue(from, to, text, subject, in_reply_to, references, matrix, r
     local wrote, err
     if config.simple then
       local row = '{"message_id":' .. config.json_quote(id) .. '}'
+      local sent = from.host == "local" and from.kind == "operator"
+        and from.id ~= "" and from.id == config.operator_id and file_component(from.id) or nil
       wrote, err = config.simple.store.deliver(config.simple.db, file_component(recipient_id),
-        id, envelope_json(message, object), body, row)
+        id, envelope_json(message, object), body, row, nil, sent)
     else
       wrote, err = append(disk.inbox, '{"message_id":' .. config.json_quote(id) .. '}\n')
     end
@@ -975,7 +977,30 @@ local function is_unread(name, id)
   return false
 end
 
+local function operator_page(name, peer, after, limit)
+  local simple = assert(config.simple)
+  return simple.store.operator_page(simple.db, file_component(name), peer, after, limit)
+end
+
+local function operator_message(name, id)
+  local simple = assert(config.simple)
+  return simple.store.operator_message(simple.db, file_component(name), id)
+end
+
+local function operator_read(name, id)
+  local simple = assert(config.simple)
+  local wrote, err = simple.store.mark_read(simple.db, file_component(name), id, false)
+  if not wrote then return nil, err end
+  if bus.mail_read[name] then bus.mail_read[name][id] = true end
+  local unread = mailbox(name)
+  for i, message in ipairs(unread) do
+    if message == id then table.remove(unread, i); break end
+  end
+  return true
+end
+
 remuda._butler_mail = { mailbox = mailbox, queue = queue, reply = reply, forward = forward, forward_delivery = deliver_forward, inbox = inbox, unread = unread, append = append,
+  operator_page = operator_page, operator_message = operator_message, operator_read = operator_read,
   -- Local, idempotent receipt delivery. The caller supplies a deterministic
   -- message ID and the original message ID stored as structured `receipt_of`.
   queue_cluster = function(from, to, text, receipt_of, stable_id, created_at)

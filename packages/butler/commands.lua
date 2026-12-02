@@ -856,6 +856,10 @@ command(40, "send", '  remuda butler send <to> <message...> | <to> - | --file PA
   if not send_sender_matches_caller(from, caller) then
     return cli_result(function() error("cannot send with a different sender", 0) end)
   end
+  local operator_inbox = remuda._butler_operator_inbox
+  if from == OPERATOR and operator_inbox and operator_inbox.enabled() and not to:find("@", 1, true) then
+    return cli_result(function() return operator_inbox.cli_send(to, body) end)
+  end
   return cli_result(function() return remuda._butler_send(from, to, body) end)
 end)
 local SEND_TO_LEADER_CLI_SPEC = {
@@ -931,6 +935,11 @@ command(60, "inbox", "  remuda butler inbox [name]", function(args, caller)
   end
   local selector = report.values.NAME
   local caller_identity = current_agent(caller)
+  local operator_inbox = remuda._butler_operator_inbox
+  if not caller_identity and operator_inbox and operator_inbox.enabled()
+      and (not selector or remuda._butler_identity.is_ulid(selector) and mail.find_message(selector)) then
+    return cli_result(function() return operator_inbox.cli_inbox(selector) end)
+  end
   -- Only a ULID may reach a message lookup (it opens messages/<id>.json).
   -- An agent id is also a ULID and falls through to the name form.
   if remuda._butler_identity.is_ulid(selector) and mail.find_message(selector) then
@@ -1026,7 +1035,15 @@ command(70, "reply", "  remuda butler reply <message-id> <message...> | -\n"
   else
     body = checked_message_body(table.concat(body_words, " "))
   end
-  return cli_result(function() return remuda._butler_reply(current_agent(caller) or OPERATOR, message_id, body) end)
+  return cli_result(function()
+    local identity = current_agent(caller)
+    local operator_inbox = remuda._butler_operator_inbox
+    if not identity and operator_inbox and operator_inbox.enabled() then
+      local sent = operator_inbox.cli_reply(message_id, body)
+      if sent then return sent end
+    end
+    return remuda._butler_reply(identity or OPERATOR, message_id, body)
+  end)
 end)
 local FORWARD_CLI_SPEC = {
   name = "remuda butler",

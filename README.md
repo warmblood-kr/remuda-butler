@@ -47,6 +47,15 @@ subcommands now reject missing or extra arguments with parser usage, and
 `--help`/`-h` show each command's declared options and examples. Normal `--help`
 and `-h` now show parser-generated command usage.
 
+For the optional local operator inbox, set `REMUDA_BUTLER_OPERATOR_MAILBOX_ID`
+in the daemon's environment to a dedicated ULID and keep that value across
+restarts. On a core with SQLite inbox and exact caller/instance support, a local
+operator can use `remuda butler send MEMBER TEXT` and read a member's reply
+with `remuda butler inbox` or `remuda butler inbox MESSAGE_ID`. Replies from a
+registered session use the existing `remuda butler reply MESSAGE_ID TEXT`.
+The daemon determines the caller. The configured value identifies where mail
+is stored and can be omitted to keep the existing operator behavior.
+
 Butler requires a running `remuda` daemon and
 the generic Lua/runtime APIs supplied by `remuda-native`, with protocol and
 session policy from `remuda-core`. The package uses sessions, process helpers,

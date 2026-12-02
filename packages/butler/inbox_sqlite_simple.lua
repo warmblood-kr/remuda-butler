@@ -82,10 +82,37 @@ function M.unread(db, recipient)
   return db:query('SELECT message_id, envelope, body, delivery, note FROM simple_inbox WHERE recipient = ? AND is_read = 0 ORDER BY seq', {recipient})
 end
 
-function M.deliver(db, recipient, id, envelope, body, delivery, note)
+function M.deliver(db, recipient, id, envelope, body, delivery, note, sender_copy)
+  if sender_copy and sender_copy ~= recipient then
+    -- The operator's sent copy and the member's unread delivery share one commit.
+    return db:exec([[INSERT INTO simple_inbox
+      (recipient, message_id, envelope, body, delivery, note, is_read)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0), (?7, ?2, ?3, ?4, ?5, ?6, 1)]],
+      {recipient, id, envelope, body, delivery, note or '', sender_copy})
+  end
   return db:exec([[INSERT INTO simple_inbox
     (recipient, message_id, envelope, body, delivery, note, is_read)
     VALUES (?, ?, ?, ?, ?, ?, 0)]], {recipient, id, envelope, body, delivery, note or ''})
+end
+
+function M.operator_page(db, operator, peer, after, limit)
+  local sql = [[SELECT seq, message_id, envelope, body, is_read FROM simple_inbox
+    WHERE recipient = ? AND seq > ?]]
+  local params = {operator, after}
+  if peer then
+    sql = sql .. [[ AND (json_extract(envelope, '$.from.id') = ?
+      OR json_extract(envelope, '$.to[0].id') = ?)]]
+    params[#params + 1], params[#params + 2] = peer, peer
+  end
+  params[#params + 1] = limit
+  return db:query(sql .. ' ORDER BY seq LIMIT ?', params)
+end
+
+function M.operator_message(db, operator, id)
+  local rows, err = db:query([[SELECT message_id, envelope, body, is_read FROM simple_inbox
+    WHERE recipient = ? AND message_id = ?]], {operator, id})
+  if not rows then return nil, err end
+  return rows[1]
 end
 
 -- The caller owns the transaction: a caller that reads messages opens one

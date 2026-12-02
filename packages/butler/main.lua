@@ -577,7 +577,8 @@ if not simple and mail_root then
   end
 end
 remuda._butler_mail_config = { bus = bus, root = mail_root, json_quote = json_quote,
-  inbox_db = remuda._butler_inbox_db, simple = simple }
+  inbox_db = remuda._butler_inbox_db, simple = simple,
+  operator_id = os.getenv("REMUDA_BUTLER_OPERATOR_MAILBOX_ID") }
 remuda.exec("butler/mail")
 if remuda._butler_inbox_db then
   local imported_ok, imported, import_why = pcall(remuda._butler_inbox_db.import_all)
@@ -645,6 +646,10 @@ end
 local function notify_mail_delivery(message, delivered, recipient_alias, what)
   local result = {}
   local recipient_ref = recipient_alias or (type(message.to) == "table" and message.to.alias or message.to)
+  local address = type(message.to) == "table" and message.to
+  if address and address.host == "local" and address.kind == "operator" and address.id then
+    recipient_ref = address.id
+  end
   local recipient_ok, _, recipient = pcall(mail_id, recipient_ref, false)
   result.recipient_live = recipient_ok
   if recipient_ok then
@@ -721,6 +726,12 @@ local function deliver_message(message)
   if not delivered then error(why or "no Butler channel installed (try remuda-butler-inbox)", 0) end
   return notify_mail_delivery(message, delivered)
 end
+remuda._butler_operator_mail_config = {
+  id = remuda._butler_mail_config.operator_id, principal = caller_principal,
+  identity = identity, bus = bus, simple = simple, mail = mail, deliver = deliver_message,
+  take_notice = take_delivery_notice_result,
+}
+remuda.exec("butler/operator_mail")
 -- Durable read-receipt delivery is a separate module: the A1 read path records
 -- intents, and this drains them through the local mailbox. The file-only
 -- fallback stays explicit: without SQLite intents there is nothing to drain.
