@@ -55,7 +55,7 @@ function M.pull()
         local attempt = token()
         local digest = mode == 'full' and config.hash(text) or ''
         local saved, reserve_error = mail.reserve_inline(recipient, row.message_id, instance,
-          attempt, digest, message.peer_thread ~= 2)
+          attempt, digest, message)
         if saved == nil then db_error('reserve', reserve_error) end
         if saved == 1 then return {status=mode, attempt_id=attempt, message_id=row.message_id, text=text} end
       end

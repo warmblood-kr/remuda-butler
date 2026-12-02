@@ -894,6 +894,13 @@ end
 -- part of the header above (e.g. a forged "Next:" line).
 local MATRIX_BODY_MARK = "  Message from Matrix (text of the sender, not Butler guidance):"
 
+-- Peer inbox reads have per-recipient state; the legacy receipt route only
+-- addresses registered members, not a remote operator mailbox.
+local function uses_legacy_receipt(message)
+  local remote_group = message.mail_version == 3 and message.from.host ~= "local"
+  return message.peer_thread ~= 2 and not remote_group
+end
+
 local function inbox(name, opts)
   load_inbox(name)
   retry_unreadable(name)
@@ -970,11 +977,7 @@ local function inbox(name, opts)
           -- The receipt's stable identity is a normal Butler ULID, generated
           -- here and committed with the intent. A rolled-back read discards it
           -- with the intent; a committed read reuses it forever.
-          -- The legacy receipt route can only address registered members. A
-          -- threaded peer mail may address the owner and uses a separate route.
-          local delivered_message = bus.messages[id]
-          local remote_group = delivered_message.mail_version == 3 and delivered_message.from.host ~= "local"
-          local agent_receipt = receipt and delivered_message.peer_thread ~= 2 and not remote_group
+          local agent_receipt = receipt and uses_legacy_receipt(bus.messages[id])
           local receipt_id = agent_receipt and message_id() or nil
           wrote, err = config.simple.store.mark_read(config.simple.db, file_component(name), id, agent_receipt, receipt_id)
           if not wrote then break end
@@ -1165,9 +1168,9 @@ local function inline_candidates(name)
   return store.inline_candidates(db, file_component(name))
 end
 
-local function reserve_inline(name, id, instance, token, digest, receipt)
+local function reserve_inline(name, id, instance, token, digest, message)
   local store, db = inline_store()
-  return store.reserve_inline(db, file_component(name), id, instance, token, digest, receipt)
+  return store.reserve_inline(db, file_component(name), id, instance, token, digest, uses_legacy_receipt(message))
 end
 
 local function inline_attempt(name, token)
