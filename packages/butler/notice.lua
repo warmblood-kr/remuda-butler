@@ -616,6 +616,11 @@ local function pending_notice_text(pending)
 end
 -- Automatic mailbox wakeups: one atomic core send; see deliver_notice below.
 local notice_recovery_error, notice_delivery_uncertain, complete_notice_recovery
+local function inline_owns_notice(alias, id)
+  local inline = remuda._butler_inline_mail
+  return id ~= nil and inline and inline.owns_notice(alias, id)
+end
+
 local function refresh_pending_notice(session, pending)
   if not pending.message_order then return pending end
   local agent = bus.agents[session]
@@ -623,7 +628,8 @@ local function refresh_pending_notice(session, pending)
   local order, notices, message_times, reminders = {}, {}, {}, {}
   for _, id in ipairs(pending.message_order) do
     local notice = pending.message_ids and pending.message_ids[id]
-    if notice and identity and ((pending.reshow and pending.reshow[id]) or mail.is_unread(identity, id)) then
+    if notice and identity and not inline_owns_notice(session, id)
+        and ((pending.reshow and pending.reshow[id]) or mail.is_unread(identity, id)) then
       order[#order + 1], notices[id] = id, notice
       message_times[id] = pending.message_times and pending.message_times[id]
       reminders[id] = pending.reminders and pending.reminders[id]
@@ -1922,6 +1928,7 @@ function remuda._butler_notify(alias, notice, message_id, reshow, reminder, heur
   if not notice_image_current() then return false, "generation_changed" end
   local _, recipient = mail_id(alias, false)
   if notice_id_stuck(alias, message_id) then return false end
+  if inline_owns_notice(alias, message_id) then return false end
   if message_id and not reshow and not mail.is_unread(recipient.id, message_id) then return true end
   local now = notice_now()
   if message_id and not reshow then

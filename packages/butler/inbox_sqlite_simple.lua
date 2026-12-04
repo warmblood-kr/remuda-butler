@@ -394,6 +394,23 @@ function M.inline_attempt(db, recipient, token)
   return rows[1]
 end
 
+function M.inline_reserved(db, recipient, id)
+  local rows, err = db:query([[SELECT 1 FROM inline_mail_attempts WHERE recipient = ? AND message_id = ?]],
+    {recipient, id})
+  if not rows then return nil, err end
+  return #rows ~= 0
+end
+
+function M.release_inline(db, recipient, token)
+  return db:exec([[DELETE FROM inline_mail_attempts
+    WHERE recipient = ? AND attempt_id = ? AND confirmed = 0]], {recipient, token})
+end
+
+function M.confirm_inline_preview(db, recipient, token)
+  return db:exec([[UPDATE inline_mail_attempts SET confirmed = 1
+    WHERE recipient = ? AND attempt_id = ? AND digest = '']], {recipient, token})
+end
+
 function M.confirm_inline(db, recipient, token, attempt, receipt_id)
   return transaction(db, function()
     local wrote, why = M.mark_read(db, recipient, attempt.message_id, attempt.receipt == 1, receipt_id)
