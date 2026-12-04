@@ -540,7 +540,8 @@ local function queue(from, to, text, subject, in_reply_to, references, matrix, r
     return queue_fail("peer thread delivery requires the SQLite inbox", "storage")
   end
   local sent = config.simple and from.host == "local" and from.kind == "operator"
-    and from.id ~= "" and from.id == config.operator_id and file_component(from.id) or nil
+    and from.id ~= "" and from.id == (config.resolve_operator_id and config.resolve_operator_id() or config.operator_id)
+    and file_component(from.id) or nil
   if request and (not sent or not config.root or stable_id or from.id == to.id) then
     return queue_fail("operator request needs a SQLite sent copy and a distinct recipient", "storage")
   end
@@ -725,6 +726,19 @@ end
 
 -- RFC 5322 §3.6.4: in_reply_to is the parent; references are the parent's (or
 -- its in_reply_to), then the parent. JWZ: repeats and self-references drop.
+local function reply_context(parent)
+  local chain = parent.references or {}
+  if #chain == 0 and parent.in_reply_to then chain = { parent.in_reply_to } end
+  local references, seen = {}, {}
+  for _, id in ipairs(chain) do
+    if id ~= parent.id and not seen[id] then references[#references + 1], seen[id] = id, true end
+  end
+  references[#references + 1] = parent.id
+  local subject = parent.subject or "Message"
+  if not subject:match("^Re: ") then subject = "Re: " .. subject end
+  return references, subject
+end
+
 local function reply(caller, parent_id, text, as_operator, deliver, deliver_peer)
   caller = address(caller)
   local allowed, why = may_resend(caller, parent_id, as_operator)
@@ -746,15 +760,7 @@ local function reply(caller, parent_id, text, as_operator, deliver, deliver_peer
     return nil, "Reply to cluster mail with a new message.\nNext: remuda butler send "
       .. to.id .. "@" .. peer .. " TEXT"
   end
-  local chain = parent.references or {}
-  if #chain == 0 and parent.in_reply_to then chain = { parent.in_reply_to } end
-  local references, seen = {}, {}
-  for _, id in ipairs(chain) do
-    if id ~= parent_id and not seen[id] then references[#references + 1], seen[id] = id, true end
-  end
-  references[#references + 1] = parent_id
-  local subject = parent.subject or "Message"
-  if not subject:match("^Re: ") then subject = "Re: " .. subject end
+  local references, subject = reply_context(parent)
   local message = {
     kind = matrix_parent and "matrix_reply" or "mail", from = caller, to = to, text = text, subject = subject,
     in_reply_to = parent_id, references = references,
@@ -1204,6 +1210,7 @@ local function confirm_inline(name, token, attempt)
 end
 
 remuda._butler_mail = { mailbox = mailbox, queue = queue, reply = reply, forward = forward, forward_delivery = deliver_forward, inbox = inbox, unread = unread, append = append,
+  reply_context = reply_context,
   operator_page = operator_page, operator_message = operator_message, operator_read = operator_read,
   inline_candidates = inline_candidates, reserve_inline = reserve_inline,
   inline_attempt = inline_attempt, confirm_inline = confirm_inline,

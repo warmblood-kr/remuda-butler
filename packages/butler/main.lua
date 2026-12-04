@@ -580,9 +580,17 @@ if not simple and mail_root then
     error("SQLite inbox unavailable: remuda.db.open missing", 0)
   end
 end
+local function operator_mailbox_id()
+  local configured = os.getenv("REMUDA_BUTLER_OPERATOR_MAILBOX_ID")
+  if configured ~= nil then return configured end
+  if remuda.cluster and type(remuda.cluster.owner_mailbox_id) == "function" then
+    return remuda.cluster.owner_mailbox_id()
+  end
+end
+
 remuda._butler_mail_config = { bus = bus, root = mail_root, json_quote = json_quote,
   inbox_db = remuda._butler_inbox_db, simple = simple,
-  operator_id = os.getenv("REMUDA_BUTLER_OPERATOR_MAILBOX_ID") }
+  resolve_operator_id = operator_mailbox_id }
 remuda.exec("butler/mail")
 if remuda._butler_inbox_db then
   local imported_ok, imported, import_why = pcall(remuda._butler_inbox_db.import_all)
@@ -741,7 +749,7 @@ local function deliver_message(message)
   return notify_mail_delivery(message, delivered)
 end
 remuda._butler_operator_mail_config = {
-  id = remuda._butler_mail_config.operator_id, principal = caller_principal,
+  resolve_id = operator_mailbox_id, principal = caller_principal,
   identity = identity, bus = bus, simple = simple, mail = mail, deliver = deliver_message,
   take_notice = take_delivery_notice_result,
 }
