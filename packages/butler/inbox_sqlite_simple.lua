@@ -47,6 +47,8 @@ end
 -- New multi-recipient messages share one immutable payload. Existing rows
 -- continue to carry their payload inline, so historic mail needs no backfill.
 function M.prepare_logical(db)
+  checked(db, 'exec', [[CREATE INDEX IF NOT EXISTS simple_inbox_recipient_seq
+    ON simple_inbox (recipient, seq)]])
   checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS simple_messages (
     message_id TEXT PRIMARY KEY, envelope TEXT NOT NULL, body TEXT NOT NULL)]])
   checked(db, 'exec', [[CREATE VIEW IF NOT EXISTS readable_inbox AS
@@ -282,10 +284,14 @@ function M.deliver_peer(db, recipient, id, envelope, body, delivery, peer)
   end)
 end
 
-function M.operator_page(db, operator, peer, after, limit, thread)
+function M.operator_page(db, operator, peer, cursor, limit, thread, backward)
   local sql = [[SELECT seq, message_id, envelope, body, is_read FROM readable_inbox
-    WHERE recipient = ? AND seq > ?]]
-  local params = {operator, after}
+    WHERE recipient = ?]]
+  local params = {operator}
+  if cursor ~= nil then
+    sql = sql .. (backward and ' AND seq < ?' or ' AND seq > ?')
+    params[#params + 1] = cursor
+  end
   if type(peer) == 'table' then
     sql = sql .. [[ AND ((json_extract(envelope, '$.from.host') = ?
       AND json_extract(envelope, '$.from.session') = ? AND json_extract(envelope, '$.from.instance_id') = ?)
@@ -293,9 +299,11 @@ function M.operator_page(db, operator, peer, after, limit, thread)
         AND json_extract(addr.value, '$.session') = ? AND json_extract(addr.value, '$.instance_id') = ?)
       OR EXISTS (SELECT 1 FROM json_each(envelope, '$.cc') AS addr WHERE json_extract(addr.value, '$.host') = ?
         AND json_extract(addr.value, '$.session') = ? AND json_extract(addr.value, '$.instance_id') = ?))]]
-    params = {operator, after, peer.host, peer.session, peer.instance_id,
-      peer.host, peer.session, peer.instance_id,
-      peer.host, peer.session, peer.instance_id}
+    for _ = 1, 3 do
+      params[#params + 1] = peer.host
+      params[#params + 1] = peer.session
+      params[#params + 1] = peer.instance_id
+    end
   elseif peer then
     sql = sql .. [[ AND (json_extract(envelope, '$.from.id') = ?
       OR EXISTS (SELECT 1 FROM json_each(envelope, '$.to') AS addr WHERE json_extract(addr.value, '$.id') = ?)
@@ -307,7 +315,7 @@ function M.operator_page(db, operator, peer, after, limit, thread)
     params[#params + 1] = thread
   end
   params[#params + 1] = limit
-  return db:query(sql .. ' ORDER BY seq LIMIT ?', params)
+  return db:query(sql .. (backward and ' ORDER BY seq DESC LIMIT ?' or ' ORDER BY seq LIMIT ?'), params)
 end
 
 function M.operator_message(db, operator, id)

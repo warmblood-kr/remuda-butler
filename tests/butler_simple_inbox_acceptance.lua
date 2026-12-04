@@ -479,6 +479,62 @@ local function inline_mail_cases()
   principal.core_caller=source
 end
 
+local function operator_history_cases()
+  local run=assert(remuda._butler_operator_mail)
+  local agent=assert(remuda._butler_bus.agents.butler)
+  local notify=remuda._butler_notify
+  remuda._butler_notify=function() end
+  local function send(text, parent)
+    return run({kind=parent and 'reply' or 'send',session=agent.session_name,
+      instance_id=agent.instance_id,text=text,message_id=parent}).message_id
+  end
+  local root=send('History 1')
+  local ids={root}
+  for i=2,13 do ids[i]=send('History '..i,root) end
+  local unrelated=send('Other topic')
+  local function history(cursors)
+    cursors.kind='history'
+    cursors.session=agent.session_name
+    cursors.instance_id=agent.instance_id
+    cursors.thread_id=root
+    return run(cursors)
+  end
+  local function assert_page(page, first, last)
+    assert(#page.messages==last-first+1,'incorrect history page size')
+    for i,message in ipairs(page.messages) do
+      assert(message.message_id==ids[first+i-1] and message.thread_id==root,
+        'history page changed order, repeated a message, or crossed topics')
+    end
+  end
+  local newest=history({})
+  assert_page(newest,4,13)
+  assert(newest.previous_before_seq and newest.newest_seq and not newest.next_after_seq)
+  local older=history({before_seq=newest.previous_before_seq})
+  assert_page(older,1,3)
+  assert(older.newest_seq<newest.previous_before_seq and not older.previous_before_seq)
+  assert_page(run({kind='archive',thread_id=root}),1,10)
+  assert(run({kind='history'}).messages[10].message_id==unrelated,'the archive must begin at its newest page')
+  local scoped_peer=run({kind='history',session=agent.session_name,instance_id=agent.instance_id,
+    node='SHA256:'..('A'):rep(43),thread_id=root})
+  assert(#scoped_peer.messages==0 and not scoped_peer.newest_seq,'peer scope exposed local history')
+  local nothing=history({after_seq=newest.newest_seq})
+  assert(#nothing.messages==0 and not nothing.newest_seq and not nothing.next_after_seq)
+
+  for i=14,24 do ids[i]=send('History '..i,root) end
+  local updates=history({after_seq=newest.newest_seq})
+  assert_page(updates,14,23)
+  assert(updates.next_after_seq==updates.newest_seq and not updates.previous_before_seq)
+  local final=history({after_seq=updates.next_after_seq})
+  assert_page(final,24,24)
+  assert(final.newest_seq>updates.newest_seq and not final.next_after_seq)
+  for _,invalid in ipairs({{before_seq=1,after_seq=1},{before_seq=-1},{before_seq='1'},{after_seq=1.5}}) do
+    assert(not pcall(history,invalid),'malformed history cursor was accepted')
+  end
+  assert(not pcall(run,{kind='history',session=agent.session_name,instance_id='stale'}),
+    'stale session acquired current conversation history')
+  remuda._butler_notify=notify
+end
+
 local function conversation_cases()
   if not remuda._butler_bus.agents.butler.instance_id then
     assert(os.getenv('REMUDA_REQUIRE_CONVERSATION')~='1','core did not register a session instance')
@@ -490,6 +546,7 @@ local function conversation_cases()
   peer_thread_cases()
   peer_outbox_cases()
   group_mail_cases()
+  if phase==1 then operator_history_cases() end
 end
 
 if phase==1 then

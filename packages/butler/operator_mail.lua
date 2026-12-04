@@ -172,25 +172,65 @@ local function follow_up(from, to, id, parent, text, request)
   return send(from, to, text, nil, request, parent).id
 end
 
+local function cursor(value)
+  if value == nil then return nil end
+  local seq = type(value) == "number" and math.tointeger(value)
+  if not seq or seq < 0 then error("invalid message cursor", 0) end
+  return seq
+end
+
+local function fetch_page(from, target, cursor_seq, thread, backward)
+  local rows, err = config.mail.operator_page(from.id, target, cursor_seq, PAGE_SIZE + 1, thread, backward)
+  if not rows then error("cannot list the operator inbox: " .. tostring(err), 0) end
+  local count = math.min(#rows, PAGE_SIZE)
+  local messages = remuda.json.array({})
+  for i = 1, count do
+    messages[i] = projection(rows[backward and count - i + 1 or i])
+  end
+  return messages, rows, count
+end
+
 local function page(from, target, request, thread)
   local after = math.tointeger(request.after_seq or 0)
   if not after or after < 0 then error("invalid message cursor", 0) end
-  local rows, err = config.mail.operator_page(from.id, target, after, PAGE_SIZE + 1, thread)
-  if not rows then error("cannot list the operator inbox: " .. tostring(err), 0) end
-  local messages = {}
-  for i = 1, math.min(#rows, PAGE_SIZE) do messages[#messages + 1] = projection(rows[i]) end
-  return {messages = remuda.json.array(messages), next_after_seq = #rows > PAGE_SIZE and rows[PAGE_SIZE].seq or nil}
+  local messages, rows, count = fetch_page(from, target, after, thread, false)
+  return {messages = messages, next_after_seq = #rows > count and rows[count].seq or nil}
+end
+
+local function selected_target(request)
+  return request.node and remuda._butler_peer_outbox.target(request) or selected_member(request).id
+end
+
+local function history(from, request)
+  local after, before = cursor(request.after_seq), cursor(request.before_seq)
+  if after and before then error("choose either an older or a newer message cursor", 0) end
+  local target
+  if request.session ~= nil or request.instance_id ~= nil or request.node ~= nil then
+    target = selected_target(request)
+  end
+  local thread = request.thread_id ~= nil and message_id(request.thread_id) or nil
+  local backward = after == nil
+  local messages, rows, count = fetch_page(from, target, before or after, thread, backward)
+  local more = #rows > count and rows[count].seq or nil
+  local newest = rows[backward and 1 or count]
+  return {
+    messages = messages,
+    previous_before_seq = backward and more or nil,
+    newest_seq = newest and newest.seq or nil,
+    next_after_seq = not backward and more or nil,
+  }
 end
 
 local function dispatch(request, from)
   if type(request) ~= "table" then error("expected an operator mail request", 0) end
   if request.kind == "list" then
-    local target = request.node and remuda._butler_peer_outbox.target(request) or selected_member(request).id
-    return page(from, target, request)
+    return page(from, selected_target(request), request)
   elseif request.kind == "archive" then
     local member = request.member_id ~= nil and message_id(request.member_id) or nil
     local thread = request.thread_id ~= nil and message_id(request.thread_id) or nil
     return page(from, member, request, thread)
+  elseif request.kind == "history" then
+    return history(from, request)
   elseif request.kind == "open" then
     return open(from.id, request.message_id)
   elseif request.kind == "send" then
