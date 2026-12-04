@@ -659,20 +659,30 @@ local function notify_mail_delivery(message, delivered, recipient_alias, what)
   if recipient_ok then
     -- New mail means more work: a member that reported --done stays open (remuda#606).
     if remuda._butler_done then remuda._butler_done[recipient.alias] = nil end
-    local notice = remuda._butler_notice.mail_notice_text({
-      id = delivered.id,
-      from = message.from,
-      kind = message.kind,
-      in_reply_to = message.in_reply_to,
-      matrix = message.matrix,
-    }, what, recipient.kind)
-    local notify_ok, notified, notify_error =
-      pcall(remuda._butler_notify, recipient.alias, notice, delivered.id)
-    if notify_ok then
-      result.delivered, result.error = notified, notify_error
+    local inline = remuda._butler_inline_mail
+    local attempted, handled = true, false
+    if inline and type(message.from) == "table" and message.from.kind == "operator" then
+      attempted, handled = pcall(inline.present, recipient.alias, delivered.id)
+    end
+    if attempted and handled then
+      result.delivered = handled == "presented"
+      if not result.delivered then result.error = "inline_delivery_unconfirmed" end
     else
-      result.error = notified
-      _butler_session_trace("notice_delivery_error", recipient.alias .. " " .. tostring(notified))
+      local notice = remuda._butler_notice.mail_notice_text({
+        id = delivered.id,
+        from = message.from,
+        kind = message.kind,
+        in_reply_to = message.in_reply_to,
+        matrix = message.matrix,
+      }, what, recipient.kind)
+      local notify_ok, notified, notify_error =
+        pcall(remuda._butler_notify, recipient.alias, notice, delivered.id)
+      if notify_ok then
+        result.delivered, result.error = notified, notify_error
+      else
+        result.error = notified
+        _butler_session_trace("notice_delivery_error", recipient.alias .. " " .. tostring(notified))
+      end
     end
   end
   -- Only a positively typed Matrix sender skips the cache: a missing or

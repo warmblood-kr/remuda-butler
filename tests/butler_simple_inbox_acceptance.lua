@@ -283,6 +283,83 @@ local function group_mail_cases()
   assert(db:exec('DROP TRIGGER drop_cc_delivery',{}))
   local f=assert(io.open(marker,'wb'));f:write(remuda.json.encode({root=root,cc=b.id,forward=forwarded}));f:close()
 end
+local function automatic_inline_cases()
+  local config = assert(remuda._butler_inline_mail_config)
+  local agent = assert(remuda._butler_bus.agents.butler)
+  local marker = os.getenv('XDG_DATA_HOME') .. '/automatic-inline-restart.json'
+  if phase == 2 then
+    local file=assert(io.open(marker,'rb'))
+    local held=remuda.json.decode(file:read('*a')); file:close()
+    for _, id in ipairs(held) do
+      assert(mail.is_unread(agent.id,id), 'automatic preview or uncertain write became read after restart')
+      assert(remuda._butler_inline_mail.owns_notice(agent.alias,id), 'restart lost the inline delivery fence')
+      assert(not remuda._butler_notify(agent.alias,'duplicate pointer',id,true,true))
+      local notices=remuda._butler_bus.notices
+      local previous=notices[agent.alias]
+      notices[agent.alias]={count=1,due_at=0,text='queued pointer',message_order={id},
+        message_ids={[id]='queued pointer'}}
+      remuda._butler_notice.deliver_notice(agent.alias)
+      assert(not notices[agent.alias], 'queued pointer bypassed inline reservation on dispatch')
+      notices[agent.alias]=previous
+      assert(mail.inbox(agent.id,{only=id}):find(id,1,true))
+    end
+    return
+  end
+  local original_receiver, original_notice = config.receiver, remuda._butler_notify
+  local presentations, notices = {}, {}
+  local ready, outcome = true, "presented"
+  local readiness_checks = 0
+  local become_unready = false
+  config.receiver = {
+    ready = function(alias, target)
+      readiness_checks = readiness_checks + 1
+      return ready and (not become_unready or readiness_checks == 1)
+        and alias == agent.alias and target == agent
+    end,
+    present = function(_, id, text)
+      assert(mail.is_unread(agent.id, id), "delivery must follow durable unread storage")
+      assert(not presentations[id], "duplicate inline presentation")
+      presentations[id] = text
+      return outcome
+    end,
+  }
+  remuda._butler_notify = function(_, _, id)
+    notices[id] = (notices[id] or 0) + 1
+    return true
+  end
+  local function send(text)
+    return remuda._butler_operator_mail({kind='send', session=agent.session_name,
+      instance_id=agent.instance_id, text=text}).message_id
+  end
+  local short = send('지금 설계 문서를 만들어 주세요.')
+  assert(presentations[short] and presentations[short]:find('reply to '..short,1,true), 'operator Send did not present the original message')
+  assert(not mail.is_unread(agent.id, short), 'full confirmed presentation remains unread')
+  assert(not notices[short], 'inline delivery also sent a pointer')
+  local long = send(('가나다'):rep(220))
+  assert(presentations[long] and presentations[long]:find('Full message: remuda butler inbox '..long,1,true))
+  assert(mail.is_unread(agent.id, long) and not notices[long], 'preview must stay unread without a second pointer')
+  local long_notice = original_notice(agent.alias, 'old pointer', long, true, true)
+  assert(not long_notice, 'reminder bypassed preview ownership')
+  ready = false
+  local busy = send('바쁜 세션의 인박스에 남습니다.')
+  assert(not presentations[busy] and notices[busy] == 1 and mail.is_unread(agent.id, busy))
+  ready, become_unready, readiness_checks = true, true, 0
+  local changed = send('준비 확인 직후 입력 상태가 바뀝니다.')
+  assert(not presentations[changed] and notices[changed] == 1 and mail.is_unread(agent.id,changed),
+    'stale readiness reached the receiver')
+  assert(not remuda._butler_inline_mail.owns_notice(agent.alias, changed), 'pre-write refusal kept its reservation')
+  become_unready, outcome = false, 'definitely_not_written'
+  local refused = send('확실한 쓰기 거절')
+  assert(notices[refused] == 1 and mail.is_unread(agent.id, refused))
+  outcome = 'uncertain'
+  local uncertain = send('응답 유실')
+  assert(not notices[uncertain] and mail.is_unread(agent.id, uncertain), 'uncertain delivery guessed a receipt or sent a second wakeup')
+  for _, id in ipairs({busy, changed, refused}) do mail.inbox(agent.id,{only=id}) end
+  local file=assert(io.open(marker,'wb'))
+  file:write(remuda.json.encode({long,uncertain})); file:close()
+  config.receiver, remuda._butler_notify = original_receiver, original_notice
+end
+
 local function inline_mail_cases()
   local agent=assert(remuda._butler_bus.agents.butler)
   local config=remuda._butler_inline_mail_config
@@ -348,6 +425,7 @@ local function conversation_cases()
     return
   end
   inline_mail_cases()
+  if phase==1 or phase==2 then automatic_inline_cases() end
   operator_request_cases()
   peer_thread_cases()
   peer_outbox_cases()

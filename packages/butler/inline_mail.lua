@@ -83,4 +83,94 @@ function M.confirm(token_value, text)
   return {status='confirmed', message_id=attempt.message_id}
 end
 
+-- The native queue presents text in the agent conversation independently of the
+-- terminal composer. Only an exact, active binding with a verified empty,
+-- unattached composer may try this; the helper checks the Codex turn as well.
+local function receiver_ready(alias, agent)
+  local helper = remuda._codex_inline_helper
+  if remuda._codex_inline_version ~= 1 or type(helper) ~= 'string' or helper:sub(1, 1) ~= '/'
+      or config.bus.agents[alias] ~= agent then return end
+  local native = agent.native
+  if agent.kind ~= 'codex' or type(native) ~= 'table' or native.mode ~= 'native'
+      or native.kind ~= 'codex' or native.instance ~= agent.instance_id then return end
+  local rows = remuda.ls()
+  for _, row in ipairs(rows) do
+    if row.name == agent.session_name and row.id == native.row_id and row.instance_id == agent.instance_id
+        and row.alive and not row.unavailable and row.attached == false and not row.remote_input_disabled then
+      local screen = remuda.capture(agent.session_name)
+      if type(screen) ~= 'string' or remuda._butler_composer_decision('codex', alias, screen) ~= 'EMPTY' then return end
+      return {helper=helper, binding=native.path, nonce=native.nonce, session=native.session_token or native.row_id,
+        instance=native.instance}
+    end
+  end
+end
+
+local function receiver_present(binding, id, text, attempt)
+  local response = remuda.process.run({argv={binding.helper, '_codex_inline'}, timeout=4,
+    stdin=remuda.json.encode({version=1, binding=binding.binding, nonce=binding.nonce,
+      session=binding.session, instance=binding.instance, request_id='msg_'..attempt,
+      text=text, message_ids=remuda.json.array({id})})})
+  if type(response) ~= 'table' or response.timed_out then return 'uncertain' end
+  local result = remuda.json.decode(response.stdout or '')
+  if type(result) ~= 'table' then return 'uncertain' end
+  if result.outcome == 'presented' and response.code == 0 and result.reason == nil then return 'presented' end
+  if result.outcome == 'definitely_not_written' and type(result.reason) == 'string' then return result.outcome end
+  return 'uncertain'
+end
+
+config.receiver = {ready=receiver_ready, present=receiver_present}
+
+local function same_receiver(before, after)
+  if type(before) ~= 'table' then return before == after end
+  return type(after) == 'table' and before.helper == after.helper
+    and before.binding == after.binding and before.nonce == after.nonce
+    and before.session == after.session and before.instance == after.instance
+end
+
+-- A known pre-write refusal hands this ID back to ordinary notice delivery.
+-- An uncertain result keeps the unread copy available for manual retrieval.
+function M.present(alias, id)
+  local agent = config.bus.agents[alias]
+  if not agent or not principal.enforcing(agent) or not principal.live(agent) then return false end
+  local receiver = config.receiver
+  local checked, binding = pcall(receiver.ready, alias, agent)
+  if not checked or not binding then return false end
+  local row = mail.operator_message(agent.id, id)
+  if not row or row.is_read ~= 0 then return false end
+  local message = remuda.json.decode(row.envelope)
+  if type(message) ~= 'table' then return false end
+  local text, mode = prompt(row, message)
+  if not text then return false end
+  local attempt = token()
+  local digest = mode == 'full' and config.hash(text) or ''
+  local saved = mail.reserve_inline(agent.id, id, agent.instance_id, attempt, digest, message)
+  if saved == 0 then return M.owns_notice(alias, id) and 'uncertain' or nil end
+  if saved ~= 1 then return false end
+  local still_ready, latest = pcall(receiver.ready, alias, agent)
+  if not still_ready or not same_receiver(binding, latest) then
+    return mail.release_inline(agent.id, attempt) ~= 1 and 'uncertain' or nil
+  end
+  local returned, outcome = pcall(receiver.present, binding, id, text, attempt)
+  if returned and outcome == 'definitely_not_written' then
+    return mail.release_inline(agent.id, attempt) ~= 1 and 'uncertain' or nil
+  end
+  if returned and outcome == 'presented' and config.bus.agents[alias] == agent and principal.live(agent) then
+    if mode == 'preview' then
+      if mail.confirm_inline_preview(agent.id, attempt) == 1 then return 'presented' end
+    else
+      local record = mail.inline_attempt(agent.id, attempt)
+      if record and record.instance_id == agent.instance_id and record.digest == digest
+          and mail.confirm_inline(agent.id, attempt, record) then return 'presented' end
+    end
+  end
+  return 'uncertain'
+end
+
+function M.owns_notice(alias, id)
+  local agent = config.bus.agents[alias]
+  if not agent then return false end
+  local ok, reserved = pcall(mail.inline_reserved, agent.id, id)
+  return ok and reserved == true
+end
+
 remuda._butler_inline_mail = M

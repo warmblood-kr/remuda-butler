@@ -1178,6 +1178,22 @@ local function inline_attempt(name, token)
   return store.inline_attempt(db, file_component(name), token)
 end
 
+local function inline_reserved(name, id)
+  if not config.simple then return false end
+  local store, db = inline_store()
+  return store.inline_reserved(db, file_component(name), id)
+end
+
+local function release_inline(name, token)
+  local store, db = inline_store()
+  return store.release_inline(db, file_component(name), token)
+end
+
+local function confirm_inline_preview(name, token)
+  local store, db = inline_store()
+  return store.confirm_inline_preview(db, file_component(name), token)
+end
+
 local function confirm_inline(name, token, attempt)
   local store, db = inline_store()
   local receipt_id = attempt.receipt == 1 and message_id() or nil
@@ -1191,6 +1207,7 @@ remuda._butler_mail = { mailbox = mailbox, queue = queue, reply = reply, forward
   operator_page = operator_page, operator_message = operator_message, operator_read = operator_read,
   inline_candidates = inline_candidates, reserve_inline = reserve_inline,
   inline_attempt = inline_attempt, confirm_inline = confirm_inline,
+  inline_reserved = inline_reserved, release_inline = release_inline, confirm_inline_preview = confirm_inline_preview,
   operator_request = operator_request,
   peer_delivery = peer_delivery, stage_peer_outbox = stage_peer_outbox,
   queue_logical = queue_logical,
