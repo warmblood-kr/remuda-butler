@@ -34,6 +34,12 @@ function M.can_fallback(native)
     and native.reason == "native_dead: binding_missing_after_startup"
 end
 
+function M.native_starting(native, now)
+  if type(native) ~= "table" or native.awaiting_publication ~= true then return false end
+  local since = tonumber(native.awaiting_since)
+  return since ~= nil and now - since <= (native.kind == "claude" and 30 * 60 or 120)
+end
+
 local function notice_bus()
   return remuda._butler_bus
     or (remuda._butler_notice_config and remuda._butler_notice_config.bus) or {}
@@ -307,26 +313,47 @@ local function inline_body_limit()
     and INLINE_BODY_BYTES or LEGACY_INLINE_BODY_BYTES
 end
 
+local terminal_inline
+
+function M.bind_inline_terminal(dialogs)
+  if terminal_inline or type(dialogs.take_inline_terminal) ~= "function" then return end
+  terminal_inline = dialogs.take_inline_terminal(M)
+end
+
 local function inline_current(target)
   local agent = target.agent
   return remuda.butler.send_policy == M and current(target)
-    and agent.kind == "codex" and agent.session_name == target.name
-    and agent.native.generation == target.native.generation
-    and remuda._codex_inline_version == 1 and remuda._codex_inline_helper == target.helper
-    and inline_body_limit() == target.body_bytes
+    and agent.kind == target.kind and agent.session_name == target.name
+    and (target.native == nil or agent.native.generation == target.native.generation)
+    and (target.helper == nil or (remuda._codex_inline_version == 1
+      and remuda._codex_inline_helper == target.helper and inline_body_limit() == target.body_bytes))
+end
+
+local function native_inline_helper(kind)
+  local helper = remuda._codex_inline_helper
+  if kind == "codex" and present_inline and remuda._codex_inline_version == 1
+      and type(helper) == "string" and helper:sub(1, 1) == "/" then
+    return helper
+  end
 end
 
 local function inline_target(alias, agent)
   local target = observe(alias)
-  local binding, helper = target.native, remuda._codex_inline_helper
-  if not present_inline or target.agent ~= agent or target.kind ~= "codex"
-      or target.mode ~= "native" or binding.kind ~= "codex"
-      or type(target.instance) ~= "string" or target.instance == "" or binding.instance ~= target.instance
-      or type(binding.row_id) ~= "string" or binding.row_id == ""
-      or type(agent.session_name) ~= "string" or agent.session_name == ""
-      or type(helper) ~= "string" or helper:sub(1, 1) ~= "/" then return end
-  target.native = frozen_native(binding)
-  target.name, target.helper, target.body_bytes = agent.session_name, helper, inline_body_limit()
+  if target.agent ~= agent or not NATIVE_KINDS[target.kind]
+      or type(target.instance) ~= "string" or target.instance == ""
+      or type(agent.session_name) ~= "string" or agent.session_name == "" then return end
+  local binding = target.native
+  if binding and (binding.kind ~= target.kind or binding.instance ~= target.instance
+      or type(binding.row_id) ~= "string" or binding.row_id == "") then return end
+  local helper
+  if target.mode == "native" then
+    helper = native_inline_helper(target.kind)
+  elseif target.mode ~= "legacy" and not M.can_fallback(binding) then
+    return
+  end
+  if not helper and not terminal_inline then return end
+  target.native, target.name, target.helper = frozen_native(binding), agent.session_name, helper
+  target.body_bytes = helper and inline_body_limit() or INLINE_BODY_BYTES
   return target
 end
 
@@ -341,12 +368,15 @@ local function inline_ready(alias, agent, claim)
   end
   if not target or not inline_current(target) then return end
   for _, row in ipairs(remuda.ls()) do
-    if row.name == target.name and row.id == target.native.row_id
+    if row.name == target.name and type(row.id) == "string" and row.id ~= ""
+        and (target.row_id == nil or row.id == target.row_id)
+        and (target.native == nil or row.id == target.native.row_id)
         and row.instance_id == target.instance and row.alive and not row.unavailable
         and row.attached == false and not row.remote_input_disabled then
       local screen = remuda.capture(target.name)
-      if type(screen) ~= "string" or remuda._butler_composer_decision("codex", alias, screen) ~= "EMPTY"
+      if type(screen) ~= "string" or remuda._butler_composer_decision(target.kind, alias, screen) ~= "EMPTY"
           or not inline_current(target) then return end
+      target.row_id = row.id
       if claim then
         target.rechecked = true
         return claim
@@ -358,16 +388,49 @@ local function inline_ready(alias, agent, claim)
   end
 end
 
+local function inline_terminal(target, text)
+  if not terminal_inline then return "definitely_not_written" end
+  return terminal_inline(target.session, text, function(row)
+    return inline_current(target) and row.recipient_id == target.id
+      and row.instance == target.instance and row.row_id == target.row_id
+  end)
+end
+
+local function handle_native_inline_refusal(target, reason, text)
+  if reason == "binding_missing" then
+    local clock = remuda._butler_notice_clock or os.time
+    if M.native_starting(target.native, clock()) then return "definitely_not_written" end
+    if not inline_current(target) then return "definitely_not_written" end
+    local launch = remuda.butler.native_launch
+    if not launch or type(launch.disable) ~= "function" then return "definitely_not_written" end
+    launch.disable(target.agent, "native_dead: binding_missing_after_startup")
+    target.native = frozen_native(target.agent.native)
+    target.helper = nil
+  elseif reason ~= "unsupported_platform" and reason ~= "version_unsupported" then
+    return "definitely_not_written"
+  end
+  return inline_terminal(target, text)
+end
+
 local function inline_present(claim, id, text, attempt)
   local target = inline_claims[claim]
   if not target or not target.rechecked then return "definitely_not_written" end
   inline_claims[claim] = nil
   if not inline_current(target) then return "definitely_not_written" end
+  if not target.helper then return inline_terminal(target, text) end
   local binding = target.native
-  return present_inline({
+  local outcome, reason = present_inline({
     binding = binding.path, nonce = binding.nonce, session = binding.session_token or binding.row_id,
     instance = target.instance, request_id = "msg_" .. attempt, text = text, message_ids = { id },
   }, target.helper)
+  if outcome == "definitely_not_written" then
+    return handle_native_inline_refusal(target, reason, text)
+  end
+  if outcome == "presented" and inline_current(target) then
+    -- Exact presentation proves the manifest has already published.
+    target.agent.native.awaiting_publication, target.agent.native.awaiting_since = nil, nil
+  end
+  return outcome
 end
 
 M.inline_receiver = { ready = inline_ready, present = inline_present }

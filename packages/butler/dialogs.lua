@@ -777,7 +777,7 @@ end
 -- with a transport limitation, the notice path records that explicit reason.
 local NOTICE_TEXT_PREFIXES = { 'Butler message ' }
 
-local function fallback_composer_ready(name, agent)
+local function guarded_composer_ready(name, agent)
   local checked, state = pcall(remuda.session, name)
   if not checked or type(state) ~= 'table' or state.is_busy ~= false then
     return false, 'session input is busy'
@@ -795,35 +795,43 @@ local function fallback_composer_ready(name, agent)
   return true
 end
 
-local function automatic_notice_send(name, text, message_ids, still_current, fallback)
+local function valid_notice(text, message_ids)
+  if type(text) ~= 'string' or text == '' or #text > 1024 or text:find('[%z\r\n]') then
+    return false
+  end
+  local generated = text:match('^%d+ new Butler message') ~= nil
+  for _, prefix in ipairs(NOTICE_TEXT_PREFIXES) do
+    if text:sub(1, #prefix) == prefix then generated = true end
+  end
+  if not generated or type(message_ids) ~= 'table' or #message_ids < 1 then return false end
+  -- A coalesced notice can name any number of unread messages.
+  for _, id in ipairs(message_ids) do
+    if type(id) ~= 'string' or not id:match('^%w+$') then return false end
+  end
+  return true
+end
+
+local function mail_terminal_send(alias, text, still_current, guarded)
   if butler.dialogs ~= M or not M._installed then return false, 'dialogs_unavailable' end
+  if type(alias) ~= 'string' or alias == '' or (still_current ~= nil and type(still_current) ~= 'function') then
+    return false, 'invalid_notice'
+  end
+  local registered = bus.agents[alias]
+  local name = registered and registered.session_name or alias
   local originals = remuda._butler_dialog_originals
   local send = originals and originals.send
-  if fallback then
+  if guarded then
     if remuda._input_instance_bound_version ~= 1 then return false, 'send_unavailable' end
     send = remuda._input_type_text_if_instance
     if type(still_current) ~= 'function' then return false, 'invalid_notice' end
   end
   if type(send) ~= 'function' then return false, 'send_unavailable' end
-  if type(name) ~= 'string' or name == '' or type(text) ~= 'string' then return false, 'invalid_notice' end
-  if text == '' or #text > 1024 or text:find('[%z\r\n]') then return false, 'invalid_notice' end
-  local generated = text:match('^%d+ new Butler message') ~= nil
-  for _, prefix in ipairs(NOTICE_TEXT_PREFIXES) do
-    if text:sub(1, #prefix) == prefix then generated = true end
-  end
-  if not generated then return false, 'invalid_notice' end
-  -- Coalescing has no ID cap: a burst or a reload may queue any number of
-  -- unread messages, and the one notice names all of them.
-  if type(message_ids) ~= 'table' or #message_ids < 1 then return false, 'invalid_notice' end
-  for _, id in ipairs(message_ids) do
-    if type(id) ~= 'string' or not id:match('^%w+$') then return false, 'invalid_notice' end
-  end
-  if still_current ~= nil and type(still_current) ~= 'function' then return false, 'invalid_notice' end
   -- Canonical identity field: launch stores the live session instance here
   -- (dialogs.check uses the same one; session_instance_id is not that field).
   local function preflight()
-    local agent = bus.agents[name]
+    local agent = bus.agents[alias]
     if not agent then return nil, 'session_unknown' end
+    if agent ~= registered or (agent.session_name or alias) ~= name then return nil, 'session_changed' end
     local row
     for _, candidate in ipairs(remuda.ls()) do
       if candidate.name == name then row = candidate end
@@ -835,12 +843,8 @@ local function automatic_notice_send(name, text, message_ids, still_current, fal
       if type(actual) ~= 'string' or actual == '' then return nil, 'session_instance_missing' end
       if actual ~= expected then return nil, 'session_replaced' end
     end
-    if fallback then
-      local native = agent.native
-      local policy = butler.send_policy
-      if agent.kind ~= 'codex' or not policy or not policy.can_fallback(native)
-          or type(expected) ~= 'string' or expected == ''
-          or type(row.id) ~= 'string' or row.id == '' or native.row_id ~= row.id then
+    if guarded then
+      if type(expected) ~= 'string' or expected == '' or type(row.id) ~= 'string' or row.id == '' then
         return nil, 'session_replaced'
       end
       if row.unavailable or row.remote_input_disabled ~= false then return nil, 'session_not_live' end
@@ -878,8 +882,8 @@ local function automatic_notice_send(name, text, message_ids, still_current, fal
   if not audit(name, agent, state, 'automatic-mail-wakeup', 'send', 'transport_only') then
     return false, 'audit_unavailable'
   end
-  if fallback then
-    local ready, reason = fallback_composer_ready(name, agent)
+  if guarded then
+    local ready, reason = guarded_composer_ready(name, agent)
     if not ready then return false, reason end
   end
   -- The audit append can yield. Recheck the exact agent record, the exact
@@ -891,7 +895,7 @@ local function automatic_notice_send(name, text, message_ids, still_current, fal
     audit(name, agent, state, 'automatic-mail-wakeup-result', 'send', 'not_written')
     return false, again
   end
-  if rechecked ~= agent or again ~= actual or bus.agents[name] ~= agent
+  if rechecked ~= agent or again ~= actual or bus.agents[alias] ~= agent
       or not M._installed or butler.dialogs ~= M then
     audit(name, agent, state, 'automatic-mail-wakeup-result', 'send', 'not_written')
     return false, 'session_changed'
@@ -910,7 +914,7 @@ local function automatic_notice_send(name, text, message_ids, still_current, fal
       return false, 'journal_generation_changed'
     end
   end
-  if fallback then
+  if guarded then
     -- The Core pins the instance for the entire write. Composer and attachment
     -- checks above are observations, so any unconfirmed write stays uncertain.
     local ok, status = pcall(send, name, again, text)
@@ -936,11 +940,37 @@ local function automatic_notice_send(name, text, message_ids, still_current, fal
 end
 
 function M.automatic_notice_send(name, text, message_ids, still_current)
-  return automatic_notice_send(name, text, message_ids, still_current, false)
+  if not valid_notice(text, message_ids) then return false, 'invalid_notice' end
+  return mail_terminal_send(name, text, still_current, false)
 end
 
 function M.fallback_notice_send(name, text, message_ids, still_current)
-  return automatic_notice_send(name, text, message_ids, still_current, true)
+  if not valid_notice(text, message_ids) or type(still_current) ~= 'function' then
+    return false, 'invalid_notice'
+  end
+  return mail_terminal_send(name, text, function(row)
+    local agent = bus.agents[name]
+    local native = agent and agent.native
+    return butler.send_policy.can_fallback(native) and native.row_id == row.row_id
+      and still_current(row)
+  end, true)
+end
+
+local inline_input_taken = false
+function M.take_inline_terminal(owner)
+  if inline_input_taken or owner ~= butler.send_policy or not M._installed then return end
+  inline_input_taken = true
+  -- The input policy holds this capability privately. Its single-use claim
+  -- and durable reservation surround this final instance-bound write.
+  return function(alias, text, still_current)
+    if type(text) ~= 'string' or text == '' or #text > 2208
+        or text:find('[%z\1-\9\11-\31\127]') or text:find('\194[\128-\159]') then
+      return 'definitely_not_written'
+    end
+    local sent, reason = mail_terminal_send(alias, text, still_current, true)
+    if sent then return 'submitted' end
+    return reason == 'input outcome is uncertain' and 'uncertain' or 'definitely_not_written'
+  end
 end
 
 function M.install()

@@ -673,7 +673,7 @@ local function notify_mail_delivery(message, delivered, recipient_alias, what)
       attempted, handled = pcall(inline.present, recipient.alias, delivered.id)
     end
     if attempted and handled then
-      result.delivered = handled == "presented"
+      result.delivered = handled == "presented" or handled == "submitted"
       if not result.delivered then result.error = "inline_delivery_unconfirmed" end
     else
       local notice = remuda._butler_notice.mail_notice_text({
@@ -1196,6 +1196,7 @@ remuda.exec("butler/dialogs")
 remuda.exec("butler/dialog_owner_notice")
 remuda.exec("butler/dialog_approval")
 remuda.butler.dialogs.install()
+remuda.butler.send_policy.bind_inline_terminal(remuda.butler.dialogs)
 remuda.exec("butler/input_queue")
 remuda.exec("butler/owner_refresh")
 remuda.exec("butler/owner_input")

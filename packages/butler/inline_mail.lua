@@ -110,9 +110,13 @@ function M.present(alias, id)
   if returned and outcome == 'definitely_not_written' then
     return mail.release_inline(agent.id, attempt) ~= 1 and 'uncertain' or nil
   end
+  if returned and outcome == 'submitted' then
+    if mail.complete_inline_unread(agent.id, attempt) == 1 then return 'submitted' end
+    return 'uncertain'
+  end
   if returned and outcome == 'presented' and config.bus.agents[alias] == agent and principal.live(agent) then
     if mode == 'preview' then
-      if mail.confirm_inline_preview(agent.id, attempt) == 1 then return 'presented' end
+      if mail.complete_inline_unread(agent.id, attempt) == 1 then return 'presented' end
     else
       local record = mail.inline_attempt(agent.id, attempt)
       if record and record.instance_id == agent.instance_id and record.digest == digest

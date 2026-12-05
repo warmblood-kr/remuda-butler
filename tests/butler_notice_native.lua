@@ -863,4 +863,83 @@ for _, previous in ipairs({
   assert(unread.n1)
 end
 
-print("ok - native notices and guarded fallback use one canonical Inbox pointer")
+-- Body delivery shares the real guarded writer used by fallback notices.
+local policy = remuda.butler.send_policy
+policy.bind_inline_terminal(remuda.butler.dialogs)
+local receiver = policy.inline_receiver
+local body = string.rep("한", 682) .. "ab\n\nmessage from user at 2026-12-05T10:00:00Z · reply to n1"
+local function inline_fixture(response, pty_status)
+  local agent = fallback_fixture()
+  agent.session_name = "lead"
+  remuda._codex_inline_version, remuda._codex_inline_helper = 1, "/fixture/remuda"
+  remuda._codex_inline_body_bytes = 2048
+  remuda.process.run = function(options)
+    if options.argv[2] == "_codex_inline" then
+      spawns[#spawns + 1] = options
+      assert(codec.decode(options.stdin).text == body, "actual adapter preserves the 2 KiB body")
+      return {code=0, stdout=literal(response)}
+    end
+    error("unexpected helper")
+  end
+  remuda._input_type_text_if_instance = function(name, instance, text)
+    assert(name == "lead" and instance == "instance-1" and text == body)
+    pty_sends = pty_sends + 1
+    return pty_status or "submitted"
+  end
+  return agent
+end
+local function inline_claim(agent)
+  local claim, limit = receiver.ready("lead", agent)
+  assert(claim and limit == 2048)
+  assert(receiver.ready("lead", agent, claim) == claim)
+  return claim
+end
+local function present(claim)
+  return receiver.present(claim, "n1", body, "fixture")
+end
+local function not_written(reason)
+  return {outcome="definitely_not_written", reason=reason}
+end
+
+local inline_agent = inline_fixture({outcome="presented"})
+inline_agent.native.awaiting_publication, inline_agent.native.awaiting_since = true, now
+assert(present(inline_claim(inline_agent)) == "presented" and pty_sends == 0 and #spawns == 1)
+assert(not inline_agent.native.awaiting_publication, "confirmed native input proves publication")
+local same_native = inline_agent.native
+local missing_response = inline_fixture(not_written("binding_missing"))
+missing_response.native = same_native
+local claim = inline_claim(missing_response)
+assert(present(claim) == "submitted" and pty_sends == 1 and #spawns == 1)
+assert(missing_response.native.mode == "disabled")
+assert(present(claim) == "definitely_not_written" and pty_sends == 1, "claim submits once")
+
+inline_agent = inline_fixture(not_written("binding_missing"))
+inline_agent.native.awaiting_publication, inline_agent.native.awaiting_since = true, now
+assert(present(inline_claim(inline_agent)) == "definitely_not_written" and pty_sends == 0)
+assert(inline_agent.native.mode == "native", "fresh binding can still publish")
+
+for _, reason in ipairs({"busy", "endpoint_unverified", "invalid_binding"}) do
+  inline_agent = inline_fixture(not_written(reason))
+  assert(present(inline_claim(inline_agent)) == "definitely_not_written" and pty_sends == 0, reason)
+end
+inline_agent = inline_fixture({outcome="uncertain", reason="transport"})
+assert(present(inline_claim(inline_agent)) == "uncertain" and pty_sends == 0)
+inline_agent = inline_fixture(not_written("version_unsupported"), "late")
+assert(present(inline_claim(inline_agent)) == "uncertain" and pty_sends == 1)
+assert(inline_agent.native.mode == "native", "an older agent may still receive native notices")
+
+inline_agent = inline_fixture(nil)
+inline_agent.native = nil
+assert(present(inline_claim(inline_agent)) == "submitted" and pty_sends == 1 and #spawns == 0)
+for _, reason in ipairs({"attached", "recent human input", "input disabled", "busy", "draft", "unknown composer", "replacement session", "missing bound sender"}) do
+  inline_agent = inline_fixture(nil)
+  inline_agent.native = nil
+  claim = inline_claim(inline_agent)
+  unsafe[reason]()
+  assert(present(claim) == "definitely_not_written" and pty_sends == 0, reason)
+end
+inline_agent = inline_fixture(nil)
+inline_agent.kind, inline_agent.native = "unknown", nil
+assert(receiver.ready("lead", inline_agent) == nil and pty_sends == 0)
+
+print("ok - native notices and inline bodies share guarded terminal delivery")

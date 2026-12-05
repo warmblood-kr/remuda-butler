@@ -1177,8 +1177,6 @@ local NATIVE_REQUEST_BYTES = 16
 -- A fresh launch may race manifest/MCP publication. Only that binding may park
 -- on `binding_missing`, and only for a bounded startup window: a missing
 -- manifest on an adopted/reloaded binding is dead, not indefinite startup.
-local NATIVE_STARTUP_WINDOW_S = 120
-local CLAUDE_STARTUP_WINDOW_S = 30 * 60
 -- The lead-approved bounded presence watcher: only after a typed
 -- binding_missing on a known initializing launch, and never as a typing gate.
 local NATIVE_WATCH_S = 0.05
@@ -1490,18 +1488,10 @@ local function native_target(session, native, still_current)
   return row
 end
 
-local function startup_window(kind)
-  return kind == "claude" and CLAUDE_STARTUP_WINDOW_S or NATIVE_STARTUP_WINDOW_S
-end
-
--- A proven pre-write `binding_missing` parks only a freshly launched binding,
--- inside its bounded publication window. Anything else treats it as a dead
--- binding: a formerly-published manifest cannot vanish into endless waiting.
+-- Only a fresh launch may still be waiting for an absent manifest to publish.
 local function missing_manifest_is_startup(native)
-  if type(native) ~= "table" or native.awaiting_publication ~= true then return false end
-  local since = tonumber(native.awaiting_since)
-  if not since then return false end
-  return notice_now() - since <= startup_window(native.kind)
+  local policy = remuda.butler and remuda.butler.send_policy
+  return policy and policy.native_starting(native, notice_now())
 end
 
 -- Only the core's typed `binding_missing` may park. A generic

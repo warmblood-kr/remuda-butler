@@ -412,12 +412,17 @@ local function automatic_inline_cases()
   become_unready, outcome = false, 'definitely_not_written'
   local refused = send('확실한 쓰기 거절')
   assert(notices[refused] == 1 and mail.is_unread(agent.id, refused))
+  outcome = 'submitted'
+  local submitted = send('터미널로 제출한 본문')
+  assert(presentations[submitted] and not notices[submitted] and mail.is_unread(agent.id, submitted),
+    'terminal submission must not mark read or emit a second pointer')
+  assert(remuda._butler_inline_mail.owns_notice(agent.alias, submitted))
   outcome = 'uncertain'
   local uncertain = send('응답 유실')
   assert(not notices[uncertain] and mail.is_unread(agent.id, uncertain), 'uncertain delivery guessed a receipt or sent a second wakeup')
   for _, id in ipairs({busy, changed, refused}) do mail.inbox(agent.id,{only=id}) end
   local file=assert(io.open(marker,'wb'))
-  file:write(remuda.json.encode({long,uncertain})); file:close()
+  file:write(remuda.json.encode({long,submitted,uncertain})); file:close()
   config.receiver, remuda._butler_notify = original_receiver, original_notice
 end
 

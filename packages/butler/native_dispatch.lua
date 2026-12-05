@@ -19,6 +19,7 @@ function M.verb(kind) return VERBS[kind] end
 local VERSION = 1
 local DEFAULT_TIMEOUT = 15
 local MAX_TEXT = 1024
+local MAX_INLINE_TEXT = 2 * 1024 + 160
 local MAX_REQUEST_ID = 128
 local MAX_ID = 128
 
@@ -328,7 +329,7 @@ end
 -- Inline content uses a distinct Core contract. Notice queue admission does
 -- not attest that a message appeared as user input in the bound conversation.
 local function inline_text(text, ids)
-  return #ids == 1 and type(text) == "string" and #text > 0 and #text <= MAX_TEXT
+  return #ids == 1 and type(text) == "string" and #text > 0 and #text <= MAX_INLINE_TEXT
 end
 
 local function present_inline(fields, helper)
@@ -346,7 +347,7 @@ local function present_inline(fields, helper)
   if response.outcome == "presented" and result.code == 0
       and response.reason == nil then return "presented" end
   if response.outcome == "definitely_not_written" and response.reason and response.reason ~= "" then
-    return "definitely_not_written"
+    return "definitely_not_written", response.reason
   end
   return "uncertain"
 end

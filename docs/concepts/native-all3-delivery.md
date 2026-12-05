@@ -122,3 +122,14 @@ A submitted pointer is recorded as `accepted_unread`. The recipient reads the
 message through the Inbox. Native acceptance and uncertainty retain their
 reservations and suppress a repeat attempt for the same message. An unconfirmed
 terminal write likewise retains an `uncertain` reservation.
+
+Conversation inline delivery selects the current input capability behind the
+same instance-bound guard. Native presentation is preferred when available.
+A missing Codex binding after publication, an unsupported inline helper, or
+a supported harness without native inline input can use the terminal. A busy
+agent, an unverified identity, or an uncertain native attempt cannot switch
+that attempt to PTY.
+
+A terminal submission settles the inline attempt and retains it as unread.
+Exact native presentation of a full body can mark it read. Previews and
+uncertain writes remain unread and keep their reservation across restart.

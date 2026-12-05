@@ -1195,9 +1195,9 @@ local function release_inline(name, token)
   return store.release_inline(db, file_component(name), token)
 end
 
-local function confirm_inline_preview(name, token)
+local function complete_inline_unread(name, token)
   local store, db = inline_store()
-  return store.confirm_inline_preview(db, file_component(name), token)
+  return store.complete_inline_unread(db, file_component(name), token)
 end
 
 local function confirm_inline(name, token, attempt)
@@ -1214,7 +1214,7 @@ remuda._butler_mail = { mailbox = mailbox, queue = queue, reply = reply, forward
   operator_page = operator_page, operator_message = operator_message, operator_read = operator_read,
   inline_candidates = inline_candidates, reserve_inline = reserve_inline,
   inline_attempt = inline_attempt, confirm_inline = confirm_inline,
-  inline_reserved = inline_reserved, release_inline = release_inline, confirm_inline_preview = confirm_inline_preview,
+  inline_reserved = inline_reserved, release_inline = release_inline, complete_inline_unread = complete_inline_unread,
   operator_request = operator_request,
   peer_delivery = peer_delivery, stage_peer_outbox = stage_peer_outbox,
   queue_logical = queue_logical,
