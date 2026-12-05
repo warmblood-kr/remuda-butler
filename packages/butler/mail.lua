@@ -1031,9 +1031,14 @@ local function is_unread(name, id)
   return false
 end
 
-local function operator_page(name, peer, after, limit, thread)
+local function operator_page(name, peer, cursor, limit, thread, backward)
   local simple = assert(config.simple)
-  return simple.store.operator_page(simple.db, file_component(name), peer, after, limit, thread)
+  return simple.store.operator_page(simple.db, file_component(name), peer, cursor, limit, thread, backward)
+end
+
+local function operator_topics(name, threads)
+  local simple = assert(config.simple)
+  return simple.store.operator_topics(simple.db, file_component(name), remuda.json.encode(remuda.json.array(threads)))
 end
 
 local function operator_message(name, id)
@@ -1211,7 +1216,7 @@ end
 
 remuda._butler_mail = { mailbox = mailbox, queue = queue, reply = reply, forward = forward, forward_delivery = deliver_forward, inbox = inbox, unread = unread, append = append,
   reply_context = reply_context,
-  operator_page = operator_page, operator_message = operator_message, operator_read = operator_read,
+  operator_page = operator_page, operator_topics = operator_topics, operator_message = operator_message, operator_read = operator_read,
   inline_candidates = inline_candidates, reserve_inline = reserve_inline,
   inline_attempt = inline_attempt, confirm_inline = confirm_inline,
   inline_reserved = inline_reserved, release_inline = release_inline, confirm_inline_preview = confirm_inline_preview,

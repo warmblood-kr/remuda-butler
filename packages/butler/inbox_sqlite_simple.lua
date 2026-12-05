@@ -47,6 +47,8 @@ end
 -- New multi-recipient messages share one immutable payload. Existing rows
 -- continue to carry their payload inline, so historic mail needs no backfill.
 function M.prepare_logical(db)
+  checked(db, 'exec', [[CREATE INDEX IF NOT EXISTS simple_inbox_recipient_seq
+    ON simple_inbox (recipient, seq)]])
   checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS simple_messages (
     message_id TEXT PRIMARY KEY, envelope TEXT NOT NULL, body TEXT NOT NULL)]])
   checked(db, 'exec', [[CREATE VIEW IF NOT EXISTS readable_inbox AS
@@ -282,10 +284,14 @@ function M.deliver_peer(db, recipient, id, envelope, body, delivery, peer)
   end)
 end
 
-function M.operator_page(db, operator, peer, after, limit, thread)
+function M.operator_page(db, operator, peer, cursor, limit, thread, backward)
   local sql = [[SELECT seq, message_id, envelope, body, is_read FROM readable_inbox
-    WHERE recipient = ? AND seq > ?]]
-  local params = {operator, after}
+    WHERE recipient = ?]]
+  local params = {operator}
+  if cursor ~= nil then
+    sql = sql .. (backward and ' AND seq < ?' or ' AND seq > ?')
+    params[#params + 1] = cursor
+  end
   if type(peer) == 'table' then
     sql = sql .. [[ AND ((json_extract(envelope, '$.from.host') = ?
       AND json_extract(envelope, '$.from.session') = ? AND json_extract(envelope, '$.from.instance_id') = ?)
@@ -293,9 +299,11 @@ function M.operator_page(db, operator, peer, after, limit, thread)
         AND json_extract(addr.value, '$.session') = ? AND json_extract(addr.value, '$.instance_id') = ?)
       OR EXISTS (SELECT 1 FROM json_each(envelope, '$.cc') AS addr WHERE json_extract(addr.value, '$.host') = ?
         AND json_extract(addr.value, '$.session') = ? AND json_extract(addr.value, '$.instance_id') = ?))]]
-    params = {operator, after, peer.host, peer.session, peer.instance_id,
-      peer.host, peer.session, peer.instance_id,
-      peer.host, peer.session, peer.instance_id}
+    for _ = 1, 3 do
+      params[#params + 1] = peer.host
+      params[#params + 1] = peer.session
+      params[#params + 1] = peer.instance_id
+    end
   elseif peer then
     sql = sql .. [[ AND (json_extract(envelope, '$.from.id') = ?
       OR EXISTS (SELECT 1 FROM json_each(envelope, '$.to') AS addr WHERE json_extract(addr.value, '$.id') = ?)
@@ -307,7 +315,32 @@ function M.operator_page(db, operator, peer, after, limit, thread)
     params[#params + 1] = thread
   end
   params[#params + 1] = limit
-  return db:query(sql .. ' ORDER BY seq LIMIT ?', params)
+  return db:query(sql .. (backward and ' ORDER BY seq DESC LIMIT ?' or ' ORDER BY seq LIMIT ?'), params)
+end
+
+-- Thread IDs come only from the already-authorized page. Roots and replies
+-- use the same operator mailbox as the unscoped thread view, so a session
+-- added as a participant can show earlier mail that this operator can read.
+-- The last reply follows mailbox order, including replies from skewed clocks.
+function M.operator_topics(db, operator, thread_ids)
+  return db:query([[WITH requested AS (SELECT value AS thread_id FROM json_each(?1)),
+    replies AS (
+      SELECT json_extract(envelope, '$.references[0]') AS thread_id, count(*) AS reply_count,
+        max(seq) AS last_reply_seq
+      FROM readable_inbox
+      WHERE recipient = ?2 AND json_extract(envelope, '$.receipt_of') IS NULL
+        AND json_extract(envelope, '$.references[0]') IN (SELECT thread_id FROM requested)
+        AND message_id <> json_extract(envelope, '$.references[0]')
+      GROUP BY json_extract(envelope, '$.references[0]')
+    )
+    SELECT requested.thread_id, root.message_id, root.envelope, root.body, root.is_read,
+      COALESCE(replies.reply_count, 0) AS reply_count,
+      json_extract(last_reply.envelope, '$.created_at') AS last_reply_at
+    FROM requested
+    LEFT JOIN readable_inbox AS root ON root.recipient = ?2 AND root.message_id = requested.thread_id
+    LEFT JOIN replies ON replies.thread_id = requested.thread_id
+    LEFT JOIN readable_inbox AS last_reply
+      ON last_reply.recipient = ?2 AND last_reply.seq = replies.last_reply_seq]], {thread_ids, operator})
 end
 
 function M.operator_message(db, operator, id)
