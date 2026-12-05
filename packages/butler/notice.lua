@@ -1715,9 +1715,8 @@ local function bind_send_policy()
   return false
 end
 
--- One send per coalesced notice. No screen parsing, no composer prediction,
--- no modal prediction, no Return retry: the live-session/bound-instance
--- preflight, the generation fence and the core's in-flight write guard decide.
+-- One send per coalesced notice. The input policy chooses the preflight and
+-- writer, while this module owns the durable reservation and outcome.
 local function deliver_notice(session)
   if not notice_image_current() then return false, "generation_changed" end
   local pending = bus.notices[session]

@@ -361,11 +361,12 @@ local function automatic_inline_cases()
   local readiness_checks = 0
   local become_unready = false
   local receiver_body_bytes = 2048
+  local claim = {}
   config.receiver = {
-    ready = function(alias, target)
+    ready = function(alias, target, previous)
       readiness_checks = readiness_checks + 1
       return ready and (not become_unready or readiness_checks == 1)
-        and alias == agent.alias and target == agent and {body_bytes=receiver_body_bytes}
+        and alias == agent.alias and target == agent and (previous or claim), receiver_body_bytes
     end,
     present = function(_, id, text)
       assert(mail.is_unread(agent.id, id), "delivery must follow durable unread storage")

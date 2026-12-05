@@ -101,3 +101,24 @@ Butler-visible step is detection latency, not an event guarantee.
 Codex adoption uses 0.166 helpers; live-row coverage and launch smoke are QA's.
 Claude helpers are not in the pinned binary yet. No merge, install, reload or
 rollout.
+
+## Guarded Codex terminal fallback
+
+For an Inbox wakeup, the mail producer records the message and requests a
+notice. Session input selects the mechanism for the same registered recipient.
+Native helpers and the guarded terminal path use the canonical Inbox pointer.
+
+The guarded terminal path is eligible when a typed `binding_missing` refusal
+disables the Codex binding outside its startup publication window. It reserves
+a separate journal attempt once the message ID is free. It requires the same
+live instance and row, an enabled instance-bound writer, a detached pane
+without recent human input, idle output and a positively identified empty
+composer. The composer check uses a fresh capture without forcing a redraw.
+Journal and recipient fences are checked again before the write. Core pins
+the instance during the write, while pane readiness comes from preflight
+observations.
+
+A submitted pointer is recorded as `accepted_unread`. The recipient reads the
+message through the Inbox. Native acceptance and uncertainty retain their
+reservations and suppress a repeat attempt for the same message. An unconfirmed
+terminal write likewise retains an `uncertain` reservation.

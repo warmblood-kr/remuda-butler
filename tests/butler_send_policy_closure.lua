@@ -83,4 +83,68 @@ assert(policy.send_message("member", "mail_notice") == false,
   "a failed reservation refuses the notice")
 assert(calls == 0 and not journal.resolved, "no helper without a reservation")
 
+-- Inline content uses the same input boundary with a distinct confirmation
+-- contract. The producer sees no transport data in the claim.
+agent.kind, native.kind, agent.session_name = "codex", "codex", "session-member"
+remuda._codex_inline_version, remuda._codex_inline_helper = 1, "/fixture/remuda"
+local row = { name = agent.session_name, id = native.row_id,
+  instance_id = native.instance, alive = true, attached = false }
+remuda.ls = function() return { row } end
+remuda.capture = function() return "› " end
+remuda._butler_composer_decision = function() return "EMPTY" end
+codec.array = function(ids) return ids end
+codec.encode = function(request)
+  assert(request.message_ids[1] == "m1" and request.request_id == "msg_attempt")
+  assert(request.text == "본문\n\nfooter" and request.instance == agent.instance_id)
+  return "{}"
+end
+remuda.process.run = function(options)
+  assert(options.argv[1] == "/fixture/remuda" and options.argv[2] == "_codex_inline")
+  assert(options.timeout == 4)
+  calls = calls + 1
+  return { code = 0, stdout = "{}" }
+end
+local receiver = policy.inline_receiver
+local legacy_claim, legacy_body_bytes = receiver.ready("member", agent)
+assert(legacy_claim and legacy_body_bytes == 512)
+remuda._codex_inline_body_bytes = 2048
+local modern_claim, modern_body_bytes = receiver.ready("member", agent)
+assert(modern_claim and modern_body_bytes == 2048)
+assert(receiver.ready("member", agent, legacy_claim) == nil, "a capability change invalidates a reserved claim")
+
+local function prepare_inline()
+  local claim = assert(receiver.ready("member", agent))
+  assert(next(claim) == nil)
+  assert(receiver.ready("member", agent, claim) == claim)
+  return claim
+end
+local function present(claim)
+  return receiver.present(claim, "m1", "본문\n\nfooter", "attempt")
+end
+codec.decode = function() return { outcome = "presented" } end
+local unconfirmed = assert(receiver.ready("member", agent))
+assert(present(unconfirmed) == "definitely_not_written" and calls == 0)
+local claim = prepare_inline()
+assert(present(claim) == "presented" and calls == 1)
+assert(present(claim) == "definitely_not_written" and calls == 1)
+
+claim = assert(receiver.ready("member", agent))
+row.attached = true
+assert(receiver.ready("member", agent, claim) == nil)
+assert(present(claim) == "definitely_not_written" and calls == 1)
+row.attached = false
+
+claim = prepare_inline()
+native.generation = "replacement"
+assert(present(claim) == "definitely_not_written" and calls == 1)
+claim = prepare_inline()
+remuda.butler.send_policy = {}
+assert(present(claim) == "definitely_not_written" and calls == 1)
+remuda.butler.send_policy = policy
+
+codec.decode = function() return { outcome = "accepted_queue" } end
+assert(present(prepare_inline()) == "uncertain" and calls == 2)
+codec.decode = function() return { outcome = "definitely_not_written", reason = "busy" } end
+assert(present(prepare_inline()) == "definitely_not_written" and calls == 3)
+
 print("ok - policy admission is data-only and the bound journal seam gates the transport")

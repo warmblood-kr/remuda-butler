@@ -1202,7 +1202,8 @@ remuda.exec("butler/owner_input")
 remuda.exec("butler/input_queue_cli")
 remuda._butler_dialog_tick = function() remuda.butler.dialogs.tick() end
 remuda._butler_inline_mail_config = { principal = caller_principal, bus = bus, mail = mail,
-  hash = remuda.butler.guard_approval.sha256, random = remuda.random_bytes }
+  hash = remuda.butler.guard_approval.sha256, random = remuda.random_bytes,
+  receiver = remuda.butler.send_policy.inline_receiver }
 remuda.exec("butler/inline_mail")
 remuda.exec("butler/commands")
 

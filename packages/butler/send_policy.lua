@@ -43,7 +43,7 @@ local function frozen_native(native)
   if type(native) ~= "table" then return nil end
   return { mode = native.mode, kind = native.kind, path = native.path,
     nonce = native.nonce, session_token = native.session_token,
-    row_id = native.row_id, instance = native.instance,
+    row_id = native.row_id, instance = native.instance, generation = native.generation,
     reason = native.reason, awaiting_publication = native.awaiting_publication,
     awaiting_since = native.awaiting_since }
 end
@@ -115,7 +115,7 @@ end
 -- native_dispatch's one-shot handoff. No caller-supplied runner, verb or
 -- options reach it, and the public install door is gone after this module is
 -- initialized.
-local make_channel
+local make_channel, present_inline
 local function channel_for(kind)
   if not make_channel then return nil, "native_transport_unavailable" end
   return make_channel(kind)
@@ -294,12 +294,90 @@ function M.send_message(session, intent)
   return seam.resolve(sent, why, adapter, attempt)
 end
 
+-- A body producer gets an opaque claim and a presentation outcome. It owns
+-- the content and durable reservation. The input policy owns the mechanism,
+-- revalidation on either side of reservation, and at-most-once dispatch.
+local inline_claims = setmetatable({}, { __mode = "k" })
+local INLINE_BODY_BYTES = 2 * 1024
+local LEGACY_INLINE_BODY_BYTES = 512
+
+local function inline_body_limit()
+  local advertised = remuda._codex_inline_body_bytes
+  return type(advertised) == "number" and advertised >= INLINE_BODY_BYTES
+    and INLINE_BODY_BYTES or LEGACY_INLINE_BODY_BYTES
+end
+
+local function inline_current(target)
+  local agent = target.agent
+  return remuda.butler.send_policy == M and current(target)
+    and agent.kind == "codex" and agent.session_name == target.name
+    and agent.native.generation == target.native.generation
+    and remuda._codex_inline_version == 1 and remuda._codex_inline_helper == target.helper
+    and inline_body_limit() == target.body_bytes
+end
+
+local function inline_target(alias, agent)
+  local target = observe(alias)
+  local binding, helper = target.native, remuda._codex_inline_helper
+  if not present_inline or target.agent ~= agent or target.kind ~= "codex"
+      or target.mode ~= "native" or binding.kind ~= "codex"
+      or type(target.instance) ~= "string" or target.instance == "" or binding.instance ~= target.instance
+      or type(binding.row_id) ~= "string" or binding.row_id == ""
+      or type(agent.session_name) ~= "string" or agent.session_name == ""
+      or type(helper) ~= "string" or helper:sub(1, 1) ~= "/" then return end
+  target.native = frozen_native(binding)
+  target.name, target.helper, target.body_bytes = agent.session_name, helper, inline_body_limit()
+  return target
+end
+
+local function inline_ready(alias, agent, claim)
+  local target
+  if claim == nil then
+    target = inline_target(alias, agent)
+  else
+    target = inline_claims[claim]
+    if not target or target.agent ~= agent or target.session ~= alias then return end
+    target.rechecked = false
+  end
+  if not target or not inline_current(target) then return end
+  for _, row in ipairs(remuda.ls()) do
+    if row.name == target.name and row.id == target.native.row_id
+        and row.instance_id == target.instance and row.alive and not row.unavailable
+        and row.attached == false and not row.remote_input_disabled then
+      local screen = remuda.capture(target.name)
+      if type(screen) ~= "string" or remuda._butler_composer_decision("codex", alias, screen) ~= "EMPTY"
+          or not inline_current(target) then return end
+      if claim then
+        target.rechecked = true
+        return claim
+      end
+      local prepared = {}
+      inline_claims[prepared] = target
+      return prepared, target.body_bytes
+    end
+  end
+end
+
+local function inline_present(claim, id, text, attempt)
+  local target = inline_claims[claim]
+  if not target or not target.rechecked then return "definitely_not_written" end
+  inline_claims[claim] = nil
+  if not inline_current(target) then return "definitely_not_written" end
+  local binding = target.native
+  return present_inline({
+    binding = binding.path, nonce = binding.nonce, session = binding.session_token or binding.row_id,
+    instance = target.instance, request_id = "msg_" .. attempt, text = text, message_ids = { id },
+  }, target.helper)
+end
+
+M.inline_receiver = { ready = inline_ready, present = inline_present }
+
 -- Consume the transport factory now, before the finished admission surface is
 -- observable: a caller can never take the factory later and bypass the journal.
 do
   local transport = remuda.butler.native_dispatch
   if transport and type(transport.install) == "function" then
-    make_channel = transport.install(M)
+    make_channel, present_inline = transport.install(M)
   end
 end
 
