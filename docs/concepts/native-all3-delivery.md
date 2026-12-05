@@ -102,14 +102,14 @@ Codex adoption uses 0.166 helpers; live-row coverage and launch smoke are QA's.
 Claude helpers are not in the pinned binary yet. No merge, install, reload or
 rollout.
 
-## Guarded Codex terminal fallback
+## Guarded terminal fallback
 
 For an Inbox wakeup, the mail producer records the message and requests a
 notice. Session input selects the mechanism for the same registered recipient.
 Native helpers and the guarded terminal path use the canonical Inbox pointer.
 
 The guarded terminal path is eligible when a typed `binding_missing` refusal
-disables the Codex binding outside its startup publication window. It reserves
+disables a supported binding outside its startup publication window. It reserves
 a separate journal attempt once the message ID is free. It requires the same
 live instance and row, an enabled instance-bound writer, a detached pane
 without recent human input, idle output and a positively identified empty
@@ -125,11 +125,18 @@ terminal write likewise retains an `uncertain` reservation.
 
 Conversation inline delivery selects the current input capability behind the
 same instance-bound guard. Native presentation is preferred when available.
-A missing Codex binding after publication, an unsupported inline helper, or
-a supported harness without native inline input can use the terminal. A busy
+A missing binding after publication, an unsupported inline helper, or a
+supported harness without native inline input can use the terminal. A busy
 agent, an unverified identity, or an uncertain native attempt cannot switch
 that attempt to PTY.
 
 A terminal submission settles the inline attempt and retains it as unread.
 Exact native presentation of a full body can mark it read. Previews and
 uncertain writes remain unread and keep their reservation across restart.
+
+A binding disabled because its publication disappeared can recover when the
+same manifest path returns for the same live row and instance. Admission and
+the existing notice poll sample these bindings at most once every two seconds.
+The native helper validates the restored manifest and endpoint before any
+native write. Past accepted and uncertain delivery attempts retain their
+existing reservations.

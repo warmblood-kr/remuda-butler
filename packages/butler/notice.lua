@@ -1401,8 +1401,8 @@ local function native_state(session)
 end
 -- A usable native transport must never wait behind a typing-only gate.
 local function native_immediate(session)
-  local native = native_state(session)
-  return native ~= nil and native.mode == "native"
+  local policy = remuda.butler and remuda.butler.send_policy
+  return policy ~= nil and policy.native_available(session)
 end
 
 -- Bounded publication detection using core metadata only, never `io.open`

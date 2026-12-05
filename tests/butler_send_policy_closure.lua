@@ -147,4 +147,36 @@ assert(present(prepare_inline()) == "uncertain" and calls == 2)
 codec.decode = function() return { outcome = "definitely_not_written", reason = "busy" } end
 assert(present(prepare_inline()) == "definitely_not_written" and calls == 3)
 
+-- A live session can recover the same published binding on the next
+-- bounded check. Metadata alone must neither write nor authorize another row.
+local now, published, symlink, checks = 100, false, false, 0
+remuda._butler_notice_clock = function() return now end
+remuda.fs = {
+  is_symlink = function() return symlink end,
+  realpath = function()
+    checks = checks + 1
+    return published and native.path or nil
+  end,
+}
+native.mode, native.reason = "disabled", "native_dead: binding_missing_after_startup"
+assert(receiver.ready("member", agent) == nil and checks == 1)
+published, now = true, 101
+assert(receiver.ready("member", agent) == nil and checks == 1,
+  "a missing binding is sampled at a bounded cadence")
+row.id, now = "different-row", 102
+assert(receiver.ready("member", agent) == nil and native.mode == "disabled",
+  "a publication for the wrong live row cannot recover an old binding")
+row.id, symlink, now = native.row_id, true, 104
+assert(receiver.ready("member", agent) == nil and native.mode == "disabled",
+  "a symlink is not a recoverable publication")
+symlink, now = false, 106
+assert(policy.native_available("member") == true and native.mode == "native",
+  "notices and inline delivery can again choose the original binding")
+assert(native.reason == nil and calls == 3, "checking publication does not send")
+codec.decode = function() return { outcome = "presented" } end
+assert(present(prepare_inline()) == "presented" and calls == 4)
+native.mode, native.reason = "disabled", "native_dead: invalid_binding"
+assert(policy.native_available("member") == false and receiver.ready("member", agent) == nil,
+  "a binding rejected on identity or validation grounds cannot auto-recover")
+
 print("ok - policy admission is data-only and the bound journal seam gates the transport")

@@ -29,9 +29,13 @@ local NATIVE_KINDS = { opencode = true, codex = true, claude = true }
 local DEAD_BUILD_REASONS = { invalid_binding = true, invalid_nonce = true,
   invalid_session = true, invalid_instance = true }
 
+local MISSING_PUBLICATION = "native_dead: binding_missing_after_startup"
+local RECOVERY_CHECK_SECONDS = 2
+local recovery_checks = setmetatable({}, { __mode = "k" })
+
 function M.can_fallback(native)
-  return type(native) == "table" and native.mode == "disabled" and native.kind == "codex"
-    and native.reason == "native_dead: binding_missing_after_startup"
+  return type(native) == "table" and native.mode == "disabled" and NATIVE_KINDS[native.kind] == true
+    and native.reason == MISSING_PUBLICATION
 end
 
 function M.native_starting(native, now)
@@ -59,18 +63,74 @@ local function same_binding(left, right)
   return left.mode == right.mode and left.path == right.path
     and left.nonce == right.nonce and left.row_id == right.row_id
     and left.instance == right.instance and left.kind == right.kind
-    and left.session_token == right.session_token
+    and left.session_token == right.session_token and left.generation == right.generation
 end
 
--- Observe only: no kind switch is stored, no method is attached to the agent.
-local function observe(session)
+local function live_agent(session)
   local bus = notice_bus()
-  local agent = type(bus.agents) == "table" and bus.agents[session] or nil
+  return bus.agents and bus.agents[session] or nil
+end
+
+-- Reconsider a missing publication during the existing notice poll and at
+-- admission. A reappearing manifest allows the next helper to validate it;
+-- metadata alone is never permission to deliver to an endpoint.
+local function observe_native(session, agent)
+  local native = type(agent.native) == "table" and agent.native or nil
+  if not M.can_fallback(native) or native.kind ~= agent.kind
+      or type(native.instance) ~= "string" or native.instance == "" or native.instance ~= agent.instance_id
+      or type(native.row_id) ~= "string" or native.row_id == ""
+      or type(native.path) ~= "string" or native.path:sub(1, 1) ~= "/" then
+    return native
+  end
+  local fs = remuda.fs
+  if not fs or type(fs.is_symlink) ~= "function" or type(fs.realpath) ~= "function" then
+    return native
+  end
+  local now = (remuda._butler_notice_clock or os.time)()
+  local last = recovery_checks[native]
+  if last and now >= last and now - last < RECOVERY_CHECK_SECONDS then return native end
+  recovery_checks[native] = now
+
+  local snapshot = frozen_native(native)
+  local notice = remuda._butler_notice
+  local name = agent.session_name or session
+  local ok, link = pcall(fs.is_symlink, native.path)
+  if not ok or link ~= false then return native end
+  local resolved_ok, resolved = pcall(fs.realpath, native.path)
+  if not resolved_ok or type(resolved) ~= "string" then return native end
+
+  local listed, rows = pcall(remuda.ls)
+  if not listed or type(rows) ~= "table" then return native end
+  if live_agent(session) ~= agent or agent.native ~= native or remuda._butler_notice ~= notice
+      or remuda.butler.send_policy ~= M or not same_binding(snapshot, native)
+      or native.reason ~= MISSING_PUBLICATION or agent.instance_id ~= snapshot.instance
+      or agent.kind ~= snapshot.kind or (agent.session_name or session) ~= name then
+    return nil
+  end
+  for _, row in ipairs(rows) do
+    if row.name == name and row.alive and not row.unavailable
+        and row.id == native.row_id and row.instance_id == native.instance then
+      native.mode, native.reason = "native", nil
+      native.awaiting_publication, native.awaiting_since = nil, nil
+      break
+    end
+  end
+  return native
+end
+
+function M.native_available(session)
+  local agent = live_agent(session)
+  local native = type(agent) == "table" and observe_native(session, agent) or nil
+  return native ~= nil and native.mode == "native"
+end
+
+local function observe(session)
+  local agent = live_agent(session)
   if type(agent) ~= "table" then
     return { session = session, mode = "unavailable", reason = "session_unknown" }
   end
-  local native = type(agent.native) == "table" and agent.native or nil
-  local mode = "legacy"
+  local native = observe_native(session, agent)
+  local mode = agent.native == nil and "legacy" or "unavailable"
   if native then
     if native.mode == "native" then mode = "native"
     elseif native.mode == "disabled" then mode = "disabled"
@@ -81,7 +141,7 @@ local function observe(session)
     native = native, mode = mode, reason = native and native.reason }
 end
 
--- Only a proven pre-write missing Codex binding can use guarded fallback.
+-- Only a proven pre-write missing binding can use guarded fallback.
 -- Unknown or inconsistent native identity still fails closed.
 local function decide(observed, intent)
   if type(observed) ~= "table" then return nil, "native_state_unavailable" end
@@ -93,21 +153,18 @@ local function decide(observed, intent)
   elseif observed.mode == "legacy" then
     return "legacy"
   elseif observed.mode == "disabled" then
-    if M.can_fallback(observed.native) then return "fallback" end
+    if M.can_fallback(observed.native) and observed.native.kind == observed.kind then
+      return "fallback"
+    end
     return nil, "native_disabled"
   end
   return nil, "native_state_unavailable"
 end
 
-local function live_agent(adapter)
-  local bus = notice_bus()
-  return bus.agents and bus.agents[adapter.session] or nil
-end
-
 -- The constructed adapter is the frozen incarnation for this attempt: replacing
 -- the agent, kind, instance, module image or binding invalidates it.
 local function current(adapter)
-  local agent = live_agent(adapter)
+  local agent = live_agent(adapter.session)
   if agent == nil or agent ~= adapter.agent then return false end
   if agent.id ~= adapter.id then return false end
   if agent.instance_id ~= adapter.instance then return false end
@@ -324,7 +381,6 @@ local function inline_current(target)
   local agent = target.agent
   return remuda.butler.send_policy == M and current(target)
     and agent.kind == target.kind and agent.session_name == target.name
-    and (target.native == nil or agent.native.generation == target.native.generation)
     and (target.helper == nil or (remuda._codex_inline_version == 1
       and remuda._codex_inline_helper == target.helper and inline_body_limit() == target.body_bytes))
 end
@@ -403,7 +459,7 @@ local function handle_native_inline_refusal(target, reason, text)
     if not inline_current(target) then return "definitely_not_written" end
     local launch = remuda.butler.native_launch
     if not launch or type(launch.disable) ~= "function" then return "definitely_not_written" end
-    launch.disable(target.agent, "native_dead: binding_missing_after_startup")
+    launch.disable(target.agent, MISSING_PUBLICATION)
     target.native = frozen_native(target.agent.native)
     target.helper = nil
   elseif reason ~= "unsupported_platform" and reason ~= "version_unsupported" then
