@@ -776,10 +776,34 @@ end
 -- check and the write is not excluded atomically; if the core itself refuses
 -- with a transport limitation, the notice path records that explicit reason.
 local NOTICE_TEXT_PREFIXES = { 'Butler message ' }
-function M.automatic_notice_send(name, text, message_ids, still_current)
+
+local function fallback_composer_ready(name, agent)
+  local checked, state = pcall(remuda.session, name)
+  if not checked or type(state) ~= 'table' or state.is_busy ~= false then
+    return false, 'session input is busy'
+  end
+  local captured, screen = pcall(remuda.capture, name)
+  if not captured or type(screen) ~= 'string' then return false, 'butler dialog blocked' end
+  local classified, dialog, _, _, _, choice = pcall(classify, name, agent, screen)
+  if not classified or dialog or choice then return false, 'butler dialog blocked' end
+  local controls = butler.startup_controls
+  if controls and type(controls.active) == 'function' and controls.active(name, agent) ~= nil then
+    return false, 'butler dialog blocked'
+  end
+  local parsed, composer = pcall(remuda._butler_composer_decision, agent.kind, name, screen)
+  if not parsed or composer ~= 'EMPTY' then return false, 'session input is busy' end
+  return true
+end
+
+local function automatic_notice_send(name, text, message_ids, still_current, fallback)
   if butler.dialogs ~= M or not M._installed then return false, 'dialogs_unavailable' end
   local originals = remuda._butler_dialog_originals
   local send = originals and originals.send
+  if fallback then
+    if remuda._input_instance_bound_version ~= 1 then return false, 'send_unavailable' end
+    send = remuda._input_type_text_if_instance
+    if type(still_current) ~= 'function' then return false, 'invalid_notice' end
+  end
   if type(send) ~= 'function' then return false, 'send_unavailable' end
   if type(name) ~= 'string' or name == '' or type(text) ~= 'string' then return false, 'invalid_notice' end
   if text == '' or #text > 1024 or text:find('[%z\r\n]') then return false, 'invalid_notice' end
@@ -811,6 +835,20 @@ function M.automatic_notice_send(name, text, message_ids, still_current)
       if type(actual) ~= 'string' or actual == '' then return nil, 'session_instance_missing' end
       if actual ~= expected then return nil, 'session_replaced' end
     end
+    if fallback then
+      local native = agent.native
+      local policy = butler.send_policy
+      if agent.kind ~= 'codex' or not policy or not policy.can_fallback(native)
+          or type(expected) ~= 'string' or expected == ''
+          or type(row.id) ~= 'string' or row.id == '' or native.row_id ~= row.id then
+        return nil, 'session_replaced'
+      end
+      if row.unavailable or row.remote_input_disabled ~= false then return nil, 'session_not_live' end
+      if row.attached ~= false or type(row.human_idle) ~= 'number'
+          or row.human_idle < (remuda._butler_notice_human_idle or 10) then
+        return nil, 'human_attached'
+      end
+    end
     return agent, actual, row
   end
   local agent, actual = preflight()
@@ -840,6 +878,10 @@ function M.automatic_notice_send(name, text, message_ids, still_current)
   if not audit(name, agent, state, 'automatic-mail-wakeup', 'send', 'transport_only') then
     return false, 'audit_unavailable'
   end
+  if fallback then
+    local ready, reason = fallback_composer_ready(name, agent)
+    if not ready then return false, reason end
+  end
   -- The audit append can yield. Recheck the exact agent record, the exact
   -- captured instance, this module generation and the guards immediately
   -- before the raw write. The remaining race is not eliminable with a
@@ -868,6 +910,16 @@ function M.automatic_notice_send(name, text, message_ids, still_current)
       return false, 'journal_generation_changed'
     end
   end
+  if fallback then
+    -- The Core pins the instance for the entire write. Composer and attachment
+    -- checks above are observations, so any unconfirmed write stays uncertain.
+    local ok, status = pcall(send, name, again, text)
+    local accepted = ok and status == 'submitted'
+    audit(name, agent, state, 'automatic-mail-wakeup-result', 'send',
+      accepted and 'transport_accepted' or 'uncertain')
+    if accepted then return true end
+    return false, 'input outcome is uncertain'
+  end
   local ok, result, detail = pcall(send, name, text)
   if ok and result ~= false then
     audit(name, agent, state, 'automatic-mail-wakeup-result', 'send', 'transport_accepted')
@@ -881,6 +933,14 @@ function M.automatic_notice_send(name, text, message_ids, still_current)
   end
   audit(name, agent, state, 'automatic-mail-wakeup-result', 'send', 'refused')
   return false, reason
+end
+
+function M.automatic_notice_send(name, text, message_ids, still_current)
+  return automatic_notice_send(name, text, message_ids, still_current, false)
+end
+
+function M.fallback_notice_send(name, text, message_ids, still_current)
+  return automatic_notice_send(name, text, message_ids, still_current, true)
 end
 
 function M.install()

@@ -3,7 +3,7 @@
 --
 -- One OODA pass, executed by this module, not labelled:
 --   observe  fresh live agent + recorded native decision, never cached authority
---   decide   native | legacy_transition | disabled | unavailable
+--   decide   native | terminal fallback | legacy transition | unavailable
 --   construct one typed agent adapter (OpenCodeAgent/CodexAgent/ClaudeCodeAgent,
 --             or LegacyAgent) with kind and incarnation frozen before the
 --             journal reservation and its first yield
@@ -28,6 +28,11 @@ local bound_owner, bound_make_seam
 local NATIVE_KINDS = { opencode = true, codex = true, claude = true }
 local DEAD_BUILD_REASONS = { invalid_binding = true, invalid_nonce = true,
   invalid_session = true, invalid_instance = true }
+
+function M.can_fallback(native)
+  return type(native) == "table" and native.mode == "disabled" and native.kind == "codex"
+    and native.reason == "native_dead: binding_missing_after_startup"
+end
 
 local function notice_bus()
   return remuda._butler_bus
@@ -70,9 +75,8 @@ local function observe(session)
     native = native, mode = mode, reason = native and native.reason }
 end
 
--- Decide: only a recorded native binding may use a helper; a disabled or
--- unknown record never falls back to a PTY, and an unbound member keeps the
--- existing audited legacy wakeup during the staged transition.
+-- Only a proven pre-write missing Codex binding can use guarded fallback.
+-- Unknown or inconsistent native identity still fails closed.
 local function decide(observed, intent)
   if type(observed) ~= "table" then return nil, "native_state_unavailable" end
   if intent ~= "mail_notice" then return nil, "unsupported_intent" end
@@ -83,6 +87,7 @@ local function decide(observed, intent)
   elseif observed.mode == "legacy" then
     return "legacy"
   elseif observed.mode == "disabled" then
+    if M.can_fallback(observed.native) then return "fallback" end
     return nil, "native_disabled"
   end
   return nil, "native_state_unavailable"
@@ -101,10 +106,9 @@ local function current(adapter)
   if agent.id ~= adapter.id then return false end
   if agent.instance_id ~= adapter.instance then return false end
   if remuda._butler_notice ~= adapter.generation then return false end
-  if adapter.route == "native" then
-    return same_binding(agent.native, adapter.native)
-  end
-  return agent.native == nil and adapter.native == nil
+  if adapter.route == "legacy" then return agent.native == nil end
+  return same_binding(agent.native, adapter.native)
+    and (adapter.route ~= "fallback" or M.can_fallback(agent.native))
 end
 
 -- Fixed transport factory, consumed synchronously below at module load from
@@ -154,14 +158,16 @@ local function native_agent(observed, kind)
   return adapter
 end
 
-local function legacy_agent(observed)
+local TERMINAL_SEND = { legacy = "automatic_notice_send", fallback = "fallback_notice_send" }
+
+local function terminal_agent(observed, route)
   local dialogs = remuda.butler and remuda.butler.dialogs
-  local send = dialogs and dialogs.automatic_notice_send
-  if type(send) ~= "function" then return nil, "legacy_adapter_unavailable" end
-  local adapter = { route = "legacy", kind = observed.kind,
+  local send = dialogs and dialogs[TERMINAL_SEND[route]]
+  if type(send) ~= "function" then return nil, route .. "_adapter_unavailable" end
+  local adapter = { route = route, kind = observed.kind,
     session = observed.session, agent = observed.agent, id = observed.id,
     instance = observed.instance, generation = observed.generation,
-    native = observed.native }
+    native = frozen_native(observed.native) }
   function adapter.send(attempt)
     -- The audited dialogs preflight runs first (live row/instance), then this
     -- generation-fenced guard immediately before its raw write.
@@ -181,9 +187,8 @@ end
 local function OpenCodeAgent(observed) return native_agent(observed, "opencode") end
 local function CodexAgent(observed) return native_agent(observed, "codex") end
 local function ClaudeCodeAgent(observed) return native_agent(observed, "claude") end
-local function LegacyAgent(observed) return legacy_agent(observed) end
 local AGENTS = { opencode = OpenCodeAgent, codex = CodexAgent,
-  claude = ClaudeCodeAgent, legacy = LegacyAgent }
+  claude = ClaudeCodeAgent, legacy = terminal_agent, fallback = terminal_agent }
 
 local function construct(observed, route)
   if type(observed) ~= "table" then return nil, "observe_unavailable" end
@@ -195,7 +200,7 @@ local function construct(observed, route)
   end
   local build = AGENTS[key]
   if not build then return nil, "route_unavailable" end
-  return build(observed)
+  return build(observed, route)
 end
 
 -- Typed internal result. Never persisted and never a new journal.
@@ -262,7 +267,7 @@ function M.send_message(session, intent)
   if not adapter then
     return seam.unavailable("native_not_written", construct_why)
   end
-  if route == "legacy" then
+  if route ~= "native" then
     if type(seam.prepare) ~= "function" then
       return seam.unavailable("refresh_unavailable", "refresh_unavailable")
     end

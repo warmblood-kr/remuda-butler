@@ -932,7 +932,7 @@ local function defer_notice_send(session, pending, kind, why)
     end
     local reason = kind == "transport_attached" and "attach_refused"
       or kind == "dialog" and "dialog_blocked"
-      or kind == "native_disabled" and "native_disabled"
+      or (kind == "native_disabled" or kind == "native_fallback_pending") and "native_disabled"
       or kind == "native_pending" and "native_startup_pending"
       or kind == "target_changed" and "target_changed"
       or kind == "journal" and "journal_blocked" or "prompt_busy"
@@ -1168,15 +1168,6 @@ local function disable_native_if_current(session, snapshot, why)
   return true
 end
 
--- The same decision that chose the text must still belong to this agent. A
--- change before the first yield is stale, even if it looks more capable.
-local function freeze_decision(agent, native_decision)
-  if agent.native ~= native_decision then return nil, false end
-  local frozen = frozen_native_binding(native_decision)
-  if type(native_decision) == "table" and not frozen then return nil, false end
-  return frozen, true
-end
-
 local function attempt_identity_unchanged(agent, session, recipient_id, instance, generation)
   return remuda._butler_notice == generation and bus.agents[session] == agent
     and agent.id == recipient_id and agent.instance_id == instance
@@ -1210,12 +1201,14 @@ end
 -- under the frozen text is just as stale as a native->disabled change.
 local function binding_unchanged_after_ls(agent, frozen)
   if frozen then
-    return same_native_binding(frozen, frozen_native_binding(agent.native))
+    local live = agent.native
+    return same_native_binding(frozen, live) and frozen.mode == live.mode
+      and (frozen.mode ~= "disabled" or frozen.reason == live.reason)
   end
   return type(agent.native) ~= "table"
 end
 
-local function notice_attempt_snapshot(session, state, text, native_decision)
+local function notice_attempt_snapshot(session, state, text, adapter)
   local agent = bus.agents[session]
   if not agent or not agent.id then return nil end
   local recipient_id, agent_instance = agent.id, agent.instance_id
@@ -1223,11 +1216,12 @@ local function notice_attempt_snapshot(session, state, text, native_decision)
   if remuda._butler_notice ~= generation then return nil end
   -- The decision and its whole binding are frozen BEFORE the first yield
   -- (remuda.ls), so the listing cannot change native/PTY under chosen text.
-  local frozen, consistent = freeze_decision(agent, native_decision)
-  if not consistent then return nil end
+  local frozen = adapter.native
+  if agent ~= adapter.agent or not binding_unchanged_after_ls(agent, frozen) then return nil end
   -- The transport claim belongs to this attempt: generated before the first
   -- yield and before the journal reservation, carried unchanged to the helper.
-  local request_id = frozen and new_native_request_id() or nil
+  local native_route = adapter.route == "native"
+  local request_id = native_route and new_native_request_id() or nil
   local row = notice_row(session) -- remuda.ls may yield
   if not attempt_identity_unchanged(agent, session, recipient_id, agent_instance,
       generation) then return nil end
@@ -1235,7 +1229,7 @@ local function notice_attempt_snapshot(session, state, text, native_decision)
   local ids = {}
   for _, id in ipairs(state.message_ids or {}) do ids[#ids + 1] = id end
   return { generation = generation, agent = agent, session = session,
-    protocol = frozen and "native" or "pty", native = frozen,
+    protocol = native_route and "native" or "pty", native = frozen,
     request_id = request_id,
     agent_instance = agent_instance,
     recipient_id = recipient_id, instance = agent_instance or (row and row.instance_id),
@@ -1250,16 +1244,7 @@ local function notice_attempt_current(journal, entry, snapshot, observed)
   if live_agent ~= snapshot.agent then return false end
   if live_agent.id ~= snapshot.recipient_id then return false end
   if snapshot.agent.instance_id ~= snapshot.agent_instance then return false end
-  if snapshot.native then
-    -- A replaced binding is a different generation: never send to it, and
-    -- never fall back to PTY with text frozen for native delivery.
-    if not same_native_binding(snapshot.native, frozen_native_binding(live_agent.native)) then
-      return false
-    end
-  elseif type(live_agent.native) == "table" then
-    -- A previously unbound (PTY) attempt cannot become bound mid-write.
-    return false
-  end
+  if not binding_unchanged_after_ls(live_agent, snapshot.native) then return false end
   if notice_journal() ~= journal then return false end
   if entry.state ~= "dispatching" then return false end
   if entry.recipient_id ~= snapshot.recipient_id then return false end
@@ -1299,12 +1284,13 @@ local function notice_journal_mutable(journal, entry)
   end
   return true
 end
-local function notice_journal_accepted(entry, journal)
+local function notice_journal_accepted(entry, journal, fallback)
   local mutable, why = notice_journal_mutable(journal, entry)
   if not mutable then return false, why end
   local ok, result, err
-  if entry.protocol == "native" then
-    ok, result, err = pcall(journal.mark, entry, "accepted_unread", "native accepted")
+  if entry.protocol == "native" or fallback then
+    ok, result, err = pcall(journal.mark, entry, "accepted_unread",
+      fallback and "terminal fallback submitted" or "native accepted")
     if not ok then return false, tostring(result) end
     return result, err
   end
@@ -1555,8 +1541,8 @@ local function clear_publication_wait(session, native)
   live.awaiting_publication, live.awaiting_since = nil, nil
 end
 
--- One helper invocation; every response is mapped to the existing notice
--- outcome classes. Never a PTY fallback and never a guessed success.
+-- Map a single helper response without writing to the PTY. A separate
+-- guarded route can run only after a proven pre-write refusal is released.
 local function native_typed_outcome(result, adapter)
   local sent, why = native_outcome(result, adapter.native)
   -- Clear the fresh-launch marker only on a proven typed answer (accepted or a
@@ -1629,11 +1615,9 @@ local function notice_seam(session, pending)
           state.heuristic_unread[id] = pending.heuristic_unread[id]
         end
       end
-      local text = adapter.route == "native" and native_notice_text(pending)
-        or pending_notice_text(pending)
-      local live = bus.agents[session]
-      local snapshot = notice_attempt_snapshot(session, state, text,
-        live and live.native or nil)
+      local text = adapter.route == "legacy" and pending_notice_text(pending)
+        or native_notice_text(pending)
+      local snapshot = notice_attempt_snapshot(session, state, text, adapter)
       if not snapshot then return nil, "journal_generation_changed" end
       local entry, journal_why, journal = notice_journal_begin(session, state,
         text, snapshot)
@@ -1650,7 +1634,7 @@ local function notice_seam(session, pending)
     resolve = function(sent, why, adapter, attempt)
       local entry, journal, state = attempt.entry, attempt.journal, attempt.state
       if sent then
-        local recorded, record_err = notice_journal_accepted(entry, journal)
+        local recorded, record_err = notice_journal_accepted(entry, journal, adapter.route == "fallback")
         if not recorded then
           notice_journal_resolve_failed(session, state.message_ids, "accepted", record_err)
         end
@@ -1671,6 +1655,11 @@ local function notice_seam(session, pending)
           notice_journal_resolve_failed(session, state.message_ids, "release", release_err)
         end
         if disable_native_if_current(session, attempt.snapshot, why) then
+          local policy = remuda.butler.send_policy
+          if policy.can_fallback(bus.agents[session].native) then
+            if not released then return defer_notice_send(session, pending, "journal", release_err) end
+            return defer_notice_send(session, pending, "native_fallback_pending", why)
+          end
           return defer_notice_send(session, pending, "native_disabled", why)
         end
         return defer_notice_send(session, pending, "target_changed", why)

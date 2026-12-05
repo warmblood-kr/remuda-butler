@@ -770,4 +770,97 @@ assert(N.deliver_notice("lead") == true and #spawns == 0,
 assert(remuda._butler_delivery_journal.state_of("lead-id", "n1") == "uncertain",
   "the stale attempt stays durably uncertain")
 
-print("ok - native notices use one canonical helper request and stay sticky")
+-- A missing Codex manifest past startup proves a pre-write refusal. The
+-- guarded PTY adapter gets a new journal attempt for the same Inbox pointer.
+remuda._butler_bus = bus
+remuda.butler.guard_policy = { append = function() return true end }
+remuda._butler_compaction = { bottom_screen_lines = function() return {} end }
+dofile("packages/butler/dialogs.lua").install()
+local function fallback_fixture(outcome)
+  reset()
+  local agent = bus.agents.lead
+  agent.kind, agent.native.kind = "codex", "codex"
+  rows[1].human_idle, rows[1].remote_input_disabled = math.huge, false
+  remuda.capture = function() return "› " end
+  remuda.session = function() return { is_busy = false } end
+  remuda._input_instance_bound_version = 1
+  remuda._input_type_text_if_instance = function(name, instance, text)
+    assert(name == "lead" and instance == "instance-1")
+    assert(text == "Butler message n1 arrived. Read it: MCP butler_inbox (or remuda butler inbox)")
+    pty_sends = pty_sends + 1
+    return "submitted"
+  end
+  queue()
+  respond(outcome or { outcome = "definitely_not_written", reason = "binding_missing" })
+  return agent
+end
+
+local function missing_binding()
+  local agent = fallback_fixture()
+  assert(N.deliver_notice("lead") == false)
+  assert(#spawns == 1 and pty_sends == 0)
+  assert(agent.native.reason == "native_dead: binding_missing_after_startup")
+  return agent
+end
+
+missing_binding()
+assert(N.deliver_notice("lead") == true and pty_sends == 1, "known pre-write refusal wakes a ready PTY")
+assert(#spawns == 1 and unread.n1, "no second native send or implicit read")
+assert(remuda._butler_delivery_journal.state_of("lead-id", "n1") == "accepted_unread")
+queue()
+assert(N.deliver_notice("lead") == true and pty_sends == 1, "journal suppresses a replay")
+
+local unsafe = {
+  ["attached"] = function() rows[1].attached = true end,
+  ["recent human input"] = function() rows[1].human_idle = 0 end,
+  ["input disabled"] = function() rows[1].remote_input_disabled = true end,
+  ["busy"] = function() remuda.session = function() return { is_busy = true } end end,
+  ["draft"] = function() remuda.capture = function() return "› draft" end end,
+  ["unknown composer"] = function() remuda.capture = function() return "no prompt" end end,
+  ["replacement session"] = function() rows[1].instance_id = "instance-2" end,
+  ["missing bound sender"] = function() remuda._input_instance_bound_version = nil end,
+  ["changed native decision"] = function(agent)
+    on_begin = function() agent.native.reason = "native_dead: server_identity" end
+  end,
+}
+for name, make_unsafe in pairs(unsafe) do
+  make_unsafe(missing_binding())
+  assert(N.deliver_notice("lead") == false and pty_sends == 0 and #spawns == 1, name)
+  assert(unread.n1, "unsafe terminal wakeup leaves the mail unread")
+end
+
+missing_binding()
+local append = remuda.butler.guard_policy.append
+remuda.butler.guard_policy.append = function(event)
+  if event.event == "automatic-mail-wakeup" then rows[1].attached = true end
+  return true
+end
+assert(N.deliver_notice("lead") == false and pty_sends == 0, "attachment after audit prevents the write")
+remuda.butler.guard_policy.append = append
+
+-- A bound write without a confirmed submit may already have typed the pointer.
+missing_binding()
+remuda._input_type_text_if_instance = function()
+  pty_sends = pty_sends + 1
+  return "unverified"
+end
+assert(N.deliver_notice("lead") == false and pty_sends == 1)
+assert(remuda._butler_delivery_journal.state_of("lead-id", "n1") == "uncertain")
+queue()
+assert(N.deliver_notice("lead") == true and pty_sends == 1 and unread.n1)
+
+-- Later native unavailability cannot replay an already attempted ID.
+for _, previous in ipairs({
+  { reply = { outcome = "uncertain", reason = "transport" }, sent = false, state = "uncertain" },
+  { reply = { outcome = "accepted_queue" }, sent = true, state = "accepted_unread" },
+}) do
+  local agent = fallback_fixture(previous.reply)
+  assert(N.deliver_notice("lead") == previous.sent and #spawns == 1)
+  agent.native.mode, agent.native.reason = "disabled", "native_dead: binding_missing_after_startup"
+  queue()
+  assert(N.deliver_notice("lead") == true and pty_sends == 0 and #spawns == 1)
+  assert(remuda._butler_delivery_journal.state_of("lead-id", "n1") == previous.state)
+  assert(unread.n1)
+end
+
+print("ok - native notices and guarded fallback use one canonical Inbox pointer")
