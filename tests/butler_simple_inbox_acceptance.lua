@@ -360,11 +360,12 @@ local function automatic_inline_cases()
   local ready, outcome = true, "presented"
   local readiness_checks = 0
   local become_unready = false
+  local receiver_body_bytes = 2048
   config.receiver = {
     ready = function(alias, target)
       readiness_checks = readiness_checks + 1
       return ready and (not become_unready or readiness_checks == 1)
-        and alias == agent.alias and target == agent
+        and alias == agent.alias and target == agent and {body_bytes=receiver_body_bytes}
     end,
     present = function(_, id, text)
       assert(mail.is_unread(agent.id, id), "delivery must follow durable unread storage")
@@ -381,15 +382,24 @@ local function automatic_inline_cases()
     return remuda._butler_operator_mail({kind='send', session=agent.session_name,
       instance_id=agent.instance_id, text=text}).message_id
   end
-  local short = send('지금 설계 문서를 만들어 주세요.')
+  local prefix = ('한'):rep(682)
+  local short_body = prefix .. 'ab'
+  local short = send(short_body)
   assert(presentations[short] and presentations[short]:find('reply to '..short,1,true), 'operator Send did not present the original message')
+  assert(presentations[short]:sub(1,#short_body)==short_body, '2 KiB full body was truncated')
   assert(not mail.is_unread(agent.id, short), 'full confirmed presentation remains unread')
   assert(not notices[short], 'inline delivery also sent a pointer')
-  local long = send(('가나다'):rep(220))
+  local long = send(prefix .. ('🧑‍💻한글'):rep(20))
   assert(presentations[long] and presentations[long]:find('Full message: remuda butler inbox '..long,1,true))
+  assert(presentations[long]:sub(1,#prefix+3)==prefix..'…', 'preview broke the UTF-8 boundary')
   assert(mail.is_unread(agent.id, long) and not notices[long], 'preview must stay unread without a second pointer')
   local long_notice = original_notice(agent.alias, 'old pointer', long, true, true)
   assert(not long_notice, 'reminder bypassed preview ownership')
+  receiver_body_bytes = 512
+  local legacy = send(short_body)
+  assert(presentations[legacy]:sub(1,513)==('한'):rep(170)..'…' and mail.is_unread(agent.id,legacy))
+  assert(mail.inbox(agent.id,{only=legacy}):find(short_body,1,true))
+  receiver_body_bytes = 2048
   ready = false
   local busy = send('바쁜 세션의 인박스에 남습니다.')
   assert(not presentations[busy] and notices[busy] == 1 and mail.is_unread(agent.id, busy))
@@ -436,7 +446,7 @@ local function inline_mail_cases()
     reject(function() inline.confirm(pending.attempt_id,pending.text) end,'not current')
     assert(mail.is_unread(agent.id,pending.message_id),'uncertain input must remain unread')
   else
-    local body='지금 준비되어 있으면 이 작업을 수행해 주세요.'
+    local body=('한'):rep(682)..'ab'
     local id=send(body)
     local pulled=inline.pull()
     assert(pulled.status=='full' and pulled.message_id==id and mail.is_unread(agent.id,id))
@@ -450,11 +460,11 @@ local function inline_mail_cases()
     assert(db:exec('DROP TRIGGER stop_inline',{}))
     for _=1,2 do assert(inline.confirm(pulled.attempt_id,pulled.text).message_id==id) end
     assert(not mail.is_unread(agent.id,id))
-    local long_body=('a'):rep(510)..('🧑‍💻한글'):rep(20)
+    local long_body=('a'):rep(2046)..('🧑‍💻한글'):rep(20)
     local long_id=send(long_body)
     local preview=inline.pull()
     assert(preview.status=='preview' and preview.message_id==long_id)
-    assert(preview.text:sub(1,513)==('a'):rep(510)..'…')
+    assert(preview.text:sub(1,2049)==('a'):rep(2046)..'…')
     assert(preview.text:find('remuda butler inbox '..long_id,1,true))
     reject(function() inline.confirm(preview.attempt_id,preview.text) end,'preview cannot mark mail read')
     assert(mail.is_unread(agent.id,long_id))

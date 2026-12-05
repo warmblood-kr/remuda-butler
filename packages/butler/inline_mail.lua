@@ -2,7 +2,8 @@
 -- Ordinary notices and manual inbox reads retain their existing semantics.
 local config = assert(remuda._butler_inline_mail_config)
 local principal, mail = config.principal, config.mail
-local BODY_BYTES = 512
+local BODY_BYTES = 2 * 1024
+local LEGACY_BODY_BYTES = 512
 local M = {}
 
 local function member()
@@ -22,7 +23,7 @@ local function token()
   return (random:gsub('.', function(byte) return ('%02x'):format(byte:byte()) end))
 end
 
-local function prompt(row, message)
+local function prompt(row, message, body_bytes)
   local text = row.body
   local sender = message and message.from
   local time = message and message.created_at
@@ -31,9 +32,9 @@ local function prompt(row, message)
       or type(text) ~= 'string' or text == '' or not utf8.len(text)
       or text:find('[%z\1-\8\11\12\14-\31\127]') or text:find('\194[\128-\159]') then return end
   local footer = '\n\nmessage from user at ' .. time .. ' · reply to ' .. row.message_id
-  if #text <= BODY_BYTES then return text .. footer, 'full' end
+  if #text <= body_bytes then return text .. footer, 'full' end
   -- utf8.offset(…, 0, …) backs up to the start of a code point at the cut.
-  local cut = utf8.offset(text, 0, BODY_BYTES + 1) - 1
+  local cut = utf8.offset(text, 0, body_bytes + 1) - 1
   return text:sub(1, cut) .. '…' .. footer .. '\nFull message: remuda butler inbox ' .. row.message_id, 'preview'
 end
 
@@ -50,7 +51,7 @@ function M.pull()
     if read_error then db_error('read', read_error) end
     local message = row and remuda.json.decode(row.envelope)
     if type(message) == 'table' and row.is_read == 0 then
-      local text, mode = prompt(row, message)
+      local text, mode = prompt(row, message, BODY_BYTES)
       if text then
         local attempt = token()
         local digest = mode == 'full' and config.hash(text) or ''
@@ -93,6 +94,9 @@ local function receiver_ready(alias, agent)
   local native = agent.native
   if agent.kind ~= 'codex' or type(native) ~= 'table' or native.mode ~= 'native'
       or native.kind ~= 'codex' or native.instance ~= agent.instance_id then return end
+  local advertised = remuda._codex_inline_body_bytes
+  local body_bytes = type(advertised) == 'number' and advertised >= BODY_BYTES
+    and BODY_BYTES or LEGACY_BODY_BYTES
   local rows = remuda.ls()
   for _, row in ipairs(rows) do
     if row.name == agent.session_name and row.id == native.row_id and row.instance_id == agent.instance_id
@@ -100,7 +104,7 @@ local function receiver_ready(alias, agent)
       local screen = remuda.capture(agent.session_name)
       if type(screen) ~= 'string' or remuda._butler_composer_decision('codex', alias, screen) ~= 'EMPTY' then return end
       return {helper=helper, binding=native.path, nonce=native.nonce, session=native.session_token or native.row_id,
-        instance=native.instance}
+        instance=native.instance, body_bytes=body_bytes}
     end
   end
 end
@@ -125,6 +129,7 @@ local function same_receiver(before, after)
   return type(after) == 'table' and before.helper == after.helper
     and before.binding == after.binding and before.nonce == after.nonce
     and before.session == after.session and before.instance == after.instance
+    and before.body_bytes == after.body_bytes
 end
 
 -- A known pre-write refusal hands this ID back to ordinary notice delivery.
@@ -139,7 +144,8 @@ function M.present(alias, id)
   if not row or row.is_read ~= 0 then return false end
   local message = remuda.json.decode(row.envelope)
   if type(message) ~= 'table' then return false end
-  local text, mode = prompt(row, message)
+  local body_bytes = type(binding) == 'table' and binding.body_bytes or BODY_BYTES
+  local text, mode = prompt(row, message, body_bytes)
   if not text then return false end
   local attempt = token()
   local digest = mode == 'full' and config.hash(text) or ''
