@@ -488,7 +488,8 @@ local function operator_history_cases()
     return run({kind=parent and 'reply' or 'send',session=agent.session_name,
       instance_id=agent.instance_id,text=text,message_id=parent}).message_id
   end
-  local root=send('History 1')
+  local root_text='Original first line\n\n'..('Full first message paragraph. '):rep(25)
+  local root=send(root_text)
   local ids={root}
   for i=2,13 do ids[i]=send('History '..i,root) end
   local unrelated=send('Other topic')
@@ -506,9 +507,35 @@ local function operator_history_cases()
         'history page changed order, repeated a message, or crossed topics')
     end
   end
+  local function top(cursors)
+    cursors.kind='history'
+    cursors.session=agent.session_name
+    cursors.instance_id=agent.instance_id
+    return run(cursors)
+  end
+  local function topic(page, id)
+    for _, item in ipairs(page.topics) do if item.thread_id==id then return item end end
+  end
+  local operator=remuda._butler_operator_inbox.configured_owner()
+  local operator_row=assert(mail.operator_message(operator.id,root))
+  local root_envelope=remuda.json.decode(operator_row.envelope)
+  local function copy_for(owner,id,message,text)
+    message.id=id
+    local recipient_key=(owner:gsub('.',function(byte) return ('%02x'):format(byte:byte()) end))
+    assert(db:exec([[INSERT INTO simple_inbox (recipient,message_id,envelope,body,delivery,is_read)
+      VALUES (?,?,?,?,?,0)]],{recipient_key,id,remuda.json.encode(message),text,'{}'}))
+  end
+  local recent=top({})
+  assert(#recent.messages==10)
+  for _, item in ipairs(recent.messages) do assert(item.message_id~=root) end
+  local summary=assert(topic(recent,root))
+  assert(summary.root.message_id==root and summary.root.text==root_text
+    and summary.root.created_at==root_envelope.created_at and summary.reply_count==12)
+  local single=assert(topic(recent,unrelated))
+  assert(single.root.message_id==unrelated and single.reply_count==0)
   local newest=history({})
   assert_page(newest,4,13)
-  assert(newest.previous_before_seq and newest.newest_seq and not newest.next_after_seq)
+  assert(newest.previous_before_seq and newest.newest_seq and not newest.next_after_seq and not newest.topics)
   local older=history({before_seq=newest.previous_before_seq})
   assert_page(older,1,3)
   assert(older.newest_seq<newest.previous_before_seq and not older.previous_before_seq)
@@ -532,6 +559,55 @@ local function operator_history_cases()
   end
   assert(not pcall(run,{kind='history',session=agent.session_name,instance_id='stale'}),
     'stale session acquired current conversation history')
+  assert(topic(top({after_seq=newest.newest_seq}),root).reply_count==23,
+    'newer page count did not reflect replies across the whole topic')
+  local receipt=mail.new_message_id()
+  local receipt_envelope=remuda.json.decode(operator_row.envelope)
+  receipt_envelope.references=remuda.json.array({root})
+  receipt_envelope.in_reply_to,receipt_envelope.receipt_of=root,root
+  copy_for(operator.id,receipt,receipt_envelope,'Receipt')
+  assert(topic(top({}),root).reply_count==23,'read receipt counted as a reply')
+  assert(not topic(top({}),receipt),'read receipt created a topic')
+
+
+  local hidden=mail.new_message_id()
+  local original=remuda.json.decode(operator_row.envelope)
+  copy_for(agent.id,hidden,original,'Only another inbox received this root')
+  original.references=remuda.json.array({hidden})
+  original.in_reply_to=hidden
+  copy_for(operator.id,mail.new_message_id(),original,'Only this reply reached the operator')
+  local partial=assert(topic(top({}),hidden))
+  assert(partial.reply_count==1 and partial.root==nil,'topic looked up a root in another mailbox')
+
+  local biggest=('\1'):rep(64*1024)
+  local large_roots={}
+  local before=top({}).newest_seq
+  for i=1,5 do
+    local id=mail.new_message_id()
+    large_roots[id]=true
+    local row=remuda.json.decode(operator_row.envelope)
+    copy_for(operator.id,id,row,biggest)
+    row.references=remuda.json.array({id})
+    row.in_reply_to=id
+    copy_for(operator.id,mail.new_message_id(),row,biggest)
+  end
+  local start=top({})
+  assert(#start.messages<10 and start.previous_before_seq)
+  local previous=top({before_seq=start.previous_before_seq})
+  assert(previous.newest_seq<start.previous_before_seq)
+  local processed={}
+  local newer=top({after_seq=before})
+  while true do
+    assert(#remuda.json.encode(newer)<=1536*1024)
+    for _, item in ipairs(newer.topics) do
+      assert(large_roots[item.thread_id] and item.root.text==biggest and item.reply_count==1,
+        'bounded replies must not truncate roots')
+      processed[item.thread_id]=true
+    end
+    if not newer.next_after_seq then break end
+    newer=top({after_seq=newer.next_after_seq})
+  end
+  for id in pairs(large_roots) do assert(processed[id],'pagination lost a topic') end
   remuda._butler_notify=notify
 end
 

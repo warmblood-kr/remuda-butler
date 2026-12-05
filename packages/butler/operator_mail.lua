@@ -8,6 +8,9 @@ local function operator_mailbox_id()
 end
 local M = {}
 local PAGE_SIZE = 10
+-- Leave room for the nested JSON envelope within the 4 MiB cluster reply.
+-- Every message has a 64 KiB body limit; page shorter before truncating a root.
+local HISTORY_PAGE_BYTES = 1536 * 1024
 
 function M.enabled()
   return operator_mailbox_id() ~= nil
@@ -179,26 +182,72 @@ local function cursor(value)
   return seq
 end
 
-local function fetch_page(from, target, cursor_seq, thread, backward)
-  local rows, err = config.mail.operator_page(from.id, target, cursor_seq, PAGE_SIZE + 1, thread, backward)
+local function fetch_rows(from, target, cursor, thread, backward)
+  local rows, err = config.mail.operator_page(from.id, target, cursor, PAGE_SIZE + 1, thread, backward)
   if not rows then error("cannot list the operator inbox: " .. tostring(err), 0) end
-  local count = math.min(#rows, PAGE_SIZE)
-  local messages = remuda.json.array({})
-  for i = 1, count do
-    messages[i] = projection(rows[backward and count - i + 1 or i])
-  end
-  return messages, rows, count
+  return rows
+end
+
+local function project_rows(rows, count)
+  local messages = {}
+  for i = 1, count do messages[i] = projection(rows[i]) end
+  return messages
 end
 
 local function page(from, target, request, thread)
-  local after = math.tointeger(request.after_seq or 0)
-  if not after or after < 0 then error("invalid message cursor", 0) end
-  local messages, rows, count = fetch_page(from, target, after, thread, false)
-  return {messages = messages, next_after_seq = #rows > count and rows[count].seq or nil}
+  local after = cursor(request.after_seq) or 0
+  local rows = fetch_rows(from, target, after, thread, false)
+  local count = math.min(#rows, PAGE_SIZE)
+  return {messages = remuda.json.array(project_rows(rows, count)),
+    next_after_seq = #rows > count and rows[count].seq or nil}
 end
 
 local function selected_target(request)
   return request.node and remuda._butler_peer_outbox.target(request) or selected_member(request).id
+end
+
+local function topic_map(owner_id, messages)
+  local threads, seen, topics = {}, {}, {}
+  for _, message in ipairs(messages) do
+    local thread = message.thread_id
+    if not message.receipt_of and not seen[thread] then
+      seen[thread] = true
+      threads[#threads + 1] = thread
+    end
+  end
+  if #threads == 0 then return topics end
+  local rows, err = config.mail.operator_topics(owner_id, threads)
+  if not rows then error("cannot list inbox topics: " .. tostring(err), 0) end
+  for _, row in ipairs(rows) do
+    topics[row.thread_id] = {
+      thread_id = row.thread_id,
+      root = row.message_id and projection(row) or nil,
+      reply_count = row.reply_count,
+    }
+  end
+  return topics
+end
+
+local function history_page(rows, projected, count, backward, topics)
+  local messages, summaries, seen = {}, {}, {}
+  for i = 1, count do
+    local message = projected[backward and count - i + 1 or i]
+    messages[i] = message
+    local thread = message.thread_id
+    if topics and not message.receipt_of and not seen[thread] then
+      summaries[#summaries + 1] = topics[thread]
+      seen[thread] = true
+    end
+  end
+  local more = #rows > count and rows[count].seq or nil
+  local newest = rows[backward and 1 or count]
+  return {
+    messages = remuda.json.array(messages),
+    topics = topics and remuda.json.array(summaries) or nil,
+    previous_before_seq = backward and more or nil,
+    newest_seq = newest and newest.seq or nil,
+    next_after_seq = not backward and more or nil,
+  }
 end
 
 local function history(from, request)
@@ -210,15 +259,16 @@ local function history(from, request)
   end
   local thread = request.thread_id ~= nil and message_id(request.thread_id) or nil
   local backward = after == nil
-  local messages, rows, count = fetch_page(from, target, before or after, thread, backward)
-  local more = #rows > count and rows[count].seq or nil
-  local newest = rows[backward and 1 or count]
-  return {
-    messages = messages,
-    previous_before_seq = backward and more or nil,
-    newest_seq = newest and newest.seq or nil,
-    next_after_seq = not backward and more or nil,
-  }
+  local rows = fetch_rows(from, target, before or after, thread, backward)
+  local count = math.min(#rows, PAGE_SIZE)
+  local projected = project_rows(rows, count)
+  local topics = not thread and topic_map(from.id, projected) or nil
+  local response = history_page(rows, projected, count, backward, topics)
+  while count > 1 and #remuda.json.encode(response) > HISTORY_PAGE_BYTES do
+    count = count - 1
+    response = history_page(rows, projected, count, backward, topics)
+  end
+  return response
 end
 
 local function dispatch(request, from)
