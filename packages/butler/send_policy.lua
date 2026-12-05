@@ -267,7 +267,9 @@ function M.send_message(session, intent)
   if not adapter then
     return seam.unavailable("native_not_written", construct_why)
   end
-  if route ~= "native" then
+  -- A forced repaint restarts the idle clock that guarded fallback checks.
+  -- Fallback reads the current composer in its own write preflight.
+  if route == "legacy" then
     if type(seam.prepare) ~= "function" then
       return seam.unavailable("refresh_unavailable", "refresh_unavailable")
     end
