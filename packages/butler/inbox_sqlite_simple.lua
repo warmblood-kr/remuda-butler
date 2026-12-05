@@ -318,13 +318,15 @@ function M.operator_page(db, operator, peer, cursor, limit, thread, backward)
   return db:query(sql .. (backward and ' ORDER BY seq DESC LIMIT ?' or ' ORDER BY seq LIMIT ?'), params)
 end
 
--- Thread IDs come only from the already-authorized page. Roots and counts
+-- Thread IDs come only from the already-authorized page. Roots and replies
 -- use the same operator mailbox as the unscoped thread view, so a session
 -- added as a participant can show earlier mail that this operator can read.
+-- The last reply follows mailbox order, including replies from skewed clocks.
 function M.operator_topics(db, operator, thread_ids)
   return db:query([[WITH requested AS (SELECT value AS thread_id FROM json_each(?1)),
     replies AS (
-      SELECT json_extract(envelope, '$.references[0]') AS thread_id, count(*) AS reply_count
+      SELECT json_extract(envelope, '$.references[0]') AS thread_id, count(*) AS reply_count,
+        max(seq) AS last_reply_seq
       FROM readable_inbox
       WHERE recipient = ?2 AND json_extract(envelope, '$.receipt_of') IS NULL
         AND json_extract(envelope, '$.references[0]') IN (SELECT thread_id FROM requested)
@@ -332,10 +334,13 @@ function M.operator_topics(db, operator, thread_ids)
       GROUP BY json_extract(envelope, '$.references[0]')
     )
     SELECT requested.thread_id, root.message_id, root.envelope, root.body, root.is_read,
-      COALESCE(replies.reply_count, 0) AS reply_count
+      COALESCE(replies.reply_count, 0) AS reply_count,
+      json_extract(last_reply.envelope, '$.created_at') AS last_reply_at
     FROM requested
     LEFT JOIN readable_inbox AS root ON root.recipient = ?2 AND root.message_id = requested.thread_id
-    LEFT JOIN replies ON replies.thread_id = requested.thread_id]], {thread_ids, operator})
+    LEFT JOIN replies ON replies.thread_id = requested.thread_id
+    LEFT JOIN readable_inbox AS last_reply
+      ON last_reply.recipient = ?2 AND last_reply.seq = replies.last_reply_seq]], {thread_ids, operator})
 end
 
 function M.operator_message(db, operator, id)

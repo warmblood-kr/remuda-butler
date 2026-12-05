@@ -531,8 +531,11 @@ local function operator_history_cases()
   local summary=assert(topic(recent,root))
   assert(summary.root.message_id==root and summary.root.text==root_text
     and summary.root.created_at==root_envelope.created_at and summary.reply_count==12)
+  local last_reply=assert(mail.operator_message(operator.id,ids[13]))
+  assert(summary.last_reply_at==remuda.json.decode(last_reply.envelope).created_at,
+    'latest page did not include the timestamp of the last reply')
   local single=assert(topic(recent,unrelated))
-  assert(single.root.message_id==unrelated and single.reply_count==0)
+  assert(single.root.message_id==unrelated and single.reply_count==0 and single.last_reply_at==nil)
   local newest=history({})
   assert_page(newest,4,13)
   assert(newest.previous_before_seq and newest.newest_seq and not newest.next_after_seq and not newest.topics)
@@ -565,8 +568,13 @@ local function operator_history_cases()
   local receipt_envelope=remuda.json.decode(operator_row.envelope)
   receipt_envelope.references=remuda.json.array({root})
   receipt_envelope.in_reply_to,receipt_envelope.receipt_of=root,root
+  receipt_envelope.created_at='2099-01-01T00:00:00Z'
   copy_for(operator.id,receipt,receipt_envelope,'Receipt')
-  assert(topic(top({}),root).reply_count==23,'read receipt counted as a reply')
+  local after_receipt=assert(topic(top({}),root))
+  last_reply=assert(mail.operator_message(operator.id,ids[24]))
+  assert(after_receipt.reply_count==23
+    and after_receipt.last_reply_at==remuda.json.decode(last_reply.envelope).created_at,
+    'read receipt changed the reply count or latest timestamp')
   assert(not topic(top({}),receipt),'read receipt created a topic')
 
 
@@ -575,9 +583,13 @@ local function operator_history_cases()
   copy_for(agent.id,hidden,original,'Only another inbox received this root')
   original.references=remuda.json.array({hidden})
   original.in_reply_to=hidden
-  copy_for(operator.id,mail.new_message_id(),original,'Only this reply reached the operator')
+  original.created_at='2026-12-04T12:00:00Z'
+  copy_for(operator.id,mail.new_message_id(),original,'First visible reply')
+  original.created_at='2026-12-04T11:00:00Z'
+  copy_for(operator.id,mail.new_message_id(),original,'Latest visible reply with a skewed clock')
   local partial=assert(topic(top({}),hidden))
-  assert(partial.reply_count==1 and partial.root==nil,'topic looked up a root in another mailbox')
+  assert(partial.reply_count==2 and partial.root==nil,'topic looked up a root in another mailbox')
+  assert(partial.last_reply_at==original.created_at,'the last reply did not follow mailbox order')
 
   local biggest=('\1'):rep(64*1024)
   local large_roots={}
