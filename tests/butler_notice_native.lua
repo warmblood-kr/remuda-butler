@@ -913,6 +913,23 @@ assert(present(claim) == "submitted" and pty_sends == 1 and #spawns == 1)
 assert(missing_response.native.mode == "disabled")
 assert(present(claim) == "definitely_not_written" and pty_sends == 1, "claim submits once")
 
+inline_agent = inline_fixture(not_written("dead_socket"))
+assert(present(inline_claim(inline_agent)) == "submitted" and pty_sends == 1 and #spawns == 1)
+assert(inline_agent.native.mode == "disabled", "a pre-write socket failure updates input availability")
+remuda.fs = { is_symlink = function() return false end,
+  realpath = function() return "/private/binding/manifest.json" end }
+assert(not policy.native_available("lead"), "an unchanged manifest does not reset a dead socket immediately")
+now = now + 20
+assert(policy.native_available("lead"), "the same active session can try its pinned socket after backoff")
+respond({outcome="presented"})
+assert(present(inline_claim(inline_agent)) == "presented" and pty_sends == 1 and #spawns == 2)
+remuda.fs = nil
+
+fallback_fixture(not_written("dead_socket"))
+assert(N.deliver_notice("lead") == false and #spawns == 1 and pty_sends == 0)
+assert(N.deliver_notice("lead") == true and pty_sends == 1 and #spawns == 1,
+  "a connect failure before a native write also allows guarded notice fallback")
+
 inline_agent = inline_fixture(not_written("binding_missing"))
 inline_agent.native.awaiting_publication, inline_agent.native.awaiting_since = true, now
 assert(present(inline_claim(inline_agent)) == "definitely_not_written" and pty_sends == 0)

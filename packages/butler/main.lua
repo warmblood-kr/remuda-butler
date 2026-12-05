@@ -672,8 +672,8 @@ local function notify_mail_delivery(message, delivered, recipient_alias, what)
     if inline and type(message.from) == "table" and message.from.kind == "operator" then
       attempted, handled = pcall(inline.present, recipient.alias, delivered.id)
     end
-    if attempted and handled then
-      result.delivered = handled == "presented" or handled == "submitted"
+    if not attempted or handled then
+      result.delivered = attempted and (handled == "presented" or handled == "submitted")
       if not result.delivered then result.error = "inline_delivery_unconfirmed" end
     else
       local notice = remuda._butler_notice.mail_notice_text({

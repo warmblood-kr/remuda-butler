@@ -43,7 +43,7 @@ local UNCERTAIN = {
 -- is a startup window or a formerly-published binding that disappeared.
 local CODEX_DEAD = {
   invalid_binding = true, manifest_invalid = true, invalid_manifest = true,
-  socket_missing = true, socket_dead = true, socket_mismatch = true,
+  socket_missing = true, dead_socket = true, socket_dead = true, socket_mismatch = true,
   socket_unverified = true, endpoint_unverified = true, endpoint_gone = true,
   peer_mismatch = true, peer_unverified = true, version_mismatch = true,
   thread_mismatch = true,

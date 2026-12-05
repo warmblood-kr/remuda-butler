@@ -108,8 +108,8 @@ For an Inbox wakeup, the mail producer records the message and requests a
 notice. Session input selects the mechanism for the same registered recipient.
 Native helpers and the guarded terminal path use the canonical Inbox pointer.
 
-The guarded terminal path is eligible when a typed `binding_missing` refusal
-disables a supported binding outside its startup publication window. It reserves
+The guarded terminal path is eligible after a typed pre-write endpoint failure
+or a missing binding outside its startup publication window. The notice reserves
 a separate journal attempt once the message ID is free. It requires the same
 live instance and row, an enabled instance-bound writer, a detached pane
 without recent human input, idle output and a positively identified empty
@@ -134,9 +134,9 @@ A terminal submission settles the inline attempt and retains it as unread.
 Exact native presentation of a full body can mark it read. Previews and
 uncertain writes remain unread and keep their reservation across restart.
 
-A binding disabled because its publication disappeared can recover when the
-same manifest path returns for the same live row and instance. Admission and
-the existing notice poll sample these bindings at most once every two seconds.
-The native helper validates the restored manifest and endpoint before any
-native write. Past accepted and uncertain delivery attempts retain their
-existing reservations.
+Admission and the existing notice poll check a missing publication at most
+once every two seconds. A transport disabled by a pre-write socket failure
+can try native again after a 15-second backoff. The same live row, instance
+and published manifest are required, and the helper validates the pinned
+endpoint before writing. Prior accepted and uncertain attempts retain their
+reservations.

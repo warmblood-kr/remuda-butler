@@ -940,7 +940,10 @@ local function mail_terminal_send(alias, text, still_current, guarded)
 end
 
 function M.automatic_notice_send(name, text, message_ids, still_current)
-  if not valid_notice(text, message_ids) then return false, 'invalid_notice' end
+  if not valid_notice(text, message_ids)
+      or (still_current ~= nil and type(still_current) ~= 'function') then
+    return false, 'invalid_notice'
+  end
   return mail_terminal_send(name, text, still_current, false)
 end
 

@@ -36,8 +36,8 @@ prepared text so it can fence and audit the write.
   instance, nonce or process does not release it. It is never cleared by the
   inbox read, a reminder, stuck-record closure, a compaction re-show, a reload
   or a full restart.
-- A typed refusal for a binding missing outside the startup window can
-  release the original reservation. The guarded terminal fallback reserves a
+- A typed pre-write socket failure or a missing binding outside the startup
+  window can release the original reservation. The guarded terminal fallback reserves a
   fresh attempt for the same message before it writes. See [the fallback
   contract](native-all3-delivery.md#guarded-terminal-fallback).
 - Legacy PTY acceptance retires its entry so unread reminders keep running.

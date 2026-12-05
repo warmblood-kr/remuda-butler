@@ -31,11 +31,17 @@ local DEAD_BUILD_REASONS = { invalid_binding = true, invalid_nonce = true,
 
 local MISSING_PUBLICATION = "native_dead: binding_missing_after_startup"
 local RECOVERY_CHECK_SECONDS = 2
+local ENDPOINT_RETRY_SECONDS = 15
+local ENDPOINT_UNAVAILABLE = { dead_socket = true, socket_dead = true, socket_missing = true,
+  endpoint_gone = true }
 local recovery_checks = setmetatable({}, { __mode = "k" })
 
 function M.can_fallback(native)
-  return type(native) == "table" and native.mode == "disabled" and NATIVE_KINDS[native.kind] == true
-    and native.reason == MISSING_PUBLICATION
+  if type(native) ~= "table" or native.mode ~= "disabled" or not NATIVE_KINDS[native.kind] then
+    return false
+  end
+  return native.reason == MISSING_PUBLICATION
+    or ENDPOINT_UNAVAILABLE[tostring(native.reason):match("^native_dead: (%w[%w_]*)$")] == true
 end
 
 function M.native_starting(native, now)
@@ -71,9 +77,9 @@ local function live_agent(session)
   return bus.agents and bus.agents[session] or nil
 end
 
--- Reconsider a missing publication during the existing notice poll and at
--- admission. A reappearing manifest allows the next helper to validate it;
--- metadata alone is never permission to deliver to an endpoint.
+-- Reconsider missing publications and unreachable endpoints during the
+-- existing notice poll and at admission. A manifest allows the next helper
+-- to validate the endpoint without making a delivery decision from metadata.
 local function observe_native(session, agent)
   local native = type(agent.native) == "table" and agent.native or nil
   if not M.can_fallback(native) or native.kind ~= agent.kind
@@ -87,9 +93,16 @@ local function observe_native(session, agent)
     return native
   end
   local now = (remuda._butler_notice_clock or os.time)()
+  local missing = native.reason == MISSING_PUBLICATION
+  local interval = missing and RECOVERY_CHECK_SECONDS or ENDPOINT_RETRY_SECONDS
   local last = recovery_checks[native]
-  if last and now >= last and now - last < RECOVERY_CHECK_SECONDS then return native end
-  recovery_checks[native] = now
+  if last and last.reason == native.reason then
+    if now >= last.time and now - last.time < interval then return native end
+  elseif not missing then
+    recovery_checks[native] = { reason = native.reason, time = now }
+    return native
+  end
+  recovery_checks[native] = { reason = native.reason, time = now }
 
   local snapshot = frozen_native(native)
   local notice = remuda._butler_notice
@@ -103,7 +116,7 @@ local function observe_native(session, agent)
   if not listed or type(rows) ~= "table" then return native end
   if live_agent(session) ~= agent or agent.native ~= native or remuda._butler_notice ~= notice
       or remuda.butler.send_policy ~= M or not same_binding(snapshot, native)
-      or native.reason ~= MISSING_PUBLICATION or agent.instance_id ~= snapshot.instance
+      or native.reason ~= snapshot.reason or agent.instance_id ~= snapshot.instance
       or agent.kind ~= snapshot.kind or (agent.session_name or session) ~= name then
     return nil
   end
@@ -141,7 +154,7 @@ local function observe(session)
     native = native, mode = mode, reason = native and native.reason }
 end
 
--- Only a proven pre-write missing binding can use guarded fallback.
+-- Only a proven pre-write transport loss can use guarded fallback.
 -- Unknown or inconsistent native identity still fails closed.
 local function decide(observed, intent)
   if type(observed) ~= "table" then return nil, "native_state_unavailable" end
@@ -453,13 +466,16 @@ local function inline_terminal(target, text)
 end
 
 local function handle_native_inline_refusal(target, reason, text)
-  if reason == "binding_missing" then
-    local clock = remuda._butler_notice_clock or os.time
-    if M.native_starting(target.native, clock()) then return "definitely_not_written" end
+  if reason == "binding_missing" or ENDPOINT_UNAVAILABLE[reason] then
+    if reason == "binding_missing" then
+      local clock = remuda._butler_notice_clock or os.time
+      if M.native_starting(target.native, clock()) then return "definitely_not_written" end
+    end
     if not inline_current(target) then return "definitely_not_written" end
     local launch = remuda.butler.native_launch
     if not launch or type(launch.disable) ~= "function" then return "definitely_not_written" end
-    launch.disable(target.agent, MISSING_PUBLICATION)
+    local detail = reason == "binding_missing" and MISSING_PUBLICATION or "native_dead: " .. reason
+    launch.disable(target.agent, detail)
     target.native = frozen_native(target.agent.native)
     target.helper = nil
   elseif reason ~= "unsupported_platform" and reason ~= "version_unsupported" then
