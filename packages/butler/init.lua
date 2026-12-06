@@ -850,7 +850,10 @@ return {
       end
     end },
     { name = "butler-notices", every = 1, run = function()
-      if booted and host._butler_deliver_notices then host._butler_deliver_notices() end
+      if booted then
+        if host._butler_inline_mail then host._butler_inline_mail.tick() end
+        if host._butler_deliver_notices then host._butler_deliver_notices() end
+      end
     end },
     { name = "butler-dialogs", every = 1, run = function()
       if booted and host._butler_dialog_tick then host._butler_dialog_tick() end

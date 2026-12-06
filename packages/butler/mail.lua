@@ -67,6 +67,13 @@ local function file_component(value)
   end))
 end
 
+local function inline_instance(from, to)
+  if from.kind == "operator" and to.host == "local" and to.kind ~= "operator"
+      and type(to.instance_id) == "string" and to.instance_id ~= "" then
+    return to.instance_id
+  end
+end
+
 local function simple_rows(name)
   local simple = config.simple
   local rows, err = simple.store.rows(simple.db, file_component(name))
@@ -662,15 +669,18 @@ local function queue(from, to, text, subject, in_reply_to, references, matrix, r
     if config.simple then
       local store, db = config.simple.store, config.simple.db
       local row = '{"message_id":' .. config.json_quote(id) .. '}'
+      local input_target = stable and stable.input_target or to
+      local offer = not receipt_of and not matrix and input_target.id == recipient_id
+        and inline_instance(from, input_target) or nil
       if peer then
         wrote, err = store.deliver_peer(db, file_component(recipient_id),
-          id, envelope_json(message, object), body, row, peer)
+          id, envelope_json(message, object), body, row, peer, offer)
       elseif request then
         wrote, err = store.deliver_operator_request(db, file_component(recipient_id),
-          id, envelope_json(message, object), body, row, sent, request)
+          id, envelope_json(message, object), body, row, sent, request, offer)
       else
         wrote, err = store.deliver(db, file_component(recipient_id),
-          id, envelope_json(message, object), body, row, nil, sent)
+          id, envelope_json(message, object), body, row, nil, sent, offer)
       end
     else
       wrote, err = append(disk.inbox, '{"message_id":' .. config.json_quote(id) .. '}\n')
@@ -1106,9 +1116,9 @@ local function queue_logical(from, recipients, text, fields, request)
   local id = fields.id or message_id()
   local object = {id="object-" .. id, content=text, bytes=#text, content_type="text/plain; charset=utf-8"}
   local to, cc, delivered_to = remuda.json.array({}), remuda.json.array({}), {}
-  local function add_delivery(recipient, role, read)
+  local function add_delivery(recipient, role, read, offer)
     delivered_to[#delivered_to + 1] = {recipient=file_component(recipient), read=read,
-      metadata=remuda.json.encode({message_id=id, role=role})}
+      metadata=remuda.json.encode({message_id=id, role=role}), inline_instance=offer}
   end
   if not fields.receipt then add_delivery(from.id, "sent", 1) end
   for _, recipient in ipairs(recipients) do
@@ -1117,7 +1127,7 @@ local function queue_logical(from, recipients, text, fields, request)
     if recipient.deliver ~= false then
       local target = recipient.mailbox_id or recipient.address.id
       load_inbox(target)
-      add_delivery(target, recipient.role, 0)
+      add_delivery(target, recipient.role, 0, inline_instance(from, recipient.address))
     end
   end
   local envelope = {id=id, mail_version=3, from=address(from), to=to, cc=cc, subject=fields.subject,
@@ -1184,6 +1194,36 @@ local function reserve_inline(name, id, instance, token, digest, message)
   return store.reserve_inline(db, file_component(name), id, instance, token, digest, uses_legacy_receipt(message))
 end
 
+local function inline_offers(limit)
+  if not config.simple then return {} end
+  local store, db = inline_store()
+  local rows, err = store.inline_offers(db, limit)
+  if not rows then return nil, err end
+  for _, row in ipairs(rows) do
+    row.recipient = row.recipient:gsub('%x%x', function(hex)
+      return string.char(tonumber(hex, 16))
+    end)
+  end
+  return rows
+end
+
+local function inline_offer_pending(name, id)
+  if not config.simple then return false end
+  local store, db = inline_store()
+  return store.inline_offer_pending(db, file_component(name), id)
+end
+
+local function settle_inline_offer(name, id, instance)
+  local store, db = inline_store()
+  return store.settle_inline_offer(db, file_component(name), id, instance)
+end
+
+local function claim_inline_offer(name, id, instance, token, digest, message)
+  local store, db = inline_store()
+  return store.claim_inline_offer(db, file_component(name), id, instance, token, digest,
+    uses_legacy_receipt(message))
+end
+
 local function inline_attempt(name, token)
   local store, db = inline_store()
   return store.inline_attempt(db, file_component(name), token)
@@ -1218,6 +1258,8 @@ remuda._butler_mail = { mailbox = mailbox, queue = queue, reply = reply, forward
   reply_context = reply_context,
   operator_page = operator_page, operator_topics = operator_topics, operator_message = operator_message, operator_read = operator_read,
   inline_candidates = inline_candidates, reserve_inline = reserve_inline,
+  inline_offers = inline_offers, inline_offer_pending = inline_offer_pending,
+  settle_inline_offer = settle_inline_offer, claim_inline_offer = claim_inline_offer,
   inline_attempt = inline_attempt, confirm_inline = confirm_inline,
   inline_reserved = inline_reserved, release_inline = release_inline, complete_inline_unread = complete_inline_unread,
   operator_request = operator_request,

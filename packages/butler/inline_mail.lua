@@ -1,5 +1,5 @@
--- A registered harness declares readiness by pulling its own short mail.
--- Ordinary notices and manual inbox reads retain their existing semantics.
+-- A committed operator message has one automatic offer to its selected
+-- session. Registered harnesses can also pull unclaimed inbox messages.
 local config = assert(remuda._butler_inline_mail_config)
 local principal, mail = config.principal, config.mail
 local BODY_BYTES = 2 * 1024
@@ -88,16 +88,16 @@ end
 
 local function owns_reservation(recipient, id)
   local ok, reserved = pcall(mail.inline_reserved, recipient, id)
-  return ok and reserved == true
+  return not ok or reserved ~= false
 end
 
 -- A known pre-write refusal hands this ID back to ordinary notice delivery.
 -- An uncertain result keeps the unread copy available for manual retrieval.
-function M.present(alias, id)
-  local agent = config.bus.agents[alias]
-  if not agent or not principal.enforcing(agent) or not principal.live(agent) then return false end
-  local recipient, instance = agent.id, agent.instance_id
-  local row = mail.operator_message(recipient, id)
+function M.present(agent, job)
+  local alias = agent.alias
+  local recipient, id, instance = job.recipient, job.message_id, job.instance_id
+  local row, read_error = mail.operator_message(recipient, id)
+  if read_error then db_error('read', read_error) end
   if not row or row.is_read ~= 0 then return false end
   local message = remuda.json.decode(row.envelope)
   if type(message) ~= 'table' then return false end
@@ -109,7 +109,9 @@ function M.present(alias, id)
         or agent.instance_id ~= instance then return end
     digest = mode == 'full' and config.hash(text) or ''
     attempt = token()
-    saved = mail.reserve_inline(recipient, id, instance, attempt, digest, message)
+    local err
+    saved, err = mail.claim_inline_offer(recipient, id, instance, attempt, digest, message)
+    if saved == nil then db_error('claim', err) end
     if saved == 1 then return attempt end
   end
   local returned, outcome, mode = pcall(config.receiver.offer, alias, agent, id, render, reserve)
@@ -136,10 +138,40 @@ function M.present(alias, id)
   return 'uncertain'
 end
 
+local function current(agent, job)
+  return agent and agent.id == job.recipient and agent.instance_id == job.instance_id
+    and principal.enforcing(agent) and principal.live(agent)
+end
+
+local function run_offer(job)
+  local identity = config.bus.identity_ids[job.recipient]
+  local agent = identity and config.bus.agents[identity.alias]
+  if current(agent, job) and M.present(agent, job) then return end
+  local settled, err = mail.settle_inline_offer(job.recipient, job.message_id, job.instance_id)
+  if settled == nil then db_error('settle', err) end
+  if not current(agent, job) or config.bus.agents[agent.alias] ~= agent
+      or not mail.is_unread(job.recipient, job.message_id) then return end
+  local row, read_error = mail.operator_message(job.recipient, job.message_id)
+  if read_error then db_error('read', read_error) end
+  local message = row and remuda.json.decode(row.envelope)
+  if type(message) == 'table' then config.notify(message, agent, job.message_id) end
+end
+
+function M.tick()
+  local ok, jobs, err = pcall(mail.inline_offers, 1)
+  if not ok or not jobs then
+    config.trace('inline_offer_list_error', tostring(ok and err or jobs))
+    return
+  end
+  local job = jobs[1]
+  if job and not pcall(run_offer, job) then config.trace('inline_offer_error', job.message_id) end
+end
+
 function M.owns_notice(alias, id)
   local agent = config.bus.agents[alias]
   if not agent then return false end
-  return owns_reservation(agent.id, id)
+  local ok, pending = pcall(mail.inline_offer_pending, agent.id, id)
+  return not ok or pending ~= false or owns_reservation(agent.id, id)
 end
 
 remuda._butler_inline_mail = M
