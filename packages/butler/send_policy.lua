@@ -33,7 +33,7 @@ local MISSING_PUBLICATION = "native_dead: binding_missing_after_startup"
 local RECOVERY_CHECK_SECONDS = 2
 local ENDPOINT_RETRY_SECONDS = 15
 local ENDPOINT_UNAVAILABLE = { dead_socket = true, socket_dead = true, socket_missing = true,
-  endpoint_gone = true }
+  socket_path_missing = true, endpoint_gone = true }
 local recovery_checks = setmetatable({}, { __mode = "k" })
 
 function M.can_fallback(native)

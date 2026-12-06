@@ -923,10 +923,14 @@ respond({outcome="presented"})
 assert(offer(inline_agent) == "presented" and pty_sends == 1 and #spawns == 2)
 remuda.fs = nil
 
-fallback_fixture(not_written("dead_socket"))
-assert(N.deliver_notice("lead") == false and #spawns == 1 and pty_sends == 0)
-assert(N.deliver_notice("lead") == true and pty_sends == 1 and #spawns == 1,
-  "a connect failure before a native write also allows guarded notice fallback")
+for _, reason in ipairs({"dead_socket", "socket_path_missing"}) do
+  inline_agent = inline_fixture(not_written(reason))
+  assert(offer(inline_agent) == "submitted" and pty_sends == 1 and #spawns == 1, reason)
+  fallback_fixture(not_written(reason))
+  assert(N.deliver_notice("lead") == false and #spawns == 1 and pty_sends == 0)
+  assert(N.deliver_notice("lead") == true and pty_sends == 1 and #spawns == 1,
+    "a proven missing endpoint allows guarded notice fallback")
+end
 
 inline_agent = inline_fixture(not_written("binding_missing"))
 inline_agent.native.awaiting_publication, inline_agent.native.awaiting_since = true, now
