@@ -101,3 +101,42 @@ Butler-visible step is detection latency, not an event guarantee.
 Codex adoption uses 0.166 helpers; live-row coverage and launch smoke are QA's.
 Claude helpers are not in the pinned binary yet. No merge, install, reload or
 rollout.
+
+## Guarded terminal fallback
+
+For an Inbox wakeup, the mail producer records the message and requests a
+notice. Session input selects the mechanism for the same registered recipient.
+Native helpers and the guarded terminal path use the canonical Inbox pointer.
+
+The guarded terminal path is eligible after a typed pre-write endpoint failure
+or a missing binding outside its startup publication window. The notice reserves
+a separate journal attempt once the message ID is free. It requires the same
+live instance and row, an enabled instance-bound writer, a detached pane
+without recent human input, idle output and a positively identified empty
+composer. The composer check uses a fresh capture without forcing a redraw.
+Journal and recipient fences are checked again before the write. Core pins
+the instance during the write, while pane readiness comes from preflight
+observations.
+
+A submitted pointer is recorded as `accepted_unread`. The recipient reads the
+message through the Inbox. Native acceptance and uncertainty retain their
+reservations and suppress a repeat attempt for the same message. An unconfirmed
+terminal write likewise retains an `uncertain` reservation.
+
+Conversation inline delivery selects the current input capability behind the
+same instance-bound guard. Native presentation is preferred when available.
+A missing binding after publication, an unsupported inline helper, or a
+supported harness without native inline input can use the terminal. A busy
+agent, an unverified identity, or an uncertain native attempt cannot switch
+that attempt to PTY.
+
+A terminal submission settles the inline attempt and retains it as unread.
+Exact native presentation of a full body can mark it read. Previews and
+uncertain writes remain unread and keep their reservation across restart.
+
+Admission and the existing notice poll check a missing publication at most
+once every two seconds. A transport disabled by a pre-write socket failure
+can try native again after a 15-second backoff. The same live row, instance
+and published manifest are required, and the helper validates the pinned
+endpoint before writing. Prior accepted and uncertain attempts retain their
+reservations.

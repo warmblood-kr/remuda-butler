@@ -49,6 +49,7 @@ local RUNTIME_HELPERS = {
   "_butler_schedule_env", "_butler_telemetry_for", "_butler_agent_startup",
   "_butler_operator_mail", "_butler_paired_inbox", "_butler_operator_inbox", "_butler_peer_inbox",
   "_butler_peer_outbox", "_butler_group_mail", "_butler_group_peer", "_butler_inline_mail",
+  "_butler_inline_mail_config",
 }
 
 local function restore_entries(target, snapshot)
@@ -849,7 +850,10 @@ return {
       end
     end },
     { name = "butler-notices", every = 1, run = function()
-      if booted and host._butler_deliver_notices then host._butler_deliver_notices() end
+      if booted then
+        if host._butler_inline_mail then host._butler_inline_mail.tick() end
+        if host._butler_deliver_notices then host._butler_deliver_notices() end
+      end
     end },
     { name = "butler-dialogs", every = 1, run = function()
       if booted and host._butler_dialog_tick then host._butler_dialog_tick() end

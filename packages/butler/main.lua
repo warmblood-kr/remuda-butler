@@ -655,6 +655,16 @@ local function take_delivery_notice_result(message, alias)
   delivery_notice_results[key] = nil
   return result
 end
+local function notify_mail_pointer(message, recipient, id, what)
+  local notice = remuda._butler_notice.mail_notice_text({
+    id = id, from = message.from, kind = message.kind,
+    in_reply_to = message.in_reply_to, matrix = message.matrix,
+  }, what, recipient.kind)
+  local ok, notified, err = pcall(remuda._butler_notify, recipient.alias, notice, id)
+  if ok then return notified, err end
+  _butler_session_trace("notice_delivery_error", recipient.alias .. " " .. tostring(notified))
+  return nil, notified
+end
 local function notify_mail_delivery(message, delivered, recipient_alias, what)
   local result = {}
   local recipient_ref = recipient_alias or (type(message.to) == "table" and message.to.alias or message.to)
@@ -667,30 +677,16 @@ local function notify_mail_delivery(message, delivered, recipient_alias, what)
   if recipient_ok then
     -- New mail means more work: a member that reported --done stays open (remuda#606).
     if remuda._butler_done then remuda._butler_done[recipient.alias] = nil end
-    local inline = remuda._butler_inline_mail
-    local attempted, handled = true, false
-    if inline and type(message.from) == "table" and message.from.kind == "operator" then
-      attempted, handled = pcall(inline.present, recipient.alias, delivered.id)
+    local ok, pending = true, false
+    if type(message.from) == "table" and message.from.kind == "operator" then
+      ok, pending = pcall(mail.inline_offer_pending, recipient.id, delivered.id)
     end
-    if attempted and handled then
-      result.delivered = handled == "presented"
-      if not result.delivered then result.error = "inline_delivery_unconfirmed" end
+    if not ok or pending == nil then
+      result.error = "inline_delivery_unconfirmed"
+    elseif pending then
+      result.delivered = false
     else
-      local notice = remuda._butler_notice.mail_notice_text({
-        id = delivered.id,
-        from = message.from,
-        kind = message.kind,
-        in_reply_to = message.in_reply_to,
-        matrix = message.matrix,
-      }, what, recipient.kind)
-      local notify_ok, notified, notify_error =
-        pcall(remuda._butler_notify, recipient.alias, notice, delivered.id)
-      if notify_ok then
-        result.delivered, result.error = notified, notify_error
-      else
-        result.error = notified
-        _butler_session_trace("notice_delivery_error", recipient.alias .. " " .. tostring(notified))
-      end
+      result.delivered, result.error = notify_mail_pointer(message, recipient, delivered.id, what)
     end
   end
   -- Only a positively typed Matrix sender skips the cache: a missing or
@@ -718,7 +714,8 @@ local function inbox_delivery(message)
     delivered, why = mail.forward_delivery(message)
   else
     delivered, why = queue_message(message.from, message.to, message.text, message.subject,
-      message.in_reply_to, message.references, message.matrix, nil, nil, message.operator_request)
+      message.in_reply_to, message.references, message.matrix, nil,
+      {input_target=message.input_target}, message.operator_request)
   end
   if not delivered then
     message.delivery_error = why
@@ -743,7 +740,8 @@ local function deliver_message(message)
     delivered, why = mail.forward_delivery(message)
   else
     delivered, why = queue_message(message.from, message.to, message.text, message.subject,
-      message.in_reply_to, message.references, message.matrix, nil, nil, message.operator_request)
+      message.in_reply_to, message.references, message.matrix, nil,
+      {input_target=message.input_target}, message.operator_request)
   end
   if not delivered then error(why or "no Butler channel installed (try remuda-butler-inbox)", 0) end
   return notify_mail_delivery(message, delivered)
@@ -1196,13 +1194,16 @@ remuda.exec("butler/dialogs")
 remuda.exec("butler/dialog_owner_notice")
 remuda.exec("butler/dialog_approval")
 remuda.butler.dialogs.install()
+remuda.butler.send_policy.bind_inline_terminal(remuda.butler.dialogs)
 remuda.exec("butler/input_queue")
 remuda.exec("butler/owner_refresh")
 remuda.exec("butler/owner_input")
 remuda.exec("butler/input_queue_cli")
 remuda._butler_dialog_tick = function() remuda.butler.dialogs.tick() end
 remuda._butler_inline_mail_config = { principal = caller_principal, bus = bus, mail = mail,
-  hash = remuda.butler.guard_approval.sha256, random = remuda.random_bytes }
+  hash = remuda.butler.guard_approval.sha256, random = remuda.random_bytes,
+  receiver = remuda.butler.send_policy.inline_receiver, notify = notify_mail_pointer,
+  trace = function(...) return _butler_session_trace(...) end }
 remuda.exec("butler/inline_mail")
 remuda.exec("butler/commands")
 

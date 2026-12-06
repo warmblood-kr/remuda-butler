@@ -65,6 +65,11 @@ function M.prepare_logical(db)
   checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS peer_group_receipts (
     source TEXT NOT NULL, message_id TEXT NOT NULL, metadata TEXT NOT NULL, ack TEXT NOT NULL,
     PRIMARY KEY (source, message_id), FOREIGN KEY (message_id) REFERENCES simple_messages(message_id))]])
+  checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS inline_mail_pending (
+    recipient TEXT NOT NULL, message_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL CHECK (instance_id <> ''),
+    PRIMARY KEY (recipient, message_id),
+    FOREIGN KEY (recipient, message_id) REFERENCES simple_inbox (recipient, message_id))]])
 end
 
 -- The inbox directory uses hex-encoded recipient names. Import all logs once;
@@ -106,7 +111,7 @@ function M.unread(db, recipient)
   return db:query('SELECT message_id, envelope, body, delivery, note FROM readable_inbox WHERE recipient = ? AND is_read = 0 ORDER BY seq', {recipient})
 end
 
-function M.deliver(db, recipient, id, envelope, body, delivery, note, sender_copy)
+local function deliver_rows(db, recipient, id, envelope, body, delivery, note, sender_copy)
   if sender_copy and sender_copy ~= recipient then
     -- The operator's sent copy and the member's unread delivery share one commit.
     return db:exec([[INSERT INTO simple_inbox
@@ -152,11 +157,36 @@ local function transaction(db, work)
   return true
 end
 
-local function deliver_recorded(db, recipient, id, envelope, body, delivery, sender, record)
+local function stage_inline_offer(db, recipient, id, instance)
+  if instance == nil then return end
+  local staged = checked(db, 'exec', [[INSERT INTO inline_mail_pending
+    (recipient, message_id, instance_id)
+    SELECT recipient, message_id, ? FROM simple_inbox
+    WHERE recipient = ? AND message_id = ? AND is_read = 0]], {instance, recipient, id})
+  if staged ~= 1 then error('inline offer requires an unread recipient row', 0) end
+end
+
+function M.deliver(db, recipient, id, envelope, body, delivery, note, sender_copy, inline_instance)
+  if inline_instance == nil then
+    return deliver_rows(db, recipient, id, envelope, body, delivery, note, sender_copy)
+  end
+  local wrote
+  local ok, err = transaction(db, function()
+    local why
+    wrote, why = deliver_rows(db, recipient, id, envelope, body, delivery, note, sender_copy)
+    if not wrote then error(why, 0) end
+    stage_inline_offer(db, recipient, id, inline_instance)
+  end)
+  if not ok then return nil, err end
+  return wrote
+end
+
+local function deliver_recorded(db, recipient, id, envelope, body, delivery, sender, record, inline_instance)
   return transaction(db, function()
-    local wrote, why = M.deliver(db, recipient, id, envelope, body, delivery, nil, sender)
+    local wrote, why = deliver_rows(db, recipient, id, envelope, body, delivery, nil, sender)
     if not wrote then error(why, 0) end
     record()
+    stage_inline_offer(db, recipient, id, inline_instance)
   end)
 end
 
@@ -172,6 +202,7 @@ function M.deliver_logical(db, sender, id, envelope, body, deliveries, request, 
     for _, delivery in ipairs(deliveries) do
       checked(db, 'exec', [[INSERT INTO simple_inbox (recipient, message_id, envelope, body, delivery, is_read)
         VALUES (?, ?, '', '', ?, ?)]], {delivery.recipient, id, delivery.metadata, delivery.read})
+      stage_inline_offer(db, delivery.recipient, id, delivery.inline_instance)
     end
     if request then record_operator_request(db, sender, id, request) end
     for _, job in ipairs(group.jobs or {}) do
@@ -211,10 +242,10 @@ function M.peer_group_outcomes(db, id)
   return db:query('SELECT node, ack FROM peer_group_outbox WHERE message_id = ?', {id})
 end
 
-function M.deliver_operator_request(db, recipient, id, envelope, body, delivery, sender, request)
+function M.deliver_operator_request(db, recipient, id, envelope, body, delivery, sender, request, inline_instance)
   return deliver_recorded(db, recipient, id, envelope, body, delivery, sender, function()
     record_operator_request(db, sender, id, request)
-  end)
+  end, inline_instance)
 end
 
 function M.prepare_peer_outbox(db)
@@ -277,11 +308,11 @@ function M.peer_delivery(db, source, id)
   return rows[1]
 end
 
-function M.deliver_peer(db, recipient, id, envelope, body, delivery, peer)
+function M.deliver_peer(db, recipient, id, envelope, body, delivery, peer, inline_instance)
   return deliver_recorded(db, recipient, id, envelope, body, delivery, nil, function()
     checked(db, 'exec', [[INSERT INTO peer_inbox_deliveries (source, message_id, recipient, recipient_id, metadata)
       VALUES (?, ?, ?, ?, ?)]], {peer.source, id, recipient, peer.recipient_id, peer.metadata})
-  end)
+  end, inline_instance)
 end
 
 function M.operator_page(db, operator, peer, cursor, limit, thread, backward)
@@ -404,19 +435,62 @@ function M.prepare_inline_attempts(db)
   )]], {})
 end
 
+-- Pending offers point at the canonical inbox row. Reserving a first write
+-- consumes the offer, leaving the attempt fence even if no result returns.
+function M.inline_offers(db, limit)
+  return db:query([[SELECT recipient, message_id, instance_id FROM inline_mail_pending
+    ORDER BY rowid LIMIT ?]], {limit})
+end
+
+function M.inline_offer_pending(db, recipient, id)
+  local rows, err = db:query([[SELECT 1 FROM inline_mail_pending
+    WHERE recipient = ? AND message_id = ?]], {recipient, id})
+  if not rows then return nil, err end
+  return #rows ~= 0
+end
+
+function M.settle_inline_offer(db, recipient, id, instance)
+  return db:exec([[DELETE FROM inline_mail_pending
+    WHERE recipient = ? AND message_id = ? AND instance_id = ?]], {recipient, id, instance})
+end
+
+function M.claim_inline_offer(db, recipient, id, instance, attempt, digest, receipt)
+  local claimed
+  local ok, err = transaction(db, function()
+    claimed = checked(db, 'exec', [[INSERT INTO inline_mail_attempts
+      (recipient, message_id, instance_id, attempt_id, digest, receipt)
+      SELECT p.recipient, p.message_id, p.instance_id, ?, ?, ?
+      FROM inline_mail_pending AS p JOIN simple_inbox AS s USING (recipient, message_id)
+      WHERE p.recipient = ? AND p.message_id = ? AND p.instance_id = ? AND s.is_read = 0
+        AND NOT EXISTS (SELECT 1 FROM inline_mail_attempts AS a
+          WHERE a.recipient = p.recipient AND a.message_id = p.message_id)]],
+      {attempt, digest, receipt and 1 or 0, recipient, id, instance})
+    if claimed == 1 then
+      local settled, why = M.settle_inline_offer(db, recipient, id, instance)
+      if settled ~= 1 then error(why or 'claimed inline offer could not be settled', 0) end
+    end
+  end)
+  if not ok then return nil, err end
+  return claimed
+end
+
 function M.inline_candidates(db, recipient)
   return db:query([[SELECT s.message_id FROM simple_inbox AS s
     WHERE s.recipient = ? AND s.is_read = 0 AND NOT EXISTS (
       SELECT 1 FROM inline_mail_attempts AS a
       WHERE a.recipient = s.recipient AND a.message_id = s.message_id)
+      AND NOT EXISTS (SELECT 1 FROM inline_mail_pending AS p
+        WHERE p.recipient = s.recipient AND p.message_id = s.message_id)
     ORDER BY s.seq]], {recipient})
 end
 
 function M.reserve_inline(db, recipient, id, instance, attempt, digest, receipt)
   return db:exec([[INSERT OR IGNORE INTO inline_mail_attempts
     (recipient, message_id, instance_id, attempt_id, digest, receipt)
-    SELECT recipient, message_id, ?, ?, ?, ? FROM simple_inbox
-    WHERE recipient = ? AND message_id = ? AND is_read = 0]],
+    SELECT s.recipient, s.message_id, ?, ?, ?, ? FROM simple_inbox AS s
+    WHERE s.recipient = ? AND s.message_id = ? AND s.is_read = 0
+      AND NOT EXISTS (SELECT 1 FROM inline_mail_pending AS p
+        WHERE p.recipient = s.recipient AND p.message_id = s.message_id)]],
     {instance, attempt, digest, receipt and 1 or 0, recipient, id})
 end
 
@@ -439,9 +513,10 @@ function M.release_inline(db, recipient, token)
     WHERE recipient = ? AND attempt_id = ? AND confirmed = 0]], {recipient, token})
 end
 
-function M.confirm_inline_preview(db, recipient, token)
-  return db:exec([[UPDATE inline_mail_attempts SET confirmed = 1
-    WHERE recipient = ? AND attempt_id = ? AND digest = '']], {recipient, token})
+-- A preview or terminal submission consumes the attempt without a read receipt.
+function M.complete_inline_unread(db, recipient, token)
+  return db:exec([[UPDATE inline_mail_attempts SET confirmed = 1, digest = ''
+    WHERE recipient = ? AND attempt_id = ? AND confirmed = 0]], {recipient, token})
 end
 
 function M.confirm_inline(db, recipient, token, attempt, receipt_id)

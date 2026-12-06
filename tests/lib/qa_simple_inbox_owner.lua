@@ -1,5 +1,82 @@
 local host=getmetatable(_G).__index.remuda
 assert(assert(loadfile('tests/lib/isolated_test.lua'))()(host))
+
+local function stage_inline_cases(index, db)
+  local function expect_pending(id, instance)
+    local rows = assert(index.inline_offers(db, 8))
+    local row = rows[#rows]
+    assert(row.message_id == id and row.instance_id == instance and row.recipient == '6161')
+    assert(row.body == nil and row.envelope == nil, 'an offer must only reference the inbox')
+  end
+
+  assert(index.deliver(db, '6161', 'direct', '{}', 'direct body', '{}', nil, 'owner', 'direct-1') == 2)
+  expect_pending('direct', 'direct-1')
+  assert(index.inline_offer_pending(db, 'owner', 'direct') == false, 'sent copy cannot have an offer')
+  assert(index.deliver(db, '6161', 'bad-pin', '{}', 'body', '{}', nil, 'owner', '') == nil)
+  assert(index.operator_message(db, '6161', 'bad-pin') == nil, 'offer error must roll back delivery')
+  assert(index.operator_message(db, 'owner', 'bad-pin') == nil, 'offer error must roll back sent copy')
+
+  assert(index.prepare_operator_requests(db))
+  local request = {id='request-1', metadata='request pin'}
+  assert(index.deliver_operator_request(db, '6161', 'operator', '{}', 'body', '{}', 'owner', request, 'op-1'))
+  expect_pending('operator', 'op-1')
+  assert(index.operator_request(db, 'owner', request.id).message_id == 'operator')
+  assert(index.deliver_operator_request(db, '6161', 'repeat', '{}', 'body', '{}', 'owner', request, 'op-1') == nil)
+  assert(index.operator_message(db, '6161', 'repeat') == nil, 'duplicate ledger ID must roll back delivery')
+  assert(index.inline_offer_pending(db, '6161', 'repeat') == false)
+
+  assert(index.prepare_peer_deliveries(db))
+  local peer = {source='peer-1', metadata='peer metadata', recipient_id='aa'}
+  assert(index.deliver_peer(db, '6161', 'peer', '{}', 'body', '{}', peer, 'peer-1'))
+  expect_pending('peer', 'peer-1')
+  assert(index.peer_delivery(db, 'peer-1', 'peer').recipient_id == 'aa')
+
+  local deliveries = {
+    {recipient='owner', read=1, metadata='{}'},
+    {recipient='6161', read=0, metadata='{}', inline_instance='group-1'},
+    {recipient='6262', read=0, metadata='{}'},
+  }
+  assert(index.deliver_logical(db, 'owner', 'group', '{}', 'group body', deliveries, nil, {}))
+  expect_pending('group', 'group-1')
+  assert(index.operator_message(db, '6161', 'group').body == 'group body')
+  assert(index.inline_offer_pending(db, '6262', 'group') == false)
+end
+
+local function check_inline_claims(index, db)
+  assert(index.prepare_inline_attempts(db))
+  local rows = assert(index.inline_offers(db, 1))
+  assert(#rows == 1 and rows[1].message_id == 'direct', 'unstarted offers must survive restart in order')
+  local candidates = assert(index.inline_candidates(db, '6161'))
+  assert(#candidates == 1 and candidates[1].message_id == 'C', 'manual pulls must exclude pending offers')
+  assert(index.reserve_inline(db, '6161', 'direct', 'direct-1', 'manual', 'digest', false) == 0)
+  assert(index.reserve_inline(db, '6161', 'C', 'direct-1', 'manual', 'digest', false) == 1)
+
+  assert(index.claim_inline_offer(db, '6161', 'direct', 'stale', 'attempt', 'digest', false) == 0)
+  assert(index.inline_offer_pending(db, '6161', 'direct') == true)
+  assert(index.claim_inline_offer(db, '6161', 'direct', 'direct-1', 'manual', 'digest', false) == nil)
+  assert(index.inline_offer_pending(db, '6161', 'direct') == true, 'failed reservation must leave pending offer')
+  local injected = {exec=function(_, sql, args)
+    if sql:match('^DELETE FROM inline_mail_pending') then return nil, 'injected settlement failure' end
+    return db:exec(sql, args)
+  end}
+  local claimed, err = index.claim_inline_offer(injected, '6161', 'direct', 'direct-1', 'attempt', 'digest', false)
+  assert(claimed == nil and err == 'injected settlement failure')
+  assert(index.inline_offer_pending(db, '6161', 'direct') == true)
+  assert(index.inline_attempt(db, '6161', 'attempt') == nil, 'failed settlement must roll back the attempt')
+  assert(index.claim_inline_offer(db, '6161', 'direct', 'direct-1', 'attempt', 'digest', false) == 1)
+  assert(index.inline_offer_pending(db, '6161', 'direct') == false)
+  assert(index.inline_attempt(db, '6161', 'attempt').instance_id == 'direct-1')
+  assert(index.claim_inline_offer(db, '6161', 'direct', 'direct-1', 'repeat', 'digest', false) == 0)
+  assert(index.operator_message(db, '6161', 'direct').is_read == 0, 'a claim is not a read receipt')
+
+  assert(index.mark_read(db, '6161', 'operator'))
+  assert(index.claim_inline_offer(db, '6161', 'operator', 'op-1', 'read', 'digest', false) == 0)
+  assert(index.settle_inline_offer(db, '6161', 'operator', 'stale') == 0)
+  assert(index.settle_inline_offer(db, '6161', 'operator', 'op-1') == 1)
+  rows = assert(index.inline_offers(db, 8))
+  assert(#rows == 2 and rows[1].message_id == 'peer' and rows[2].message_id == 'group')
+end
+
 return {api='remuda-module-v1',state_version=1,
  initialize=function()
    local db,err=host.db.open('inbox',{migrations=true})
@@ -23,6 +100,15 @@ return {api='remuda-module-v1',state_version=1,
    assert(index.import(state.db,root,files,host.json))
    rows=assert(index.unread(state.db,'6161'))
    assert(#rows==1 and rows[1].message_id=='C' and rows[1].body=='body C','restart must preserve reads and new mail')
-   return 'simple SQLite import and read ok'
+   stage_inline_cases(index, state.db)
+   assert(state.db:close())
+   state.db=assert(host.db.open('inbox',{migrations=true}))
+   assert(index.import(state.db,root,files,host.json))
+   check_inline_claims(index, state.db)
+   assert(state.db:close())
+   state.db=assert(host.db.open('inbox',{migrations=true}))
+   assert(index.inline_offer_pending(state.db, '6161', 'direct') == false)
+   assert(index.inline_reserved(state.db, '6161', 'direct') == true, 'started attempt must survive restart')
+   return 'simple SQLite import, read, and inline offer storage ok'
  end,
  stop=function(state) pcall(state.db.close,state.db) end}

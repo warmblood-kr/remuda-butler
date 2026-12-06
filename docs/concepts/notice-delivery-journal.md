@@ -1,21 +1,26 @@
 # Automatic delivery journal
 
 Owner decision, 2026-11-05 (native same-session delivery plan, Butler side).
-`packages/butler/delivery_journal.lua` is the authority for every automatic
-PTY or native attempt. It is private, durable, bounded and fail-closed; the
-in-memory notice maps are only a cache for the current image.
+`packages/butler/delivery_journal.lua` is the authority for automatic Inbox
+wakeups over PTY or native input. It is private, durable, bounded and
+fail-closed. The in-memory notice maps are a cache for the current image.
 
 ## Contract
+
+The Inbox producer supplies the recipient and the notice content for persisted
+mail. Session input selects the delivery mechanism and prepares the exact
+pointer for that attempt. The journal records the selected protocol and
+prepared text so it can fence and audit the write.
 
 - One entry per attempt: recipient identity id, message IDs (no count cap;
   bursts and reseeds may name hundreds), protocol `pty` or `native`, instance,
   `row.id`, nonce, generation, exact frozen body plus its SHA-256, reason,
   created/updated, and state `dispatching`, `uncertain` or `accepted_unread`.
   Endpoints, tokens and auth references are never written.
-- The caller must persist `dispatching` before any bytes are written. A failed
-  save, a full journal, a corrupt file or a replaced module generation returns
-  no entry, so the transport write does not happen at all. There is no PTY
-  fallback, no eviction of an uncertain entry and no silent reset.
+- Every transport requires a durable `dispatching` entry before writing. A
+  failed save, a full journal, corruption or a replaced module generation
+  blocks the write on every transport. Uncertain entries retain their
+  reservation across journal recovery.
 - `dispatching` is a reservation: `begin` refuses a second attempt for any
   already-owned recipient/message ID (`already_reserved`). Two callbacks or a
   reload re-entering delivery cannot duplicate the same mail.
@@ -31,10 +36,14 @@ in-memory notice maps are only a cache for the current image.
   instance, nonce or process does not release it. It is never cleared by the
   inbox read, a reminder, stuck-record closure, a compaction re-show, a reload
   or a full restart.
-- PTY transport acceptance retires its entry, so the legacy unread reminders
-  keep running. Native acceptance (future, bridge HOLD) becomes
-  `accepted_unread` and is pruned only when the canonical inbox read reports
-  the mail read.
+- A typed pre-write socket failure or a missing binding outside the startup
+  window can release the original reservation. The guarded terminal fallback reserves a
+  fresh attempt for the same message before it writes. See [the fallback
+  contract](native-all3-delivery.md#guarded-terminal-fallback).
+- Legacy PTY acceptance retires its entry so unread reminders keep running.
+  Native acceptance and confirmed guarded fallback submission keep
+  `accepted_unread` until the canonical Inbox read. This state records a
+  transport result and preserves the unread mail.
 - At load, every persisted `dispatching` entry becomes `uncertain`
   (`restart_before_ack`). That conversion is itself a write and must succeed
   before any unread seed or dispatch; if it cannot persist, the journal is
@@ -62,22 +71,25 @@ in-memory notice maps are only a cache for the current image.
 - Bounded by serialized bytes (`cap_bytes`, default 512 KiB) plus a per-entry
   body cap; no arbitrary message-ID or entry-count cap (the 556 regression
   removed the old 16). A full journal is a GLOBAL fail-closed gate: it blocks
-  every automatic dispatch, not only the one that did not fit, until entries
-  are retired (PTY accepted) or pruned (native read) to free capacity.
+  every automatic dispatch until capacity is available. Legacy PTY
+  acceptance retires its entry. A canonical read prunes a retained accepted
+  entry.
+
 ## Status and recovery
 
 - `remuda butler doctor` shows read-only counts, ages, IDs and reasons, never
-  a body or secret. No mutating reconcile CLI; recovery is an operator action
-  (inspect the target, then explicit Butler mail). An original ID is never
-  released automatically.
-- A full restart rereads disk and keeps uncertainty/reservations. Accepted PTY
-  entries were already retired, so those notices keep the at-least-once
-  reminder behavior.
+  a body or secret. Operator recovery starts with inspection and uses a new
+  explicit Butler message. The uncertain original reservation stays in place.
+- A full restart rereads disk and keeps uncertainty and reservations. Legacy
+  PTY acceptance preserves the existing at-least-once reminder behavior.
 
 ## Tests
 
 `tests/butler_delivery_journal.lua` injects clock, storage, codec and hash and
-covers crash before/after acknowledgement, full restart, canonical read,
-reshow, stuck closure, new instance/nonce, byte cap, save failure, corruption,
-reservation, native accepted until read and PTY retirement. The notice suites
-reuse `tests/notice_journal_stub.lua` and add a 128-ID positive control.
+covers crash before and after acknowledgement, full restart, canonical read,
+re-show, stuck closure, new instance and nonce, byte cap, save failure,
+corruption, reservation, native acceptance until read, and legacy PTY
+retirement. The notice suites reuse `tests/notice_journal_stub.lua` and include
+a 128-ID positive control.
+`tests/butler_notice_native.lua` covers guarded fallback admission, acceptance
+until read, and suppression of accepted or uncertain original attempts.

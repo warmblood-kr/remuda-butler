@@ -83,4 +83,97 @@ assert(policy.send_message("member", "mail_notice") == false,
   "a failed reservation refuses the notice")
 assert(calls == 0 and not journal.resolved, "no helper without a reservation")
 
+-- Inline content has one offer. Only the transport can choose the cap, and
+-- every write follows the inbox reservation and a fresh readiness check.
+agent.kind, native.kind, agent.session_name = "codex", "codex", "session-member"
+remuda._codex_inline_version, remuda._codex_inline_helper = 1, "/fixture/remuda"
+local row = { name = agent.session_name, id = native.row_id,
+  instance_id = native.instance, alive = true, attached = false }
+remuda.ls = function() return { row } end
+remuda.capture = function() return "› " end
+remuda._butler_composer_decision = function() return "EMPTY" end
+codec.array = function(ids) return ids end
+codec.encode = function(request)
+  assert(request.message_ids[1] == "m1" and request.request_id == "msg_attempt")
+  assert(request.text == "본문\n\nfooter" and request.instance == agent.instance_id)
+  return "{}"
+end
+remuda.process.run = function(options)
+  assert(options.argv[1] == "/fixture/remuda" and options.argv[2] == "_codex_inline")
+  assert(options.timeout == 4)
+  calls = calls + 1
+  return { code = 0, stdout = "{}" }
+end
+local receiver = policy.inline_receiver
+local function offer(expected_limit, reservation)
+  return receiver.offer("member", agent, "m1", function(limit)
+    assert(limit == expected_limit)
+    return "본문\n\nfooter", "full"
+  end, function(text, mode)
+    assert(text == "본문\n\nfooter" and mode == "full")
+    if reservation then return reservation() end
+    return "attempt"
+  end)
+end
+codec.decode = function() return { outcome = "presented" } end
+assert(offer(512, function() return nil end) == "definitely_not_written" and calls == 0)
+assert(offer(512, function()
+  remuda._codex_inline_body_bytes = 2048
+  return "attempt"
+end) == "definitely_not_written" and calls == 0, "a capability change invalidates the reserved target")
+assert(offer(2048) == "presented" and calls == 1)
+
+assert(offer(2048, function()
+  row.attached = true
+  return "attempt"
+end) == "definitely_not_written" and calls == 1)
+row.attached = false
+
+assert(offer(2048, function()
+  native.generation = "replacement"
+  return "attempt"
+end) == "definitely_not_written" and calls == 1)
+assert(offer(2048, function()
+  remuda.butler.send_policy = {}
+  return "attempt"
+end) == "definitely_not_written" and calls == 1)
+remuda.butler.send_policy = policy
+
+codec.decode = function() return { outcome = "accepted_queue" } end
+assert(offer(2048) == "uncertain" and calls == 2)
+codec.decode = function() return { outcome = "definitely_not_written", reason = "busy" } end
+assert(offer(2048) == "definitely_not_written" and calls == 3)
+
+-- A live session can recover the same published binding on the next
+-- bounded check. Metadata alone must neither write nor authorize another row.
+local now, published, symlink, checks = 100, false, false, 0
+remuda._butler_notice_clock = function() return now end
+remuda.fs = {
+  is_symlink = function() return symlink end,
+  realpath = function()
+    checks = checks + 1
+    return published and native.path or nil
+  end,
+}
+native.mode, native.reason = "disabled", "native_dead: binding_missing_after_startup"
+assert(offer(2048) == "definitely_not_written" and checks == 1)
+published, now = true, 101
+assert(offer(2048) == "definitely_not_written" and checks == 1,
+  "a missing binding is sampled at a bounded cadence")
+row.id, now = "different-row", 102
+assert(offer(2048) == "definitely_not_written" and native.mode == "disabled",
+  "a publication for the wrong live row cannot recover an old binding")
+row.id, symlink, now = native.row_id, true, 104
+assert(offer(2048) == "definitely_not_written" and native.mode == "disabled",
+  "a symlink is not a recoverable publication")
+symlink, now = false, 106
+assert(policy.native_available("member") == true and native.mode == "native",
+  "notices and inline delivery can again choose the original binding")
+assert(native.reason == nil and calls == 3, "checking publication does not send")
+codec.decode = function() return { outcome = "presented" } end
+assert(offer(2048) == "presented" and calls == 4)
+native.mode, native.reason = "disabled", "native_dead: invalid_binding"
+assert(policy.native_available("member") == false and offer(2048) == "definitely_not_written",
+  "a binding rejected on identity or validation grounds cannot auto-recover")
+
 print("ok - policy admission is data-only and the bound journal seam gates the transport")

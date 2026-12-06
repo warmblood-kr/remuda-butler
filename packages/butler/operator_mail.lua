@@ -150,12 +150,13 @@ local function open(owner_id, id)
   return message
 end
 
-local function reply(from, id, parent, text, request)
+local function reply(from, to, id, parent, text, request)
   if parent.from.id == from.id or parent.receipt_of then
     error("reply needs an incoming message from a session", 0)
   end
   local function deliver(message)
     message.operator_request = request
+    message.input_target = to
     return config.deliver(message)
   end
   local message, err, recipient = config.mail.reply(from, id, text, false, deliver)
@@ -311,7 +312,7 @@ local function dispatch(request, from)
     if parent.from.host ~= "local" or parent.from.id ~= agent.id then
       error("the selected session did not send this message", 0)
     end
-    return {message_id = reply(from, id, parent, text, pending)}
+    return {message_id = reply(from, agent, id, parent, text, pending)}
   end
   return remuda._butler_group_mail.run(from, request)
 end
@@ -341,7 +342,9 @@ function M.cli_send(member, text)
   if not config.principal.enforcing(agent) or not config.principal.live(agent) then
     error("the recipient is not the current registered Butler instance", 0)
   end
-  local message = send(from, config.identity.mail_address(agent.alias), body(text))
+  local target = config.identity.mail_address(agent.alias)
+  target.session, target.instance_id = agent.session_name, agent.instance_id
+  local message = send(from, target, body(text))
   return "queued " .. message.id .. " for " .. agent.alias
 end
 
