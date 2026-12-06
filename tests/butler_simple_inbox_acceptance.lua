@@ -358,22 +358,19 @@ local function automatic_inline_cases()
   local original_receiver, original_notice = config.receiver, remuda._butler_notify
   local presentations, presentation_counts, notices = {}, {}, {}
   local ready, outcome = true, "presented"
-  local readiness_checks = 0
   local become_unready = false
   local receiver_body_bytes = 2048
-  local claim = {}
   config.receiver = {
-    ready = function(alias, target, previous)
-      readiness_checks = readiness_checks + 1
-      return ready and (not become_unready or readiness_checks == 1)
-        and alias == agent.alias and target == agent and (previous or claim), receiver_body_bytes
-    end,
-    present = function(_, id, text)
+    offer = function(alias, target, id, render, reserve)
+      assert(alias == agent.alias and target == agent)
+      if not ready then return 'definitely_not_written' end
+      local text, mode = render(receiver_body_bytes)
+      if not reserve(text, mode) or become_unready then return 'definitely_not_written' end
       presentation_counts[id] = (presentation_counts[id] or 0) + 1
       assert(mail.is_unread(agent.id, id), "delivery must follow durable unread storage")
       assert(not presentations[id], "duplicate inline presentation")
       presentations[id] = text
-      return outcome
+      return outcome, mode
     end,
   }
   remuda._butler_notify = function(_, _, id)
@@ -428,7 +425,7 @@ local function automatic_inline_cases()
   ready = false
   local busy = send('바쁜 세션의 인박스에 남습니다.')
   assert(not presentations[busy] and notices[busy] == 1 and mail.is_unread(agent.id, busy))
-  ready, become_unready, readiness_checks = true, true, 0
+  ready, become_unready = true, true
   local changed = send('준비 확인 직후 입력 상태가 바뀝니다.')
   assert(not presentations[changed] and notices[changed] == 1 and mail.is_unread(agent.id,changed),
     'stale readiness reached the receiver')

@@ -868,7 +868,7 @@ local policy = remuda.butler.send_policy
 policy.bind_inline_terminal(remuda.butler.dialogs)
 local receiver = policy.inline_receiver
 local body = string.rep("한", 682) .. "ab\n\nmessage from user at 2026-12-05T10:00:00Z · reply to n1"
-local function inline_fixture(response, pty_status)
+local function inline_fixture(response, pty_status, expected_native, expected_pty)
   local agent = fallback_fixture()
   agent.session_name = "lead"
   remuda._codex_inline_version, remuda._codex_inline_helper = 1, "/fixture/remuda"
@@ -876,26 +876,26 @@ local function inline_fixture(response, pty_status)
   remuda.process.run = function(options)
     if options.argv[2] == "_codex_inline" then
       spawns[#spawns + 1] = options
-      assert(codec.decode(options.stdin).text == body, "actual adapter preserves the 2 KiB body")
+      assert(codec.decode(options.stdin).text == (expected_native or body), "unexpected native presentation")
       return {code=0, stdout=literal(response)}
     end
     error("unexpected helper")
   end
   remuda._input_type_text_if_instance = function(name, instance, text)
-    assert(name == "lead" and instance == "instance-1" and text == body)
+    assert(name == "lead" and instance == "instance-1" and text == (expected_pty or body))
     pty_sends = pty_sends + 1
     return pty_status or "submitted"
   end
   return agent
 end
-local function inline_claim(agent)
-  local claim, limit = receiver.ready("lead", agent)
-  assert(claim and limit == 2048)
-  assert(receiver.ready("lead", agent, claim) == claim)
-  return claim
-end
-local function present(claim)
-  return receiver.present(claim, "n1", body, "fixture")
+local function offer(agent, change_before_write, render)
+  return receiver.offer("lead", agent, "n1", render or function(limit)
+    assert(limit == 2048)
+    return body, "full"
+  end, function()
+    if change_before_write then change_before_write() end
+    return "fixture"
+  end)
 end
 local function not_written(reason)
   return {outcome="definitely_not_written", reason=reason}
@@ -903,18 +903,16 @@ end
 
 local inline_agent = inline_fixture({outcome="presented"})
 inline_agent.native.awaiting_publication, inline_agent.native.awaiting_since = true, now
-assert(present(inline_claim(inline_agent)) == "presented" and pty_sends == 0 and #spawns == 1)
+assert(offer(inline_agent) == "presented" and pty_sends == 0 and #spawns == 1)
 assert(not inline_agent.native.awaiting_publication, "confirmed native input proves publication")
 local same_native = inline_agent.native
 local missing_response = inline_fixture(not_written("binding_missing"))
 missing_response.native = same_native
-local claim = inline_claim(missing_response)
-assert(present(claim) == "submitted" and pty_sends == 1 and #spawns == 1)
+assert(offer(missing_response) == "submitted" and pty_sends == 1 and #spawns == 1)
 assert(missing_response.native.mode == "disabled")
-assert(present(claim) == "definitely_not_written" and pty_sends == 1, "claim submits once")
 
 inline_agent = inline_fixture(not_written("dead_socket"))
-assert(present(inline_claim(inline_agent)) == "submitted" and pty_sends == 1 and #spawns == 1)
+assert(offer(inline_agent) == "submitted" and pty_sends == 1 and #spawns == 1)
 assert(inline_agent.native.mode == "disabled", "a pre-write socket failure updates input availability")
 remuda.fs = { is_symlink = function() return false end,
   realpath = function() return "/private/binding/manifest.json" end }
@@ -922,7 +920,7 @@ assert(not policy.native_available("lead"), "an unchanged manifest does not rese
 now = now + 20
 assert(policy.native_available("lead"), "the same active session can try its pinned socket after backoff")
 respond({outcome="presented"})
-assert(present(inline_claim(inline_agent)) == "presented" and pty_sends == 1 and #spawns == 2)
+assert(offer(inline_agent) == "presented" and pty_sends == 1 and #spawns == 2)
 remuda.fs = nil
 
 fallback_fixture(not_written("dead_socket"))
@@ -932,31 +930,56 @@ assert(N.deliver_notice("lead") == true and pty_sends == 1 and #spawns == 1,
 
 inline_agent = inline_fixture(not_written("binding_missing"))
 inline_agent.native.awaiting_publication, inline_agent.native.awaiting_since = true, now
-assert(present(inline_claim(inline_agent)) == "definitely_not_written" and pty_sends == 0)
+assert(offer(inline_agent) == "definitely_not_written" and pty_sends == 0)
 assert(inline_agent.native.mode == "native", "fresh binding can still publish")
 
 for _, reason in ipairs({"busy", "endpoint_unverified", "invalid_binding"}) do
   inline_agent = inline_fixture(not_written(reason))
-  assert(present(inline_claim(inline_agent)) == "definitely_not_written" and pty_sends == 0, reason)
+  assert(offer(inline_agent) == "definitely_not_written" and pty_sends == 0, reason)
 end
 inline_agent = inline_fixture({outcome="uncertain", reason="transport"})
-assert(present(inline_claim(inline_agent)) == "uncertain" and pty_sends == 0)
+assert(offer(inline_agent) == "uncertain" and pty_sends == 0)
 inline_agent = inline_fixture(not_written("version_unsupported"), "late")
-assert(present(inline_claim(inline_agent)) == "uncertain" and pty_sends == 1)
+assert(offer(inline_agent) == "uncertain" and pty_sends == 1)
 assert(inline_agent.native.mode == "native", "an older agent may still receive native notices")
+
+local canonical = string.rep("a", 944) .. "z"
+local preview = canonical:sub(1, 512) .. "…"
+inline_agent = inline_fixture(not_written("version_unsupported"), nil, preview, canonical)
+remuda._codex_inline_body_bytes = 512
+local reservation_count, limits = 0, {}
+local status, mode = receiver.offer("lead", inline_agent, "n1", function(limit)
+  limits[#limits + 1] = limit
+  if limit == 512 then return preview, "preview" end
+  return canonical, "full"
+end, function(text, initial_mode)
+  assert(text == preview and initial_mode == "preview")
+  reservation_count = reservation_count + 1
+  return "fixture"
+end)
+assert(status == "submitted" and mode == "full", "report the representation the PTY actually submitted")
+assert(reservation_count == 1 and #limits == 2 and limits[1] == 512 and limits[2] == 2048)
+assert(#spawns == 1 and pty_sends == 1, "one reserved offer delivered the original 945-byte body through PTY")
 
 inline_agent = inline_fixture(nil)
 inline_agent.native = nil
-assert(present(inline_claim(inline_agent)) == "submitted" and pty_sends == 1 and #spawns == 0)
+assert(offer(inline_agent) == "submitted" and pty_sends == 1 and #spawns == 0)
+inline_agent = inline_fixture(nil, nil, nil, "a\nb\n")
+inline_agent.native = nil
+assert(offer(inline_agent, nil, function() return "a\r\nb\n", "full" end) == "submitted" and pty_sends == 1)
+for _, unsafe_text in ipairs({"a\tb", "a\rb", "a\27b"}) do
+  inline_agent = inline_fixture(nil)
+  inline_agent.native = nil
+  assert(offer(inline_agent, nil, function() return unsafe_text, "full" end) == "definitely_not_written"
+    and pty_sends == 0)
+end
 for _, reason in ipairs({"attached", "recent human input", "input disabled", "busy", "draft", "unknown composer", "replacement session", "missing bound sender"}) do
   inline_agent = inline_fixture(nil)
   inline_agent.native = nil
-  claim = inline_claim(inline_agent)
-  unsafe[reason]()
-  assert(present(claim) == "definitely_not_written" and pty_sends == 0, reason)
+  assert(offer(inline_agent, unsafe[reason]) == "definitely_not_written" and pty_sends == 0, reason)
 end
 inline_agent = inline_fixture(nil)
 inline_agent.kind, inline_agent.native = "unknown", nil
-assert(receiver.ready("lead", inline_agent) == nil and pty_sends == 0)
+assert(offer(inline_agent) == "definitely_not_written" and pty_sends == 0)
 
 print("ok - native notices and inline bodies share guarded terminal delivery")

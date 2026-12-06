@@ -22,7 +22,7 @@ local function token()
   return (random:gsub('.', function(byte) return ('%02x'):format(byte:byte()) end))
 end
 
-local function prompt(row, message, body_bytes)
+local function prompt_renderer(row, message)
   local text = row.body
   local sender = message and message.from
   local time = message and message.created_at
@@ -31,10 +31,12 @@ local function prompt(row, message, body_bytes)
       or type(text) ~= 'string' or text == '' or not utf8.len(text)
       or text:find('[%z\1-\8\11\12\14-\31\127]') or text:find('\194[\128-\159]') then return end
   local footer = '\n\nmessage from user at ' .. time .. ' · reply to ' .. row.message_id
-  if #text <= body_bytes then return text .. footer, 'full' end
-  -- utf8.offset(…, 0, …) backs up to the start of a code point at the cut.
-  local cut = utf8.offset(text, 0, body_bytes + 1) - 1
-  return text:sub(1, cut) .. '…' .. footer .. '\nFull message: remuda butler inbox ' .. row.message_id, 'preview'
+  return function(body_bytes)
+    if #text <= body_bytes then return text .. footer, 'full' end
+    -- utf8.offset(…, 0, …) backs up to the start of a code point at the cut.
+    local cut = utf8.offset(text, 0, body_bytes + 1) - 1
+    return text:sub(1, cut) .. '…' .. footer .. '\nFull message: remuda butler inbox ' .. row.message_id, 'preview'
+  end
 end
 
 local function db_error(what, err)
@@ -50,8 +52,9 @@ function M.pull()
     if read_error then db_error('read', read_error) end
     local message = row and remuda.json.decode(row.envelope)
     if type(message) == 'table' and row.is_read == 0 then
-      local text, mode = prompt(row, message, BODY_BYTES)
-      if text then
+      local render = prompt_renderer(row, message)
+      if render then
+        local text, mode = render(BODY_BYTES)
         local attempt = token()
         local digest = mode == 'full' and config.hash(text) or ''
         local saved, reserve_error = mail.reserve_inline(recipient, row.message_id, instance,
@@ -83,44 +86,51 @@ function M.confirm(token_value, text)
   return {status='confirmed', message_id=attempt.message_id}
 end
 
+local function owns_reservation(recipient, id)
+  local ok, reserved = pcall(mail.inline_reserved, recipient, id)
+  return ok and reserved == true
+end
+
 -- A known pre-write refusal hands this ID back to ordinary notice delivery.
 -- An uncertain result keeps the unread copy available for manual retrieval.
 function M.present(alias, id)
   local agent = config.bus.agents[alias]
   if not agent or not principal.enforcing(agent) or not principal.live(agent) then return false end
-  local receiver = config.receiver
-  local checked, claim, body_bytes = pcall(receiver.ready, alias, agent)
-  if not checked or not claim then return false end
-  local row = mail.operator_message(agent.id, id)
+  local recipient, instance = agent.id, agent.instance_id
+  local row = mail.operator_message(recipient, id)
   if not row or row.is_read ~= 0 then return false end
   local message = remuda.json.decode(row.envelope)
   if type(message) ~= 'table' then return false end
-  local text, mode = prompt(row, message, body_bytes)
-  if not text then return false end
-  local attempt = token()
-  local digest = mode == 'full' and config.hash(text) or ''
-  local saved = mail.reserve_inline(agent.id, id, agent.instance_id, attempt, digest, message)
-  if saved == 0 then return M.owns_notice(alias, id) and 'uncertain' or nil end
+  local render = prompt_renderer(row, message)
+  if not render then return false end
+  local attempt, digest, saved
+  local function reserve(text, mode)
+    if attempt or config.bus.agents[alias] ~= agent or agent.id ~= recipient
+        or agent.instance_id ~= instance then return end
+    digest = mode == 'full' and config.hash(text) or ''
+    attempt = token()
+    saved = mail.reserve_inline(recipient, id, instance, attempt, digest, message)
+    if saved == 1 then return attempt end
+  end
+  local returned, outcome, mode = pcall(config.receiver.offer, alias, agent, id, render, reserve)
+  if not returned then return attempt and 'uncertain' or false end
+  if saved == 0 then return owns_reservation(recipient, id) and 'uncertain' or nil end
   if saved ~= 1 then return false end
-  local still_ready, latest = pcall(receiver.ready, alias, agent, claim)
-  if not still_ready or latest ~= claim then
-    return mail.release_inline(agent.id, attempt) ~= 1 and 'uncertain' or nil
+  if outcome == 'definitely_not_written' then
+    return mail.release_inline(recipient, attempt) ~= 1 and 'uncertain' or nil
   end
-  local returned, outcome = pcall(receiver.present, claim, id, text, attempt)
-  if returned and outcome == 'definitely_not_written' then
-    return mail.release_inline(agent.id, attempt) ~= 1 and 'uncertain' or nil
-  end
-  if returned and outcome == 'submitted' then
-    if mail.complete_inline_unread(agent.id, attempt) == 1 then return 'submitted' end
+  if outcome == 'submitted' then
+    if mail.complete_inline_unread(recipient, attempt) == 1 then return 'submitted' end
     return 'uncertain'
   end
-  if returned and outcome == 'presented' and config.bus.agents[alias] == agent and principal.live(agent) then
+  if outcome == 'presented' and config.bus.agents[alias] == agent
+      and agent.instance_id == instance and principal.live(agent) then
     if mode == 'preview' then
-      if mail.complete_inline_unread(agent.id, attempt) == 1 then return 'presented' end
-    else
-      local record = mail.inline_attempt(agent.id, attempt)
-      if record and record.instance_id == agent.instance_id and record.digest == digest
-          and mail.confirm_inline(agent.id, attempt, record) then return 'presented' end
+      if mail.complete_inline_unread(recipient, attempt) == 1 then return 'presented' end
+    elseif mode == 'full' and digest ~= '' then
+      local record = mail.inline_attempt(recipient, attempt)
+      if record and record.instance_id == instance and record.digest == digest
+          and mail.confirm_inline(recipient, attempt, record) then return 'presented' end
     end
   end
   return 'uncertain'
@@ -129,8 +139,7 @@ end
 function M.owns_notice(alias, id)
   local agent = config.bus.agents[alias]
   if not agent then return false end
-  local ok, reserved = pcall(mail.inline_reserved, agent.id, id)
-  return ok and reserved == true
+  return owns_reservation(agent.id, id)
 end
 
 remuda._butler_inline_mail = M

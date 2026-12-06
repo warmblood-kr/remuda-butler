@@ -963,11 +963,14 @@ local inline_input_taken = false
 function M.take_inline_terminal(owner)
   if inline_input_taken or owner ~= butler.send_policy or not M._installed then return end
   inline_input_taken = true
-  -- The input policy holds this capability privately. Its single-use claim
-  -- and durable reservation surround this final instance-bound write.
+  -- The input policy holds this capability privately. Its durable reservation
+  -- surrounds the final instance-bound write.
   return function(alias, text, still_current)
-    if type(text) ~= 'string' or text == '' or #text > 2208
-        or text:find('[%z\1-\9\11-\31\127]') or text:find('\194[\128-\159]') then
+    if type(text) ~= 'string' or text == '' or #text > 2208 then return 'definitely_not_written' end
+    -- Paste uses LF for line breaks. A bare CR or tab must never reach the
+    -- terminal as a keystroke. The stored message retains the original bytes.
+    text = text:gsub('\r\n', '\n')
+    if text:find('[%z\1-\9\11-\31\127]') or text:find('\194[\128-\159]') then
       return 'definitely_not_written'
     end
     local sent, reason = mail_terminal_send(alias, text, still_current, true)

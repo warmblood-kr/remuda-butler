@@ -370,10 +370,8 @@ function M.send_message(session, intent)
   return seam.resolve(sent, why, adapter, attempt)
 end
 
--- A body producer gets an opaque claim and a presentation outcome. It owns
--- the content and durable reservation. The input policy owns the mechanism,
--- revalidation on either side of reservation, and at-most-once dispatch.
-local inline_claims = setmetatable({}, { __mode = "k" })
+-- The inbox owns the original content and durable reservation. One offer
+-- selects and rechecks the route and renders the content for each adapter.
 local INLINE_BODY_BYTES = 2 * 1024
 local LEGACY_INLINE_BODY_BYTES = 512
 
@@ -426,16 +424,8 @@ local function inline_target(alias, agent)
   return target
 end
 
-local function inline_ready(alias, agent, claim)
-  local target
-  if claim == nil then
-    target = inline_target(alias, agent)
-  else
-    target = inline_claims[claim]
-    if not target or target.agent ~= agent or target.session ~= alias then return end
-    target.rechecked = false
-  end
-  if not target or not inline_current(target) then return end
+local function inline_ready(target)
+  if not inline_current(target) then return false end
   for _, row in ipairs(remuda.ls()) do
     if row.name == target.name and type(row.id) == "string" and row.id ~= ""
         and (target.row_id == nil or row.id == target.row_id)
@@ -443,29 +433,23 @@ local function inline_ready(alias, agent, claim)
         and row.instance_id == target.instance and row.alive and not row.unavailable
         and row.attached == false and not row.remote_input_disabled then
       local screen = remuda.capture(target.name)
-      if type(screen) ~= "string" or remuda._butler_composer_decision(target.kind, alias, screen) ~= "EMPTY"
-          or not inline_current(target) then return end
+      if type(screen) ~= "string" or remuda._butler_composer_decision(target.kind, target.session, screen) ~= "EMPTY"
+          or not inline_current(target) then return false end
       target.row_id = row.id
-      if claim then
-        target.rechecked = true
-        return claim
-      end
-      local prepared = {}
-      inline_claims[prepared] = target
-      return prepared, target.body_bytes
+      return true
     end
   end
 end
 
-local function inline_terminal(target, text)
+local function inline_terminal(target, text, mode)
   if not terminal_inline then return "definitely_not_written" end
   return terminal_inline(target.session, text, function(row)
     return inline_current(target) and row.recipient_id == target.id
       and row.instance == target.instance and row.row_id == target.row_id
-  end)
+  end), mode
 end
 
-local function handle_native_inline_refusal(target, reason, text)
+local function handle_native_inline_refusal(target, reason, render)
   if reason == "binding_missing" or ENDPOINT_UNAVAILABLE[reason] then
     if reason == "binding_missing" then
       local clock = remuda._butler_notice_clock or os.time
@@ -481,31 +465,36 @@ local function handle_native_inline_refusal(target, reason, text)
   elseif reason ~= "unsupported_platform" and reason ~= "version_unsupported" then
     return "definitely_not_written"
   end
-  return inline_terminal(target, text)
+  -- The same reservation fences the fallback. A native preview is not the
+  -- terminal representation, and a terminal submission cannot mark mail read.
+  return inline_terminal(target, render(INLINE_BODY_BYTES))
 end
 
-local function inline_present(claim, id, text, attempt)
-  local target = inline_claims[claim]
-  if not target or not target.rechecked then return "definitely_not_written" end
-  inline_claims[claim] = nil
-  if not inline_current(target) then return "definitely_not_written" end
-  if not target.helper then return inline_terminal(target, text) end
+local function inline_offer(alias, agent, id, render, reserve)
+  local target = inline_target(alias, agent)
+  if not target or not inline_ready(target) then return "definitely_not_written" end
+  local text, mode = render(target.body_bytes)
+  local attempt = reserve(text, mode)
+  if not attempt then return "definitely_not_written" end
+  local checked, ready = pcall(inline_ready, target)
+  if not checked or not ready then return "definitely_not_written" end
+  if not target.helper then return inline_terminal(target, text, mode) end
   local binding = target.native
   local outcome, reason = present_inline({
     binding = binding.path, nonce = binding.nonce, session = binding.session_token or binding.row_id,
     instance = target.instance, request_id = "msg_" .. attempt, text = text, message_ids = { id },
   }, target.helper)
   if outcome == "definitely_not_written" then
-    return handle_native_inline_refusal(target, reason, text)
+    return handle_native_inline_refusal(target, reason, render)
   end
   if outcome == "presented" and inline_current(target) then
     -- Exact presentation proves the manifest has already published.
     target.agent.native.awaiting_publication, target.agent.native.awaiting_since = nil, nil
   end
-  return outcome
+  return outcome, mode
 end
 
-M.inline_receiver = { ready = inline_ready, present = inline_present }
+M.inline_receiver = { offer = inline_offer }
 
 -- Consume the transport factory now, before the finished admission surface is
 -- observable: a caller can never take the factory later and bypass the journal.
