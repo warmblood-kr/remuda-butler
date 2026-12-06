@@ -349,15 +349,29 @@ function M.operator_page(db, operator, peer, cursor, limit, thread, backward)
   return db:query(sql .. (backward and ' ORDER BY seq DESC LIMIT ?' or ' ORDER BY seq LIMIT ?'), params)
 end
 
+-- Update only this operator's unread rows in the viewed thread. The upper
+-- sequence is the newest message in the page, so later arrivals stay unread.
+function M.mark_thread_read(db, operator, thread, through_seq)
+  return db:exec([[UPDATE simple_inbox SET is_read = 1
+    WHERE recipient = ?1 AND is_read = 0 AND seq IN (
+      SELECT seq FROM readable_inbox
+      WHERE recipient = ?1 AND is_read = 0 AND seq <= ?2
+        AND COALESCE(json_extract(envelope, '$.references[0]'), message_id) = ?3
+    )]], {operator, through_seq, thread})
+end
+
 -- Thread IDs come only from the already-authorized page. Roots and replies
 -- use the same operator mailbox as the unscoped thread view, so a session
 -- added as a participant can show earlier mail that this operator can read.
 -- The last reply follows mailbox order, including replies from skewed clocks.
-function M.operator_topics(db, operator, thread_ids)
+-- Unread counts include every incoming message in each requested thread.
+function M.operator_topics(db, operator, thread_ids, operator_id)
   return db:query([[WITH requested AS (SELECT value AS thread_id FROM json_each(?1)),
     replies AS (
       SELECT json_extract(envelope, '$.references[0]') AS thread_id, count(*) AS reply_count,
-        max(seq) AS last_reply_seq
+        max(seq) AS last_reply_seq,
+        sum(CASE WHEN is_read = 0 AND json_extract(envelope, '$.from.kind') IS NOT 'operator'
+          AND json_extract(envelope, '$.from.id') IS NOT ?3 THEN 1 ELSE 0 END) AS unread_count
       FROM readable_inbox
       WHERE recipient = ?2 AND json_extract(envelope, '$.receipt_of') IS NULL
         AND json_extract(envelope, '$.references[0]') IN (SELECT thread_id FROM requested)
@@ -366,12 +380,16 @@ function M.operator_topics(db, operator, thread_ids)
     )
     SELECT requested.thread_id, root.message_id, root.envelope, root.body, root.is_read,
       COALESCE(replies.reply_count, 0) AS reply_count,
+      COALESCE(replies.unread_count, 0) + CASE
+        WHEN root.is_read = 0 AND json_extract(root.envelope, '$.receipt_of') IS NULL
+          AND json_extract(root.envelope, '$.from.kind') IS NOT 'operator'
+          AND json_extract(root.envelope, '$.from.id') IS NOT ?3 THEN 1 ELSE 0 END AS unread_count,
       json_extract(last_reply.envelope, '$.created_at') AS last_reply_at
     FROM requested
     LEFT JOIN readable_inbox AS root ON root.recipient = ?2 AND root.message_id = requested.thread_id
     LEFT JOIN replies ON replies.thread_id = requested.thread_id
     LEFT JOIN readable_inbox AS last_reply
-      ON last_reply.recipient = ?2 AND last_reply.seq = replies.last_reply_seq]], {thread_ids, operator})
+      ON last_reply.recipient = ?2 AND last_reply.seq = replies.last_reply_seq]], {thread_ids, operator, operator_id})
 end
 
 function M.operator_message(db, operator, id)

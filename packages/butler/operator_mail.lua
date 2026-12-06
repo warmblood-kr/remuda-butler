@@ -224,6 +224,7 @@ local function topic_map(owner_id, messages)
       thread_id = row.thread_id,
       root = row.message_id and projection(row) or nil,
       reply_count = row.reply_count,
+      unread_count = row.unread_count,
       last_reply_at = row.last_reply_at,
     }
   end
@@ -269,6 +270,13 @@ local function history(from, request)
   while count > 1 and #remuda.json.encode(response) > HISTORY_PAGE_BYTES do
     count = count - 1
     response = history_page(rows, projected, count, backward, topics)
+  end
+  -- The workspace opens a thread without a session filter. Other history
+  -- queries only browse the mailbox or fetch an older page of that thread.
+  if thread and not target and not before and response.newest_seq then
+    local ok, err = config.mail.operator_read_thread(from.id, thread, response.newest_seq)
+    if not ok then error("cannot mark the operator thread read: " .. tostring(err), 0) end
+    for _, message in ipairs(response.messages) do message.is_read = true end
   end
   return response
 end

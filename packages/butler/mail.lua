@@ -1048,7 +1048,8 @@ end
 
 local function operator_topics(name, threads)
   local simple = assert(config.simple)
-  return simple.store.operator_topics(simple.db, file_component(name), remuda.json.encode(remuda.json.array(threads)))
+  return simple.store.operator_topics(simple.db, file_component(name),
+    remuda.json.encode(remuda.json.array(threads)), name)
 end
 
 local function operator_message(name, id)
@@ -1172,6 +1173,18 @@ local function operator_read(name, id)
   return true
 end
 
+local function operator_read_thread(name, thread, through_seq)
+  local simple = assert(config.simple)
+  local count, err = simple.store.mark_thread_read(simple.db, file_component(name), thread, through_seq)
+  if not count then return nil, err end
+  if count > 0 then
+    -- Reload this mailbox's unread caches lazily from the committed rows.
+    bus.mail_loaded[name], bus.mail_read[name] = nil, nil
+    bus.inboxes[name], bus.mail_unreadable[name] = nil, nil
+  end
+  return true
+end
+
 local inline_ready = false
 local function inline_store()
   local simple = config.simple
@@ -1256,7 +1269,8 @@ end
 
 remuda._butler_mail = { mailbox = mailbox, queue = queue, reply = reply, forward = forward, forward_delivery = deliver_forward, inbox = inbox, unread = unread, append = append,
   reply_context = reply_context,
-  operator_page = operator_page, operator_topics = operator_topics, operator_message = operator_message, operator_read = operator_read,
+  operator_page = operator_page, operator_topics = operator_topics, operator_message = operator_message,
+  operator_read = operator_read, operator_read_thread = operator_read_thread,
   inline_candidates = inline_candidates, reserve_inline = reserve_inline,
   inline_offers = inline_offers, inline_offer_pending = inline_offer_pending,
   settle_inline_offer = settle_inline_offer, claim_inline_offer = claim_inline_offer,
