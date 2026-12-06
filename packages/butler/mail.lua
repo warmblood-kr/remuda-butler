@@ -1048,7 +1048,8 @@ end
 
 local function operator_topics(name, threads)
   local simple = assert(config.simple)
-  return simple.store.operator_topics(simple.db, file_component(name), remuda.json.encode(remuda.json.array(threads)))
+  return simple.store.operator_topics(simple.db, file_component(name),
+    remuda.json.encode(remuda.json.array(threads)), name)
 end
 
 local function operator_message(name, id)

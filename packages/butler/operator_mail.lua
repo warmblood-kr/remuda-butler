@@ -224,6 +224,7 @@ local function topic_map(owner_id, messages)
       thread_id = row.thread_id,
       root = row.message_id and projection(row) or nil,
       reply_count = row.reply_count,
+      unread_count = row.unread_count,
       last_reply_at = row.last_reply_at,
     }
   end

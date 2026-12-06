@@ -619,6 +619,7 @@ local function operator_history_cases()
   local summary=assert(topic(recent,root))
   assert(summary.root.message_id==root and summary.root.text==root_text
     and summary.root.created_at==root_envelope.created_at and summary.reply_count==12)
+  assert(summary.unread_count==0,'outgoing messages counted as unread')
   local last_reply=assert(mail.operator_message(operator.id,ids[13]))
   assert(summary.last_reply_at==remuda.json.decode(last_reply.envelope).created_at,
     'latest page did not include the timestamp of the last reply')
@@ -710,6 +711,9 @@ local function operator_history_cases()
   for id in pairs(large_roots) do assert(processed[id],'pagination lost a topic') end
   local read_root, other_topic = mail.new_message_id(), mail.new_message_id()
   local incoming = remuda.json.decode(operator_row.envelope)
+  incoming.to = remuda.json.array({incoming.from})
+  incoming.from = {id=agent.id, alias=agent.alias or agent.session_name,
+    host='local', session=agent.session_name, instance_id=agent.instance_id}
   copy_for(operator.id, read_root, incoming, 'Unread thread root')
   copy_for(agent.id, read_root, incoming, 'Unread copy in another mailbox')
   copy_for(operator.id, other_topic, incoming, 'Unrelated unread topic')
@@ -720,7 +724,12 @@ local function operator_history_cases()
     read_ids[i] = mail.new_message_id()
     copy_for(operator.id, read_ids[i], incoming, 'Unread reply '..i)
   end
-  assert(run({kind='history'}).messages[1])
+  local read_receipt=remuda.json.decode(remuda.json.encode(incoming))
+  read_receipt.receipt_of=read_root
+  copy_for(operator.id,mail.new_message_id(),read_receipt,'Unread receipt excluded from the badge')
+  local recent_unread=run({kind='history'})
+  assert(topic(recent_unread,read_root).unread_count==13,
+    'the unread badge must count offscreen incoming mail, excluding receipts')
   assert(mail.operator_message(operator.id,read_root).is_read==0, 'merely listing topics marked mail read')
   remuda._butler_bus.mail_loaded[operator.id] = nil
   assert(mail.is_unread(operator.id,read_root), 'fixture was not included in the unread cache')
@@ -735,9 +744,13 @@ local function operator_history_cases()
   end
   assert(mail.operator_message(operator.id,other_topic).is_read==0, 'another topic was marked read')
   assert(mail.operator_message(agent.id,read_root).is_read==0, 'another mailbox was marked read')
+  assert(topic(run({kind='history'}),read_root).unread_count==0,
+    'viewing the thread did not clear its unread badge')
 
   local next_reply = mail.new_message_id()
   copy_for(operator.id, next_reply, incoming, 'Reply after viewing the thread')
+  assert(topic(run({kind='history'}),read_root).unread_count==1,
+    'a new reply did not restore the unread badge')
   local refreshed = run({kind='history',thread_id=read_root,after_seq=opened.newest_seq})
   assert(#refreshed.messages==1 and refreshed.messages[1].is_read, 'viewing a new reply did not mark it read')
   remuda._butler_notify=notify
