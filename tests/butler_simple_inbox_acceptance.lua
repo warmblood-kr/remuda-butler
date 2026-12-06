@@ -356,7 +356,7 @@ local function automatic_inline_cases()
     return
   end
   local original_receiver, original_notice = config.receiver, remuda._butler_notify
-  local presentations, notices = {}, {}
+  local presentations, presentation_counts, notices = {}, {}, {}
   local ready, outcome = true, "presented"
   local readiness_checks = 0
   local become_unready = false
@@ -368,6 +368,7 @@ local function automatic_inline_cases()
         and alias == agent.alias and target == agent and {body_bytes=receiver_body_bytes}
     end,
     present = function(_, id, text)
+      presentation_counts[id] = (presentation_counts[id] or 0) + 1
       assert(mail.is_unread(agent.id, id), "delivery must follow durable unread storage")
       assert(not presentations[id], "duplicate inline presentation")
       presentations[id] = text
@@ -378,10 +379,33 @@ local function automatic_inline_cases()
     notices[id] = (notices[id] or 0) + 1
     return true
   end
-  local function send(text)
+  local function send(text, request_id)
     return remuda._butler_operator_mail({kind='send', session=agent.session_name,
-      instance_id=agent.instance_id, text=text}).message_id
+      instance_id=agent.instance_id, text=text, request_id=request_id}).message_id
   end
+
+  local inline = remuda._butler_inline_mail
+  local original_present = inline.present
+  local interrupted_id, interrupted_body
+  inline.present = function(_, id)
+    interrupted_id = id
+    local row = mail.operator_message(agent.id, id)
+    interrupted_body = row and row.body
+    error('injected failure before the first input attempt', 0)
+  end
+  local body = 'Saved before the first input attempt'
+  local saved, interrupted = pcall(send, body, 'inline-pre-attempt-replay')
+  inline.present = original_present
+  assert(saved, interrupted)
+  assert(interrupted_id == interrupted and interrupted_body == body,
+    'the first input attempt did not find the committed message')
+  assert(mail.is_unread(agent.id, interrupted) and not presentation_counts[interrupted],
+    'a pre-attempt failure must leave its saved message unread')
+  assert(send(body, 'inline-pre-attempt-replay') == interrupted,
+    'repeating the same request must return its committed message ID')
+  assert(mail.inbox(agent.id, {only=interrupted}):find(body, 1, true),
+    'the original text must remain available from the inbox')
+
   local prefix = ('한'):rep(682)
   local short_body = prefix .. 'ab'
   local short = send(short_body)
@@ -412,7 +436,10 @@ local function automatic_inline_cases()
   local refused = send('확실한 쓰기 거절')
   assert(notices[refused] == 1 and mail.is_unread(agent.id, refused))
   outcome = 'uncertain'
-  local uncertain = send('응답 유실')
+  local uncertain_text, uncertain_request = '응답 유실', 'inline-uncertain-replay'
+  local uncertain = send(uncertain_text, uncertain_request)
+  assert(send(uncertain_text, uncertain_request) == uncertain and presentation_counts[uncertain] == 1,
+    'repeating the send after a lost input response must not submit the text again')
   assert(not notices[uncertain] and mail.is_unread(agent.id, uncertain), 'uncertain delivery guessed a receipt or sent a second wakeup')
   for _, id in ipairs({busy, changed, refused}) do mail.inbox(agent.id,{only=id}) end
   local file=assert(io.open(marker,'wb'))
