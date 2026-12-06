@@ -708,6 +708,38 @@ local function operator_history_cases()
     newer=top({after_seq=newer.next_after_seq})
   end
   for id in pairs(large_roots) do assert(processed[id],'pagination lost a topic') end
+  local read_root, other_topic = mail.new_message_id(), mail.new_message_id()
+  local incoming = remuda.json.decode(operator_row.envelope)
+  copy_for(operator.id, read_root, incoming, 'Unread thread root')
+  copy_for(agent.id, read_root, incoming, 'Unread copy in another mailbox')
+  copy_for(operator.id, other_topic, incoming, 'Unrelated unread topic')
+  incoming.references = remuda.json.array({read_root})
+  incoming.in_reply_to = read_root
+  local read_ids = {read_root}
+  for i=2,13 do
+    read_ids[i] = mail.new_message_id()
+    copy_for(operator.id, read_ids[i], incoming, 'Unread reply '..i)
+  end
+  assert(run({kind='history'}).messages[1])
+  assert(mail.operator_message(operator.id,read_root).is_read==0, 'merely listing topics marked mail read')
+  remuda._butler_bus.mail_loaded[operator.id] = nil
+  assert(mail.is_unread(operator.id,read_root), 'fixture was not included in the unread cache')
+  local opened = run({kind='history',thread_id=read_root})
+  assert(#opened.messages==10 and opened.previous_before_seq)
+  for _, message in ipairs(opened.messages) do
+    assert(message.is_read, 'opened thread page still showed unread mail')
+  end
+  for _, id in ipairs(read_ids) do
+    assert(mail.operator_message(operator.id,id).is_read==1 and not mail.is_unread(operator.id,id),
+      'opening a thread did not mark an offscreen message read')
+  end
+  assert(mail.operator_message(operator.id,other_topic).is_read==0, 'another topic was marked read')
+  assert(mail.operator_message(agent.id,read_root).is_read==0, 'another mailbox was marked read')
+
+  local next_reply = mail.new_message_id()
+  copy_for(operator.id, next_reply, incoming, 'Reply after viewing the thread')
+  local refreshed = run({kind='history',thread_id=read_root,after_seq=opened.newest_seq})
+  assert(#refreshed.messages==1 and refreshed.messages[1].is_read, 'viewing a new reply did not mark it read')
   remuda._butler_notify=notify
 end
 

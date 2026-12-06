@@ -349,6 +349,17 @@ function M.operator_page(db, operator, peer, cursor, limit, thread, backward)
   return db:query(sql .. (backward and ' ORDER BY seq DESC LIMIT ?' or ' ORDER BY seq LIMIT ?'), params)
 end
 
+-- Update only this operator's unread rows in the viewed thread. The upper
+-- sequence is the newest message in the page, so later arrivals stay unread.
+function M.mark_thread_read(db, operator, thread, through_seq)
+  return db:exec([[UPDATE simple_inbox SET is_read = 1
+    WHERE recipient = ?1 AND is_read = 0 AND seq IN (
+      SELECT seq FROM readable_inbox
+      WHERE recipient = ?1 AND is_read = 0 AND seq <= ?2
+        AND COALESCE(json_extract(envelope, '$.references[0]'), message_id) = ?3
+    )]], {operator, through_seq, thread})
+end
+
 -- Thread IDs come only from the already-authorized page. Roots and replies
 -- use the same operator mailbox as the unscoped thread view, so a session
 -- added as a participant can show earlier mail that this operator can read.
