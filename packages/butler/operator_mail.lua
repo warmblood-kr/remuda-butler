@@ -266,17 +266,24 @@ local function history(from, request)
   local count = math.min(#rows, PAGE_SIZE)
   local projected = project_rows(rows, count)
   local topics = not thread and topic_map(from.id, projected) or nil
+  local mark_read = thread and not target and not before
+  -- Leave room for the JSON field and a signed 64-bit SQLite count.
+  local limit = HISTORY_PAGE_BYTES - (mark_read and (#',"thread_unread_count":' + 20) or 0)
   local response = history_page(rows, projected, count, backward, topics)
-  while count > 1 and #remuda.json.encode(response) > HISTORY_PAGE_BYTES do
+  while count > 1 and #remuda.json.encode(response) > limit do
     count = count - 1
     response = history_page(rows, projected, count, backward, topics)
   end
   -- The workspace opens a thread without a session filter. Other history
   -- queries only browse the mailbox or fetch an older page of that thread.
-  if thread and not target and not before and response.newest_seq then
+  if mark_read and response.newest_seq then
     local ok, err = config.mail.operator_read_thread(from.id, thread, response.newest_seq)
     if not ok then error("cannot mark the operator thread read: " .. tostring(err), 0) end
     for _, message in ipairs(response.messages) do message.is_read = true end
+    local summaries = config.mail.operator_topics(from.id, {thread})
+    if summaries and summaries[1] then
+      response.thread_unread_count = summaries[1].unread_count
+    end
   end
   return response
 end

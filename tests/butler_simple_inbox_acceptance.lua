@@ -728,6 +728,7 @@ local function operator_history_cases()
   read_receipt.receipt_of=read_root
   copy_for(operator.id,mail.new_message_id(),read_receipt,'Unread receipt excluded from the badge')
   local recent_unread=run({kind='history'})
+  assert(recent_unread.thread_unread_count==nil, 'list should not report a thread read')
   assert(topic(recent_unread,read_root).unread_count==13,
     'the unread badge must count offscreen incoming mail, excluding receipts')
   assert(mail.operator_message(operator.id,read_root).is_read==0, 'merely listing topics marked mail read')
@@ -735,6 +736,9 @@ local function operator_history_cases()
   assert(mail.is_unread(operator.id,read_root), 'fixture was not included in the unread cache')
   local opened = run({kind='history',thread_id=read_root})
   assert(#opened.messages==10 and opened.previous_before_seq)
+  assert(opened.thread_unread_count==0, 'opening the thread must report the offscreen unread count after reading')
+  local older_read=run({kind='history',thread_id=read_root,before_seq=opened.previous_before_seq})
+  assert(older_read.thread_unread_count==nil, 'older history should not report a new thread read')
   for _, message in ipairs(opened.messages) do
     assert(message.is_read, 'opened thread page still showed unread mail')
   end
@@ -753,6 +757,7 @@ local function operator_history_cases()
     'a new reply did not restore the unread badge')
   local refreshed = run({kind='history',thread_id=read_root,after_seq=opened.newest_seq})
   assert(#refreshed.messages==1 and refreshed.messages[1].is_read, 'viewing a new reply did not mark it read')
+  assert(refreshed.thread_unread_count==0, 'reading the new reply did not report the post-read count')
   remuda._butler_notify=notify
 end
 
