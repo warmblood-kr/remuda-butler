@@ -11,4 +11,13 @@ assert(policy.send_message('member')==false)
 assert(table.concat(events,',')=='prepare','pending refresh must precede reservation and write')
 events={};phase='ready';assert(policy.send_message('member')==true)
 assert(table.concat(events,',')=='prepare,reserve,write,resolve','ready then exactly one reservation/write')
-print('ok - PTY preparation gates journal and transport')
+
+events, phase = {}, 'pending'
+agent.native = { mode = 'disabled', kind = 'codex', reason = 'native_dead: binding_missing_after_startup' }
+remuda.butler.dialogs.fallback_notice_send = function()
+  events[#events + 1] = 'fallback'
+  return true
+end
+assert(policy.send_message('member') == true)
+assert(table.concat(events, ',') == 'reserve,fallback,resolve', 'guarded fallback must not restart the output idle clock')
+print('ok - legacy PTY refresh and guarded fallback admission')

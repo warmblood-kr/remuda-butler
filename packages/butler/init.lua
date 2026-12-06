@@ -49,6 +49,7 @@ local RUNTIME_HELPERS = {
   "_butler_schedule_env", "_butler_telemetry_for", "_butler_agent_startup",
   "_butler_operator_mail", "_butler_paired_inbox", "_butler_operator_inbox", "_butler_peer_inbox",
   "_butler_peer_outbox", "_butler_group_mail", "_butler_group_peer", "_butler_inline_mail",
+  "_butler_inline_mail_config",
 }
 
 local function restore_entries(target, snapshot)

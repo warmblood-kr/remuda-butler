@@ -1,4 +1,4 @@
--- Narrow client for the frozen core notice helpers.
+-- Narrow client for the Core notice and inline presentation helpers.
 -- One immutable Request1 goes in on stdin; one typed JSON outcome comes out.
 -- Butler selects a fixed per-kind verb from a closed map; no caller text can
 -- become a command. No shell, temp file, flag, endpoint or credential: the
@@ -7,7 +7,7 @@
 -- live server.
 local M = {}
 
--- The only allowed helper entrypoints. OpenCode keeps its installed verb; the
+-- The only allowed notice helper entrypoints. OpenCode keeps its verb; the
 -- Codex and Claude verbs are separate, strict protocol helpers. `_agent_notice`
 -- is never used for Codex/Claude.
 local VERBS = { opencode = "_agent_notice", codex = "_codex_notice",
@@ -19,6 +19,7 @@ function M.verb(kind) return VERBS[kind] end
 local VERSION = 1
 local DEFAULT_TIMEOUT = 15
 local MAX_TEXT = 1024
+local MAX_INLINE_TEXT = 2 * 1024 + 160
 local MAX_REQUEST_ID = 128
 local MAX_ID = 128
 
@@ -42,7 +43,7 @@ local UNCERTAIN = {
 -- is a startup window or a formerly-published binding that disappeared.
 local CODEX_DEAD = {
   invalid_binding = true, manifest_invalid = true, invalid_manifest = true,
-  socket_missing = true, socket_dead = true, socket_mismatch = true,
+  socket_missing = true, dead_socket = true, socket_dead = true, socket_mismatch = true,
   socket_unverified = true, endpoint_unverified = true, endpoint_gone = true,
   peer_mismatch = true, peer_unverified = true, version_mismatch = true,
   thread_mismatch = true,
@@ -130,7 +131,7 @@ end
 
 -- Freeze one request. `instance` is accepted by the helper for compatibility
 -- but is not used for matching; the binding decision remains Butler's.
-function M.build(fields)
+local function build_request(fields, valid_text)
   fields = fields or {}
   if not valid_binding(fields.binding) then return nil, "invalid_binding" end
   if not valid_nonce(fields.nonce) then return nil, "invalid_nonce" end
@@ -139,10 +140,14 @@ function M.build(fields)
   if not valid_request_id(fields.request_id) then return nil, "invalid_request_id" end
   local ids, ids_err = copy_ids(fields.message_ids)
   if not ids then return nil, ids_err end
-  if not canonical_match(fields.text, ids) then return nil, "invalid_text" end
+  if not valid_text(fields.text, ids) then return nil, "invalid_text" end
   return { version = VERSION, binding = fields.binding, nonce = fields.nonce,
     session = fields.session, instance = fields.instance,
     request_id = fields.request_id, text = fields.text, message_ids = ids }
+end
+
+function M.build(fields)
+  return build_request(fields, canonical_match)
 end
 
 local function codec_of(options)
@@ -321,6 +326,32 @@ local function run_dispatch(request, options)
   return result_outcome(result, options)
 end
 
+-- Inline content uses a distinct Core contract. Notice queue admission does
+-- not attest that a message appeared as user input in the bound conversation.
+local function inline_text(text, ids)
+  return #ids == 1 and type(text) == "string" and #text > 0 and #text <= MAX_INLINE_TEXT
+end
+
+local function present_inline(fields, helper)
+  local request = build_request(fields, inline_text)
+  if not request then return "definitely_not_written" end
+  local options = { json = remuda.json, remuda = helper, timeout = 4 }
+  local codec = codec_of(options)
+  local runner = runner_of(options)
+  local encoded = M.encode(request, options)
+  if not codec or type(runner) ~= "function" or not encoded then return "uncertain" end
+  local result = run_helper(runner, encoded, options, "_codex_inline")
+  if not result or result.timed_out then return "uncertain" end
+  local ok, response = pcall(codec.decode, result.stdout or "")
+  if not ok or not strict_response(response) then return "uncertain" end
+  if response.outcome == "presented" and result.code == 0
+      and response.reason == nil then return "presented" end
+  if response.outcome == "definitely_not_written" and response.reason and response.reason ~= "" then
+    return "definitely_not_written", response.reason
+  end
+  return "uncertain"
+end
+
 -- The transport dependencies are bound here, never supplied by a producer:
 -- runner, JSON codec and helper name come from this image. `install` is a
 -- one-shot load-time handoff to the common policy and closes itself; the
@@ -370,7 +401,7 @@ function M.install(policy)
   end
   installed = true
   M.install = nil
-  return channel_for
+  return channel_for, present_inline
 end
 
 -- Compatibility refusal for older direct callers. It deliberately ignores

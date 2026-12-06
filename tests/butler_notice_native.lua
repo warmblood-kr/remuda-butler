@@ -770,4 +770,193 @@ assert(N.deliver_notice("lead") == true and #spawns == 0,
 assert(remuda._butler_delivery_journal.state_of("lead-id", "n1") == "uncertain",
   "the stale attempt stays durably uncertain")
 
-print("ok - native notices use one canonical helper request and stay sticky")
+-- A missing Codex manifest past startup proves a pre-write refusal. The
+-- guarded PTY adapter gets a new journal attempt for the same Inbox pointer.
+remuda._butler_bus = bus
+remuda.butler.guard_policy = { append = function() return true end }
+remuda._butler_compaction = { bottom_screen_lines = function() return {} end }
+dofile("packages/butler/dialogs.lua").install()
+local function fallback_fixture(outcome)
+  reset()
+  local agent = bus.agents.lead
+  agent.kind, agent.native.kind = "codex", "codex"
+  rows[1].human_idle, rows[1].remote_input_disabled = math.huge, false
+  remuda.capture = function() return "› " end
+  remuda.session = function() return { is_busy = false } end
+  remuda._input_instance_bound_version = 1
+  remuda._input_type_text_if_instance = function(name, instance, text)
+    assert(name == "lead" and instance == "instance-1")
+    assert(text == "Butler message n1 arrived. Read it: MCP butler_inbox (or remuda butler inbox)")
+    pty_sends = pty_sends + 1
+    return "submitted"
+  end
+  queue()
+  respond(outcome or { outcome = "definitely_not_written", reason = "binding_missing" })
+  return agent
+end
+
+local function missing_binding()
+  local agent = fallback_fixture()
+  assert(N.deliver_notice("lead") == false)
+  assert(#spawns == 1 and pty_sends == 0)
+  assert(agent.native.reason == "native_dead: binding_missing_after_startup")
+  return agent
+end
+
+missing_binding()
+assert(N.deliver_notice("lead") == true and pty_sends == 1, "known pre-write refusal wakes a ready PTY")
+assert(#spawns == 1 and unread.n1, "no second native send or implicit read")
+assert(remuda._butler_delivery_journal.state_of("lead-id", "n1") == "accepted_unread")
+queue()
+assert(N.deliver_notice("lead") == true and pty_sends == 1, "journal suppresses a replay")
+
+local unsafe = {
+  ["attached"] = function() rows[1].attached = true end,
+  ["recent human input"] = function() rows[1].human_idle = 0 end,
+  ["input disabled"] = function() rows[1].remote_input_disabled = true end,
+  ["busy"] = function() remuda.session = function() return { is_busy = true } end end,
+  ["draft"] = function() remuda.capture = function() return "› draft" end end,
+  ["unknown composer"] = function() remuda.capture = function() return "no prompt" end end,
+  ["replacement session"] = function() rows[1].instance_id = "instance-2" end,
+  ["missing bound sender"] = function() remuda._input_instance_bound_version = nil end,
+  ["changed native decision"] = function(agent)
+    on_begin = function() agent.native.reason = "native_dead: server_identity" end
+  end,
+}
+for name, make_unsafe in pairs(unsafe) do
+  make_unsafe(missing_binding())
+  assert(N.deliver_notice("lead") == false and pty_sends == 0 and #spawns == 1, name)
+  assert(unread.n1, "unsafe terminal wakeup leaves the mail unread")
+end
+
+missing_binding()
+local append = remuda.butler.guard_policy.append
+remuda.butler.guard_policy.append = function(event)
+  if event.event == "automatic-mail-wakeup" then rows[1].attached = true end
+  return true
+end
+assert(N.deliver_notice("lead") == false and pty_sends == 0, "attachment after audit prevents the write")
+remuda.butler.guard_policy.append = append
+
+-- A bound write without a confirmed submit may already have typed the pointer.
+missing_binding()
+remuda._input_type_text_if_instance = function()
+  pty_sends = pty_sends + 1
+  return "unverified"
+end
+assert(N.deliver_notice("lead") == false and pty_sends == 1)
+assert(remuda._butler_delivery_journal.state_of("lead-id", "n1") == "uncertain")
+queue()
+assert(N.deliver_notice("lead") == true and pty_sends == 1 and unread.n1)
+
+-- Later native unavailability cannot replay an already attempted ID.
+for _, previous in ipairs({
+  { reply = { outcome = "uncertain", reason = "transport" }, sent = false, state = "uncertain" },
+  { reply = { outcome = "accepted_queue" }, sent = true, state = "accepted_unread" },
+}) do
+  local agent = fallback_fixture(previous.reply)
+  assert(N.deliver_notice("lead") == previous.sent and #spawns == 1)
+  agent.native.mode, agent.native.reason = "disabled", "native_dead: binding_missing_after_startup"
+  queue()
+  assert(N.deliver_notice("lead") == true and pty_sends == 0 and #spawns == 1)
+  assert(remuda._butler_delivery_journal.state_of("lead-id", "n1") == previous.state)
+  assert(unread.n1)
+end
+
+-- Body delivery shares the real guarded writer used by fallback notices.
+local policy = remuda.butler.send_policy
+policy.bind_inline_terminal(remuda.butler.dialogs)
+local receiver = policy.inline_receiver
+local body = string.rep("한", 682) .. "ab\n\nmessage from user at 2026-12-05T10:00:00Z · reply to n1"
+local function inline_fixture(response, pty_status)
+  local agent = fallback_fixture()
+  agent.session_name = "lead"
+  remuda._codex_inline_version, remuda._codex_inline_helper = 1, "/fixture/remuda"
+  remuda._codex_inline_body_bytes = 2048
+  remuda.process.run = function(options)
+    if options.argv[2] == "_codex_inline" then
+      spawns[#spawns + 1] = options
+      assert(codec.decode(options.stdin).text == body, "actual adapter preserves the 2 KiB body")
+      return {code=0, stdout=literal(response)}
+    end
+    error("unexpected helper")
+  end
+  remuda._input_type_text_if_instance = function(name, instance, text)
+    assert(name == "lead" and instance == "instance-1" and text == body)
+    pty_sends = pty_sends + 1
+    return pty_status or "submitted"
+  end
+  return agent
+end
+local function inline_claim(agent)
+  local claim, limit = receiver.ready("lead", agent)
+  assert(claim and limit == 2048)
+  assert(receiver.ready("lead", agent, claim) == claim)
+  return claim
+end
+local function present(claim)
+  return receiver.present(claim, "n1", body, "fixture")
+end
+local function not_written(reason)
+  return {outcome="definitely_not_written", reason=reason}
+end
+
+local inline_agent = inline_fixture({outcome="presented"})
+inline_agent.native.awaiting_publication, inline_agent.native.awaiting_since = true, now
+assert(present(inline_claim(inline_agent)) == "presented" and pty_sends == 0 and #spawns == 1)
+assert(not inline_agent.native.awaiting_publication, "confirmed native input proves publication")
+local same_native = inline_agent.native
+local missing_response = inline_fixture(not_written("binding_missing"))
+missing_response.native = same_native
+local claim = inline_claim(missing_response)
+assert(present(claim) == "submitted" and pty_sends == 1 and #spawns == 1)
+assert(missing_response.native.mode == "disabled")
+assert(present(claim) == "definitely_not_written" and pty_sends == 1, "claim submits once")
+
+inline_agent = inline_fixture(not_written("dead_socket"))
+assert(present(inline_claim(inline_agent)) == "submitted" and pty_sends == 1 and #spawns == 1)
+assert(inline_agent.native.mode == "disabled", "a pre-write socket failure updates input availability")
+remuda.fs = { is_symlink = function() return false end,
+  realpath = function() return "/private/binding/manifest.json" end }
+assert(not policy.native_available("lead"), "an unchanged manifest does not reset a dead socket immediately")
+now = now + 20
+assert(policy.native_available("lead"), "the same active session can try its pinned socket after backoff")
+respond({outcome="presented"})
+assert(present(inline_claim(inline_agent)) == "presented" and pty_sends == 1 and #spawns == 2)
+remuda.fs = nil
+
+fallback_fixture(not_written("dead_socket"))
+assert(N.deliver_notice("lead") == false and #spawns == 1 and pty_sends == 0)
+assert(N.deliver_notice("lead") == true and pty_sends == 1 and #spawns == 1,
+  "a connect failure before a native write also allows guarded notice fallback")
+
+inline_agent = inline_fixture(not_written("binding_missing"))
+inline_agent.native.awaiting_publication, inline_agent.native.awaiting_since = true, now
+assert(present(inline_claim(inline_agent)) == "definitely_not_written" and pty_sends == 0)
+assert(inline_agent.native.mode == "native", "fresh binding can still publish")
+
+for _, reason in ipairs({"busy", "endpoint_unverified", "invalid_binding"}) do
+  inline_agent = inline_fixture(not_written(reason))
+  assert(present(inline_claim(inline_agent)) == "definitely_not_written" and pty_sends == 0, reason)
+end
+inline_agent = inline_fixture({outcome="uncertain", reason="transport"})
+assert(present(inline_claim(inline_agent)) == "uncertain" and pty_sends == 0)
+inline_agent = inline_fixture(not_written("version_unsupported"), "late")
+assert(present(inline_claim(inline_agent)) == "uncertain" and pty_sends == 1)
+assert(inline_agent.native.mode == "native", "an older agent may still receive native notices")
+
+inline_agent = inline_fixture(nil)
+inline_agent.native = nil
+assert(present(inline_claim(inline_agent)) == "submitted" and pty_sends == 1 and #spawns == 0)
+for _, reason in ipairs({"attached", "recent human input", "input disabled", "busy", "draft", "unknown composer", "replacement session", "missing bound sender"}) do
+  inline_agent = inline_fixture(nil)
+  inline_agent.native = nil
+  claim = inline_claim(inline_agent)
+  unsafe[reason]()
+  assert(present(claim) == "definitely_not_written" and pty_sends == 0, reason)
+end
+inline_agent = inline_fixture(nil)
+inline_agent.kind, inline_agent.native = "unknown", nil
+assert(receiver.ready("lead", inline_agent) == nil and pty_sends == 0)
+
+print("ok - native notices and inline bodies share guarded terminal delivery")

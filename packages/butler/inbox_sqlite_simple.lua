@@ -439,9 +439,10 @@ function M.release_inline(db, recipient, token)
     WHERE recipient = ? AND attempt_id = ? AND confirmed = 0]], {recipient, token})
 end
 
-function M.confirm_inline_preview(db, recipient, token)
-  return db:exec([[UPDATE inline_mail_attempts SET confirmed = 1
-    WHERE recipient = ? AND attempt_id = ? AND digest = '']], {recipient, token})
+-- A preview or terminal submission consumes the attempt without a read receipt.
+function M.complete_inline_unread(db, recipient, token)
+  return db:exec([[UPDATE inline_mail_attempts SET confirmed = 1, digest = ''
+    WHERE recipient = ? AND attempt_id = ? AND confirmed = 0]], {recipient, token})
 end
 
 function M.confirm_inline(db, recipient, token, attempt, receipt_id)

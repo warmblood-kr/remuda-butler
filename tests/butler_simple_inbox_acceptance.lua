@@ -361,11 +361,12 @@ local function automatic_inline_cases()
   local readiness_checks = 0
   local become_unready = false
   local receiver_body_bytes = 2048
+  local claim = {}
   config.receiver = {
-    ready = function(alias, target)
+    ready = function(alias, target, previous)
       readiness_checks = readiness_checks + 1
       return ready and (not become_unready or readiness_checks == 1)
-        and alias == agent.alias and target == agent and {body_bytes=receiver_body_bytes}
+        and alias == agent.alias and target == agent and (previous or claim), receiver_body_bytes
     end,
     present = function(_, id, text)
       presentation_counts[id] = (presentation_counts[id] or 0) + 1
@@ -435,6 +436,20 @@ local function automatic_inline_cases()
   become_unready, outcome = false, 'definitely_not_written'
   local refused = send('확실한 쓰기 거절')
   assert(notices[refused] == 1 and mail.is_unread(agent.id, refused))
+  outcome = 'submitted'
+  local submitted = send('터미널로 제출한 본문')
+  assert(presentations[submitted] and not notices[submitted] and mail.is_unread(agent.id, submitted),
+    'terminal submission must not mark read or emit a second pointer')
+  assert(remuda._butler_inline_mail.owns_notice(agent.alias, submitted))
+  local complete = config.mail.complete_inline_unread
+  config.mail.complete_inline_unread = function()
+    error('injected failure after terminal submission')
+  end
+  local failed_confirmation = send('제출 직후 확인 기록 실패')
+  config.mail.complete_inline_unread = complete
+  assert(presentations[failed_confirmation] and not notices[failed_confirmation]
+    and mail.is_unread(agent.id, failed_confirmation),
+    'a post-submission exception must not generate a second wakeup')
   outcome = 'uncertain'
   local uncertain_text, uncertain_request = '응답 유실', 'inline-uncertain-replay'
   local uncertain = send(uncertain_text, uncertain_request)
@@ -443,7 +458,7 @@ local function automatic_inline_cases()
   assert(not notices[uncertain] and mail.is_unread(agent.id, uncertain), 'uncertain delivery guessed a receipt or sent a second wakeup')
   for _, id in ipairs({busy, changed, refused}) do mail.inbox(agent.id,{only=id}) end
   local file=assert(io.open(marker,'wb'))
-  file:write(remuda.json.encode({long,uncertain})); file:close()
+  file:write(remuda.json.encode({long,submitted,failed_confirmation,uncertain})); file:close()
   config.receiver, remuda._butler_notify = original_receiver, original_notice
 end
 
