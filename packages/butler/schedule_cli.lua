@@ -83,8 +83,10 @@ local function build(env, request, list, creator, recipient_id)
   local entry = { name = request.name, spec = request.spec, target = request.target, text = request.text,
     created_by = creator or "operator", created_at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
     last_fired = math.floor(os.time() / 60), enabled = true }
-  if request.once then
-    entry.once = true
+  if request.once then entry.once = true end
+  if request.creation_id then
+    entry.occurrence_id = "workspace-" .. request.creation_id
+  elseif request.once then
     entry.occurrence_id = (type(remuda._butler_new_ulid) == "function" and remuda._butler_new_ulid())
       or (tostring(os.time()) .. "-" .. tostring(math.random(100000, 999999)))
   end
@@ -139,6 +141,14 @@ end
 local function persist_add(env, request, creator, recipient_id)
   local latest, latest_error = load_list(env)
   if not latest then return nil, latest_error end
+  if request.creation_id then
+    local _, existing = schedule.find(latest, request.name)
+    if existing and existing.occurrence_id == "workspace-" .. request.creation_id
+      and existing.target == request.target and existing.spec == request.spec
+      and existing.text == request.text and (existing.once == true) == request.once then
+      return true, "added schedule " .. existing.name, latest
+    end
+  end
   local fresh, fresh_error = build(env, request, latest, creator, recipient_id)
   if not fresh then return nil, fresh_error end
   schedule.add(latest, fresh)
@@ -146,7 +156,7 @@ local function persist_add(env, request, creator, recipient_id)
   if not saved then return nil, "could not save the schedule: " .. tostring(save_error) end
   env.trace("schedule_added", fresh.name .. " " .. fresh.spec
     .. (fresh.once and " once" or "") .. " -> " .. fresh.target)
-  return true, "added schedule " .. fresh.name
+  return true, "added schedule " .. fresh.name, latest
 end
 
 local function add(request, env, principal)
@@ -225,5 +235,39 @@ function M.cli(args, principal, stdin)
   return remove(report.values.NAME, env, principal)
 end
 
+-- The core invokes this typed hook after authenticating the node operator or
+-- the owner of the paired workspace. Submit uses the same store and validation
+-- as the confirmed CLI add, on the same Lua queue as the schedule tick.
+function M.workspace(request)
+  local env = remuda._butler_schedule_env
+  if type(env) ~= "table" or not env.path then error("Schedule storage is unavailable", 0) end
+  local list
+  if request.kind == "list" then
+    local problem
+    list, problem = schedule.load(env.path, env.trace)
+    if problem then error("Schedule storage is unreadable: " .. problem, 0) end
+  elseif request.kind == "create" then
+    if type(request.creation_id) ~= "string" or #request.creation_id ~= 32
+      or not request.creation_id:match("^%x+$") or type(request.once) ~= "boolean" then
+      error("Invalid schedule creation request", 0)
+    end
+    local ok, problem
+    ok, problem, list = persist_add(env, request, "operator")
+    if not ok then error(problem, 0) end
+  else
+    error("Unsupported schedule operation", 0)
+  end
+  local rows = {}
+  for _, entry in ipairs(list) do
+    rows[#rows + 1] = { name = entry.name, target = entry.target, spec = entry.spec,
+      once = entry.once == true, enabled = entry.enabled, completed = entry.once_fired == true,
+      preview = schedule.safe(entry.text, 200) }
+  end
+  local zone_ok, zone = pcall(os.date, "%Z")
+  return { timezone = zone_ok and type(zone) == "string" and zone or "",
+    limit = schedule.MAX_SCHEDULES, entries = remuda.json.array(rows) }
+end
+
+remuda._butler_workspace_schedule = M.workspace
 remuda.butler.schedule_cli = M
 return M
