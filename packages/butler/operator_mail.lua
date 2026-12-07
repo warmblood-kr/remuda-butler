@@ -107,6 +107,20 @@ local function send(from, to, text, subject, request, parent)
   return message
 end
 
+-- Older local replies recorded the Butler ID but omitted the session
+-- instance. An alias can be reused, so bind only the same durable identity.
+local function pin_local_reply_sender(address)
+  if address.host ~= "local" or address.kind == "operator" or address.instance_id then
+    return address
+  end
+  local record = config.bus.identity_ids[address.id]
+  local agent = record and config.bus.agents[record.alias]
+  if agent and agent.id == address.id and config.principal.enforcing(agent) and config.principal.live(agent) then
+    address.session, address.instance_id = agent.session_name, agent.instance_id
+  end
+  return address
+end
+
 local function projection(row, owner)
   local message = remuda.json.decode(row.envelope)
   local recipients
@@ -128,7 +142,8 @@ local function projection(row, owner)
     end
   end
   return {message_id = row.message_id, thread_id = (message.references or {})[1] or row.message_id,
-    in_reply_to = message.in_reply_to, receipt_of = message.receipt_of, from = message.from,
+    in_reply_to = message.in_reply_to, receipt_of = message.receipt_of,
+    from = pin_local_reply_sender(message.from),
     to = message.to[1], subject = message.subject, created_at = message.created_at,
     text = row.body, is_read = row.is_read == 1, recipients=recipients, forward_of=message.forward_of}
 end
@@ -312,6 +327,8 @@ local function dispatch(request, from)
     return {message_id = send(from, selected_member(request), text, subject, pending).id}
   elseif request.kind == "reply" then
     local text, id = body(request.text), message_id(request.message_id)
+    local parent = remuda.json.decode(find(from.id, id).envelope)
+    if parent.mail_version == 3 then return remuda._butler_group_mail.reply_to(from, request, parent) end
     local remote = request.node and remuda._butler_peer_outbox.target(request)
     local pending, existing = existing_request(from, request, text, nil, id)
     if remote then
@@ -320,7 +337,6 @@ local function dispatch(request, from)
     end
     if existing then return {message_id = existing} end
     local agent = selected_member(request)
-    local parent = remuda.json.decode(find(from.id, id).envelope)
     if parent.from.id == from.id then
       return {message_id = follow_up(from, agent, id, parent, text, pending)}
     end
@@ -404,4 +420,5 @@ remuda._butler_paired_inbox = paired_inbox
 M.configured_owner = configured_owner
 M.selected_member = selected_member
 M.member_sender = member_sender
+M.pin_local_reply_sender = pin_local_reply_sender
 remuda._butler_operator_inbox = M

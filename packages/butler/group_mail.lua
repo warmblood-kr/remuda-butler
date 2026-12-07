@@ -101,6 +101,16 @@ local function stage(sender, recipients, text, fields, record, kind)
   return {message_id=result.id}
 end
 
+local function stage_reply(sender, original, recipients, text, record)
+  local references = remuda.json.array({})
+  for _, parent in ipairs(original.references or {}) do references[#references + 1] = parent end
+  references[#references + 1] = original.id
+  -- Version 3 authenticates a group reply against its parent. Its recipient
+  -- list can be the full audience or a single participant.
+  return stage(sender, recipients, text, {subject=thread_subject("Re: ", original.subject),
+    in_reply_to=original.id, references=references}, record, "reply_all")
+end
+
 local function reply_all(sender, request)
   local original = held_message(sender, request.message_id)
   if original.mail_version ~= 3 then error("reply-all needs a group message", 0) end
@@ -114,11 +124,32 @@ local function reply_all(sender, request)
   include(original.from, "to")
   for _, recipient in ipairs(original.to) do include(recipient, "to") end
   for _, recipient in ipairs(original.cc) do include(recipient, "cc") end
-  local references = remuda.json.array({})
-  for _, parent in ipairs(original.references or {}) do references[#references + 1] = parent end
-  references[#references + 1] = original.id
-  return stage(sender, recipients, text, {subject=thread_subject("Re: ", original.subject),
-    in_reply_to=original.id, references=references}, record, "reply_all")
+  return stage_reply(sender, original, recipients, text, record)
+end
+
+function M.reply_to(sender, request, original)
+  local text = text_body(request.text)
+  local record, existing = request_record(sender, request.request_id,
+    {3, "reply", original.id, request.session, request.instance_id, request.node}, text)
+  if existing then return {message_id=existing} end
+  local target = remuda._butler_group_peer.target(request)
+  local function matches(address)
+    return address.kind ~= "operator" and address.host == target.host
+      and address.session == target.session and address.instance_id == target.instance_id
+      and (target.id == "" or address.id == "" or address.id == target.id)
+  end
+  local participant = matches(original.from) and original.from or nil
+  for _, addresses in ipairs({original.to, original.cc}) do
+    if participant then break end
+    for _, address in ipairs(addresses) do
+      if matches(address) then
+        participant = address
+        break
+      end
+    end
+  end
+  if not participant then error("the selected session is not a participant in this group message", 0) end
+  return stage_reply(sender, original, {{address=resolve_prior(participant), role="to"}}, text, record)
 end
 
 local function compose(sender, request)
