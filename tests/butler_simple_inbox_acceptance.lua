@@ -878,6 +878,233 @@ local function conversation_cases()
   end
 end
 
+local function managed_thread_storage_cases()
+  local store=assert(remuda._butler_simple_inbox.store)
+  assert(store.prepare_operator_requests(db))
+  local root='01ARZ3NDEKTSV4RRFFQ69G5FAV'
+  local scope='SHA256:originA/'..root
+  local other_scope='SHA256:originB/'..root
+  local initial,expanded,removed='{"members":["a"]}','{"members":["a","b"]}','{"members":["b"]}'
+  local owner='roster-owner'
+  local function expect(scope,revision,state)
+    local row=assert(store.managed_thread(db,scope))
+    assert(row.revision==revision and row.state==state,'wrong durable roster state')
+  end
+  local function head(previous_revision,state)
+    return {scope=scope,previous_revision=previous_revision,state=state}
+  end
+  if phase==1 then
+    local missing,err=store.managed_thread(db,scope)
+    assert(not missing and not err,'a missing roster should not be a query error')
+    assert(store.update_managed_thread(db,head(0,initial)))
+    assert(store.update_managed_thread(db,{scope=other_scope,previous_revision=0,state=initial}))
+    local deliveries={{recipient=owner,read=1,metadata='{}'}}
+    local request={id='roster-send',metadata='initial and invited participants'}
+    assert(store.deliver_logical(db,owner,'roster-sent','{}','first shared message',deliveries,request,
+      {thread_head=head(1,expanded)}))
+    expect(scope,2,expanded)
+    local rejected,why=store.deliver_logical(db,owner,'roster-rolled-back','{}','stale send',deliveries,
+      {id='roster-stale-send',metadata='old revision'},
+      {thread_head=head(1,removed),jobs={{node='SHA256:target',payload='would send'}}})
+    assert(not rejected and why=='managed thread revision changed')
+    assert(not store.operator_message(db,owner,'roster-rolled-back'),'stale roster left sent mail')
+    assert(not store.operator_request(db,owner,'roster-stale-send'),'stale roster left a request receipt')
+    assert(#assert(store.peer_group_outcomes(db,'roster-rolled-back'))==0,'stale roster left a peer send')
+    assert(#assert(db:query('SELECT message_id FROM simple_messages WHERE message_id = ?',
+      {'roster-rolled-back'}))==0,'stale roster left message content')
+  elseif phase==2 then
+    expect(scope,2,expanded)
+    local sent=assert(store.operator_request(db,owner,'roster-send'))
+    assert(sent.message_id=='roster-sent' and sent.body=='first shared message')
+    local rejected,why=store.update_managed_thread(db,head(0,removed))
+    assert(not rejected and why=='managed thread revision changed','creation replay overwrote newer roster')
+    assert(store.update_managed_thread(db,head(2,removed)))
+  elseif phase==3 then
+    expect(scope,3,removed)
+    assert(store.operator_message(db,owner,'roster-sent').body=='first shared message',
+      'removing a member should leave previously sent mail in place')
+  end
+  expect(other_scope,1,initial)
+end
+
+local function thread_command_storage_cases()
+  local store=assert(remuda._butler_simple_inbox.store)
+  local owner,source='command-owner','SHA256:command-source'
+  local command,refused='01ARZ3NDEKTSV4RRFFQ69G5FAX','01ARZ3NDEKTSV4RRFFQ69G5FAY'
+  -- Keep the synthetic commands beyond the delivery worker's clock.
+  local retry_at=4000000000
+  if phase==1 then
+    assert(store.enqueue_thread_command(db,command,source,'immutable command JSON')==1)
+    assert(store.enqueue_thread_command(db,refused,source,'unsupported command JSON')==1)
+    assert(store.finish_thread_command(db,command,nil,retry_at)==1)
+    assert(store.finish_thread_command(db,refused,nil,retry_at)==1)
+    assert(not store.operator_message(db,owner,command),'staging must not create a sent copy')
+    assert(#assert(store.due_thread_commands(db,retry_at-1,10))==0)
+    local deliveries={{recipient=owner,read=1,metadata='{}'}}
+    local options={thread_command_receipt={source=source,metadata='authenticated intent'},
+      thread_head={scope='missing-head',previous_revision=2,state='{}'}}
+    local wrote,err=store.deliver_logical(db,owner,command,'{}','reply body',deliveries,nil,options)
+    assert(not wrote and err=='managed thread revision changed')
+    assert(not store.thread_command_receipt(db,source,command),'a failed commit left a command receipt')
+    options.thread_head=nil
+    assert(store.deliver_logical(db,owner,command,'{}','reply body',deliveries,nil,options))
+    assert(not store.deliver_logical(db,owner,command,'{}','changed body',deliveries,nil,options))
+  elseif phase==2 then
+    local due=assert(store.due_thread_commands(db,retry_at,1))
+    assert(#due==1 and due[1].id==command and due[1].node==source and due[1].attempts==1
+      and due[1].payload=='immutable command JSON','restart must preserve the exact outstanding command')
+    local receipt=assert(store.thread_command_receipt(db,source,command))
+    assert(receipt.metadata=='authenticated intent' and receipt.body=='reply body')
+    assert(not store.thread_command_receipt(db,'wrong-source',command),'receipt must bind the source')
+    assert(store.finish_thread_command(db,command,'accepted')==1)
+    assert(store.finish_thread_command(db,refused,'rejected')==1)
+    assert(store.finish_thread_command(db,command,nil,retry_at)==0,'a retry reopened a terminal command')
+  elseif phase==3 then
+    assert(#assert(store.due_thread_commands(db,retry_at,10))==0)
+    local rows=assert(db:query([[SELECT status,payload FROM peer_thread_command_outbox
+      WHERE id IN (?,?) ORDER BY id]],{command,refused}))
+    assert(#rows==2 and rows[1].status=='accepted' and rows[2].status=='rejected'
+      and rows[1].payload=='' and rows[2].payload=='','terminal results and payload settlement must survive restart')
+  end
+end
+
+local function thread_view_cases()
+  local run=assert(remuda._butler_operator_mail)
+  local store=assert(remuda._butler_simple_inbox.store)
+  local operator=remuda._butler_operator_inbox.configured_owner()
+  local owner=(operator.id:gsub('.',function(byte) return string.format('%02x',byte:byte()) end))
+  local root=mail.new_message_id()
+  local scope_a='SHA256:'..('A/'):rep(21)..'//'..root
+  local scope_b='SHA256:'..('B'):rep(43)..'/'..root
+  local function save(id,text,view,reply,mailbox,scope)
+    local envelope={id=id,mail_version=3,thread_view=view,thread_scope=scope,from=sender,subject='View scope',
+      to=remuda.json.array({operator}),cc=remuda.json.array({}),created_at='2026-12-07T01:23:45Z'}
+    if reply then
+      envelope.in_reply_to=root
+      envelope.references=remuda.json.array({root})
+    end
+    assert(store.deliver_logical(db,owner,id,remuda.json.encode(envelope),text,
+      {{recipient=mailbox or owner,read=0,metadata='{}'}},nil,{}))
+    return id
+  end
+  save(root,'actual legacy root')
+  local legacy=save(mail.new_message_id(),'existing legacy reply',nil,true)
+  local continued=save(mail.new_message_id(),'verified legacy view',root,true,nil,scope_a)
+  local hidden=save(mail.new_message_id(),'other mailbox secret',scope_a,true,'unrelated-mailbox',scope_a)
+  local first=save(mail.new_message_id(),'first visible reply',scope_a,true,nil,scope_a)
+  local later=save(mail.new_message_id(),'later visible reply',scope_a,true,nil,scope_a)
+  local foreign=save(mail.new_message_id(),'reply from a distinct scope',scope_b,true,nil,scope_b)
+  local newcomer='newcomer-mailbox'
+  local joined=save(mail.new_message_id(),'first shared with newcomer',root,true,newcomer,scope_a)
+  local following=save(mail.new_message_id(),'later reply to newcomer',root,true,newcomer,scope_a)
+  local visible=assert(store.operator_topics(db,newcomer,remuda.json.encode({root}),newcomer))[1]
+  assert(visible.message_id==nil and visible.first_visible_id==joined
+    and visible.first_visible_body=='first shared with newcomer','same-node newcomer needs a mailbox-visible starter')
+  assert(visible.reply_count==1 and visible.unread_count==2,'visible starter is unread but not a reply')
+  local history=assert(store.operator_page(db,newcomer,nil,nil,10,root,true))
+  assert(#history==2 and history[1].message_id==following and history[2].message_id==joined,
+    'same-node newcomer history must not include pre-admission messages')
+  assert(store.logical_message(db,hidden).body=='other mailbox secret','authority did not read immutable mail')
+  assert(not store.operator_message(db,owner,hidden),'other mailbox fixture leaked before projection')
+  local topics={}
+  for _,topic in ipairs(run({kind='history'}).topics) do topics[topic.thread_id]=topic end
+  assert(topics[root].root.text=='actual legacy root' and topics[root].reply_count==2)
+  assert(topics[scope_a].root==nil and topics[scope_a].first_visible.message_id==first
+    and topics[scope_a].reply_count==1 and topics[scope_a].unread_count==2)
+  assert(topics[scope_b].root==nil and topics[scope_b].first_visible.message_id==foreign
+    and topics[scope_b].reply_count==0 and topics[scope_b].unread_count==1)
+  local archive=run({kind='archive',thread_id=root}).messages
+  assert(#archive==3 and archive[1].message_id==root and archive[2].message_id==legacy
+    and archive[3].message_id==continued,'existing history did not keep the verified legacy view')
+  local opened=run({kind='history',thread_id=scope_a})
+  assert(#opened.messages==2 and opened.messages[1].message_id==first and opened.messages[2].message_id==later
+    and opened.messages[2].thread_id==scope_a and opened.thread_unread_count==0)
+  assert(store.operator_message(db,owner,foreign).is_read==0,'opening one scope marked another read')
+  assert(store.operator_message(db,'unrelated-mailbox',hidden).is_read==0,'thread read touched another mailbox')
+  assert(store.operator_message(db,owner,root).is_read==0,'thread read changed the legacy view')
+  assert(not pcall(run,{kind='open',message_id=scope_a}),'thread identity must not be accepted as a message ID')
+  assert(not pcall(run,{kind='history',thread_id='SHA256:malformed/'..root}),'malformed thread identity went through')
+end
+
+local function thread_transition_storage_cases()
+  local store=assert(remuda._butler_simple_inbox.store)
+  local scope='SHA256:transition/01ARZ3NDEKTSV4RRFFQ69G5FAB'
+  local first,second='01ARZ3NDEKTSV4RRFFQ69G5FAC','01ARZ3NDEKTSV4RRFFQ69G5FAD'
+  local node='SHA256:transition-peer'
+  local function change(previous_revision,stage,key)
+    return {scope=key or scope,previous_revision=previous_revision,state=remuda.json.encode({phase=stage})}
+  end
+  local function command(id)
+    return {id=id,node=node,payload='transition command'}
+  end
+  if phase==1 then
+    assert(not store.update_managed_thread(db,change(0,'probing'),{command(first),command(first)}))
+    assert(not store.managed_thread(db,scope) and not store.thread_command_status(db,first),
+      'failing to stage a second command must roll back the first command and the roster transition')
+    assert(store.update_managed_thread(db,change(0,'probing'),{command(first)}))
+    assert(store.finish_thread_command(db,first,nil,4100000000)==1)
+    assert(store.update_managed_thread(db,change(0,'binding',scope..'a')))
+    assert(store.update_managed_thread(db,change(0,'blocked',scope..'b')))
+    local pending=assert(store.pending_managed_threads(db,1))
+    assert(#pending==1 and pending[1].scope==scope and pending[1].revision==1)
+    pending=assert(store.pending_managed_threads(db,1,scope))
+    assert(#pending==1 and pending[1].scope==scope..'a' and #assert(store.pending_managed_threads(db,1,scope..'a'))==0)
+  elseif phase==2 then
+    assert(store.thread_command_status(db,first)=='pending')
+    assert(store.finish_thread_command(db,first,'accepted')==1)
+    assert(store.update_managed_thread(db,change(1,'binding'),{command(second)}))
+    assert(store.finish_thread_command(db,second,'rejected')==1)
+  elseif phase==3 then
+    assert(store.thread_command_status(db,first)=='accepted' and store.thread_command_status(db,second)=='rejected')
+    local pending=assert(store.pending_managed_threads(db,2))
+    assert(#pending==2 and pending[1].scope==scope and pending[1].revision==2,
+      'pending phases must survive restart and terminal phases must stay out of the queue')
+  end
+end
+
+local function thread_command_idempotency_cases()
+  local store=assert(remuda._butler_simple_inbox.store)
+  local stable,retry,other='01ARZ3NDEKTSV4RRFFQ69G5F9A','01ARZ3NDEKTSV4RRFFQ69G5F9B','01ARZ3NDEKTSV4RRFFQ69G5F9C'
+  local node='SHA256:request-authority'
+  local request={actor='send-actor',id='retry-id',digest=('a'):rep(64)}
+  local function enqueue(id,payload)
+    return store.enqueue_thread_command(db,id,node,payload,request)
+  end
+  if phase==1 then
+    assert(db:exec([[CREATE TEMP TRIGGER fail_command_request BEFORE INSERT ON peer_thread_command_requests
+      BEGIN SELECT RAISE(ABORT,'request ledger failed'); END]],{}))
+    local refused,why=enqueue(stable,'first attempt')
+    assert(not refused and why:find('request ledger failed',1,true) and not store.thread_command_status(db,stable))
+    assert(db:exec('DROP TRIGGER fail_command_request',{}))
+    local id,status=enqueue(stable,'immutable first payload')
+    assert(id==stable and status=='pending')
+    id,status=enqueue(retry,'wire regenerated with a fresh ID')
+    assert(id==stable and status=='pending' and not store.thread_command_status(db,retry))
+    assert(store.finish_thread_command(db,stable,nil,4200000000)==1)
+    request.digest=('b'):rep(64)
+    refused,why=enqueue(retry,'changes original intent')
+    assert(not refused and why=='thread command request ID already has different content')
+    request.actor='distinct-actor'
+    id,status=enqueue(other,'independent intent')
+    assert(id==other and status=='pending')
+    assert(store.finish_thread_command(db,other,'rejected')==1)
+  elseif phase==2 then
+    local id,status=enqueue(retry,'fresh wire on restart')
+    assert(id==stable and status=='pending' and not store.thread_command_status(db,retry))
+    local due=assert(store.due_thread_commands(db,4200000000,1))
+    assert(#due==1 and due[1].id==stable and due[1].payload=='immutable first payload')
+    assert(store.finish_thread_command(db,stable,'accepted')==1)
+  elseif phase==3 then
+    local id,status=enqueue(retry,'fresh wire following confirmation')
+    assert(id==stable and status=='accepted' and not store.thread_command_status(db,retry))
+    local refused,why=store.enqueue_thread_command(db,retry,'SHA256:other-authority','changed destination',request)
+    assert(not refused and why=='thread command request ID already has different content')
+    request.actor,request.digest='distinct-actor',('b'):rep(64)
+    id,status=enqueue(retry,'retry the rejected command')
+    assert(id==other and status=='rejected' and not store.thread_command_status(db,retry))
+  end
+end
+
 if phase==1 then
   assert(mail.unread('aa')==1,'legacy unread missing before restart')
   local sent,err=mail.queue(sender,recipient,'new before restart')
@@ -925,4 +1152,9 @@ elseif phase==3 then
   local legacy_intent=assert(db:query('SELECT message_id FROM read_receipt_intents WHERE recipient=? AND message_id=?',{'6161','B'}))
   assert(#legacy_intent==0,'restart backfilled an already-read message')
 else error('invalid phase') end
+managed_thread_storage_cases()
+thread_command_storage_cases()
+if phase==1 then thread_view_cases() end
+thread_transition_storage_cases()
+thread_command_idempotency_cases()
 return 'phase '..phase..' ok'

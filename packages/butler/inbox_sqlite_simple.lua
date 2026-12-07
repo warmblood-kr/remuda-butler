@@ -1,6 +1,7 @@
 -- One-time import of legacy inbox logs and their message files.
 -- The caller owns the database connection and decides when to switch readers.
 local M = {}
+local PENDING_THREAD_PHASE = "json_extract(state, '$.phase') IN ('probing', 'binding')"
 
 local function checked(db, method, sql, args)
   local result, err = db[method](db, sql, args or {})
@@ -64,6 +65,24 @@ function M.prepare_logical(db)
     ON peer_group_outbox (next_attempt) WHERE ack IS NULL]])
   checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS peer_group_receipts (
     source TEXT NOT NULL, message_id TEXT NOT NULL, metadata TEXT NOT NULL, ack TEXT NOT NULL,
+    PRIMARY KEY (source, message_id), FOREIGN KEY (message_id) REFERENCES simple_messages(message_id))]])
+  checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS managed_threads (
+    scope TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL CHECK (revision > 0),
+    state TEXT NOT NULL CHECK (json_valid(state)))]])
+  checked(db, 'exec', 'CREATE INDEX IF NOT EXISTS managed_threads_pending ON managed_threads (scope) WHERE '
+    .. PENDING_THREAD_PHASE)
+  checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS peer_thread_command_outbox (
+    id TEXT PRIMARY KEY NOT NULL, node TEXT NOT NULL, payload TEXT NOT NULL,
+    status TEXT CHECK (status IN ('accepted', 'rejected')),
+    next_attempt INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0)]])
+  checked(db, 'exec', [[CREATE INDEX IF NOT EXISTS peer_thread_command_due
+    ON peer_thread_command_outbox (next_attempt) WHERE status IS NULL]])
+  checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS peer_thread_command_requests (
+    actor TEXT NOT NULL, request_id TEXT NOT NULL, intent_digest TEXT NOT NULL,
+    command_id TEXT NOT NULL UNIQUE, PRIMARY KEY (actor, request_id),
+    FOREIGN KEY (command_id) REFERENCES peer_thread_command_outbox(id))]])
+  checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS peer_thread_command_receipts (
+    source TEXT NOT NULL, message_id TEXT NOT NULL, metadata TEXT NOT NULL,
     PRIMARY KEY (source, message_id), FOREIGN KEY (message_id) REFERENCES simple_messages(message_id))]])
   checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS inline_mail_pending (
     recipient TEXT NOT NULL, message_id TEXT NOT NULL,
@@ -157,6 +176,71 @@ local function transaction(db, work)
   return true
 end
 
+function M.managed_thread(db, scope)
+  local rows, err = db:query('SELECT revision, state FROM managed_threads WHERE scope = ?', {scope})
+  if not rows then return nil, err end
+  return rows[1]
+end
+
+function M.pending_managed_threads(db, limit, after_scope)
+  local sql = 'SELECT scope, revision, state FROM managed_threads WHERE ' .. PENDING_THREAD_PHASE
+  if after_scope then
+    return db:query(sql .. ' AND scope > ? ORDER BY scope LIMIT ?', {after_scope, limit})
+  end
+  return db:query(sql .. ' ORDER BY scope LIMIT ?', {limit})
+end
+
+local function save_managed_thread(db, head)
+  local changed
+  if head.previous_revision == 0 then
+    changed = checked(db, 'exec', [[INSERT INTO managed_threads (scope, revision, state)
+      VALUES (?, 1, ?) ON CONFLICT(scope) DO NOTHING]], {head.scope, head.state})
+  else
+    changed = checked(db, 'exec', [[UPDATE managed_threads SET revision = revision + 1, state = ?
+      WHERE scope = ? AND revision = ?]], {head.state, head.scope, head.previous_revision})
+  end
+  if changed ~= 1 then error('managed thread revision changed', 0) end
+end
+
+-- A command remains invisible to the mailbox until its authority commits mail.
+function M.enqueue_thread_command(db, id, node, payload, request)
+  local insert = 'INSERT INTO peer_thread_command_outbox (id, node, payload) VALUES (?, ?, ?)'
+  local params = {id, node, payload}
+  if not request then return db:exec(insert, params) end
+  local effective_id, status
+  local ok, err = transaction(db, function()
+    local rows = checked(db, 'query', [[SELECT jobs.id, jobs.node, jobs.status, requests.intent_digest
+      FROM peer_thread_command_requests AS requests
+      JOIN peer_thread_command_outbox AS jobs ON jobs.id = requests.command_id
+      WHERE requests.actor = ? AND requests.request_id = ?]], {request.actor, request.id})
+    local previous = rows[1]
+    if previous then
+      if previous.intent_digest ~= request.digest or previous.node ~= node then
+        error('thread command request ID already has different content', 0)
+      end
+      effective_id, status = previous.id, previous.status or 'pending'
+      return
+    end
+    checked(db, 'exec', insert, params)
+    checked(db, 'exec', [[INSERT INTO peer_thread_command_requests (actor, request_id, intent_digest, command_id)
+      VALUES (?, ?, ?, ?)]], {request.actor, request.id, request.digest, id})
+    effective_id, status = id, 'pending'
+  end)
+  if not ok then return nil, err end
+  return effective_id, status
+end
+
+-- Standalone membership changes use the same compare-and-set as mail commits.
+function M.update_managed_thread(db, head, commands)
+  return transaction(db, function()
+    save_managed_thread(db, head)
+    for _, command in ipairs(commands or {}) do
+      local wrote, err = M.enqueue_thread_command(db, command.id, command.node, command.payload)
+      if not wrote then error(err, 0) end
+    end
+  end)
+end
+
 local function stage_inline_offer(db, recipient, id, instance)
   if instance == nil then return end
   local staged = checked(db, 'exec', [[INSERT INTO inline_mail_pending
@@ -214,7 +298,41 @@ function M.deliver_logical(db, sender, id, envelope, body, deliveries, request, 
       checked(db, 'exec', [[INSERT INTO peer_group_receipts (source, message_id, metadata, ack)
         VALUES (?, ?, ?, ?)]], {receipt.source, id, receipt.metadata, receipt.ack})
     end
+    if group.thread_command_receipt then
+      local receipt = group.thread_command_receipt
+      checked(db, 'exec', [[INSERT INTO peer_thread_command_receipts (source, message_id, metadata)
+        VALUES (?, ?, ?)]], {receipt.source, id, receipt.metadata})
+    end
+    if group.thread_head then save_managed_thread(db, group.thread_head) end
   end)
+end
+
+function M.due_thread_commands(db, now, limit)
+  return db:query([[SELECT id, node, payload, attempts FROM peer_thread_command_outbox
+    WHERE status IS NULL AND next_attempt <= ? ORDER BY next_attempt, rowid LIMIT ?]], {now, limit})
+end
+
+function M.finish_thread_command(db, id, status, next_attempt)
+  if status ~= nil then
+    return db:exec([[UPDATE peer_thread_command_outbox SET status = ?, payload = ''
+      WHERE id = ? AND status IS NULL]], {status, id})
+  end
+  return db:exec([[UPDATE peer_thread_command_outbox SET next_attempt = ?, attempts = attempts + 1
+    WHERE id = ? AND status IS NULL]], {next_attempt, id})
+end
+
+function M.thread_command_status(db, id)
+  local rows, err = db:query([[SELECT COALESCE(status, 'pending') AS status
+    FROM peer_thread_command_outbox WHERE id = ?]], {id})
+  if not rows then return nil, err end
+  return rows[1] and rows[1].status
+end
+
+function M.thread_command_receipt(db, source, id)
+  local rows, err = db:query([[SELECT r.metadata, m.body FROM peer_thread_command_receipts r
+    JOIN simple_messages m ON r.message_id = m.message_id WHERE r.source = ? AND r.message_id = ?]], {source, id})
+  if not rows then return nil, err end
+  return rows[1]
 end
 
 function M.peer_group_receipt(db, source, id)
@@ -315,6 +433,13 @@ function M.deliver_peer(db, recipient, id, envelope, body, delivery, peer, inlin
   end, inline_instance)
 end
 
+local function thread_view_sql(envelope, id)
+  return ("COALESCE(json_extract(%s, '$.thread_view'), json_extract(%s, '$.references[0]'), %s)")
+    :format(envelope, envelope, id)
+end
+
+local THREAD_VIEW = thread_view_sql('envelope', 'message_id')
+
 function M.operator_page(db, operator, peer, cursor, limit, thread, backward)
   local sql = [[SELECT seq, message_id, envelope, body, is_read FROM readable_inbox
     WHERE recipient = ?]]
@@ -342,7 +467,7 @@ function M.operator_page(db, operator, peer, cursor, limit, thread, backward)
     params[#params + 1], params[#params + 2], params[#params + 3] = peer, peer, peer
   end
   if thread then
-    sql = sql .. [[ AND COALESCE(json_extract(envelope, '$.references[0]'), message_id) = ?]]
+    sql = sql .. ' AND ' .. THREAD_VIEW .. ' = ?'
     params[#params + 1] = thread
   end
   params[#params + 1] = limit
@@ -356,30 +481,33 @@ function M.mark_thread_read(db, operator, thread, through_seq)
     WHERE recipient = ?1 AND is_read = 0 AND seq IN (
       SELECT seq FROM readable_inbox
       WHERE recipient = ?1 AND is_read = 0 AND seq <= ?2
-        AND COALESCE(json_extract(envelope, '$.references[0]'), message_id) = ?3
+        AND ]] .. THREAD_VIEW .. [[ = ?3
     )]], {operator, through_seq, thread})
 end
 
--- Thread IDs come only from the already-authorized page. Roots and replies
--- use the same operator mailbox as the unscoped thread view, so a session
--- added as a participant can show earlier mail that this operator can read.
+-- Thread IDs come only from the already-authorized page. A managed thread
+-- whose root is absent starts at the first message visible in this mailbox.
+-- That starter is not a reply, but still contributes to the unread count.
 -- The last reply follows mailbox order, including replies from skewed clocks.
--- Unread counts include every incoming message in each requested thread.
 function M.operator_topics(db, operator, thread_ids, operator_id)
   return db:query([[WITH requested AS (SELECT value AS thread_id FROM json_each(?1)),
+    messages AS (
+      SELECT seq, message_id, envelope, is_read, ]] .. THREAD_VIEW .. [[ AS thread_id
+      FROM readable_inbox WHERE recipient = ?2 AND json_extract(envelope, '$.receipt_of') IS NULL
+    ),
     replies AS (
-      SELECT json_extract(envelope, '$.references[0]') AS thread_id, count(*) AS reply_count,
-        max(seq) AS last_reply_seq,
+      SELECT thread_id, count(*) AS reply_count, min(seq) AS first_reply_seq, max(seq) AS last_reply_seq,
         sum(CASE WHEN is_read = 0 AND json_extract(envelope, '$.from.kind') IS NOT 'operator'
           AND json_extract(envelope, '$.from.id') IS NOT ?3 THEN 1 ELSE 0 END) AS unread_count
-      FROM readable_inbox
-      WHERE recipient = ?2 AND json_extract(envelope, '$.receipt_of') IS NULL
-        AND json_extract(envelope, '$.references[0]') IN (SELECT thread_id FROM requested)
-        AND message_id <> json_extract(envelope, '$.references[0]')
-      GROUP BY json_extract(envelope, '$.references[0]')
+      FROM messages
+      WHERE thread_id IN (SELECT thread_id FROM requested) AND message_id <> thread_id
+      GROUP BY thread_id
     )
     SELECT requested.thread_id, root.message_id, root.envelope, root.body, root.is_read,
-      COALESCE(replies.reply_count, 0) AS reply_count,
+      first_visible.message_id AS first_visible_id, first_visible.envelope AS first_visible_envelope,
+      first_visible.body AS first_visible_body, first_visible.is_read AS first_visible_read,
+      COALESCE(replies.reply_count, 0) - CASE
+        WHEN first_visible.message_id IS NOT NULL THEN 1 ELSE 0 END AS reply_count,
       COALESCE(replies.unread_count, 0) + CASE
         WHEN root.is_read = 0 AND json_extract(root.envelope, '$.receipt_of') IS NULL
           AND json_extract(root.envelope, '$.from.kind') IS NOT 'operator'
@@ -387,9 +515,19 @@ function M.operator_topics(db, operator, thread_ids, operator_id)
       json_extract(last_reply.envelope, '$.created_at') AS last_reply_at
     FROM requested
     LEFT JOIN readable_inbox AS root ON root.recipient = ?2 AND root.message_id = requested.thread_id
+      AND ]] .. thread_view_sql('root.envelope', 'root.message_id') .. [[ = requested.thread_id
     LEFT JOIN replies ON replies.thread_id = requested.thread_id
+    LEFT JOIN readable_inbox AS first_visible
+      ON first_visible.recipient = ?2 AND first_visible.seq = replies.first_reply_seq
+        AND root.message_id IS NULL AND json_extract(first_visible.envelope, '$.thread_scope') IS NOT NULL
     LEFT JOIN readable_inbox AS last_reply
       ON last_reply.recipient = ?2 AND last_reply.seq = replies.last_reply_seq]], {thread_ids, operator, operator_id})
+end
+
+function M.logical_message(db, id)
+  local rows, err = db:query('SELECT message_id, envelope, body FROM simple_messages WHERE message_id = ?', {id})
+  if not rows then return nil, err end
+  return rows[1]
 end
 
 function M.operator_message(db, operator, id)
