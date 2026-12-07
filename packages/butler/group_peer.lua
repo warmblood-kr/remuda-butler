@@ -72,15 +72,18 @@ function M.prepare(sender, recipients, text, fields, kind)
   local self = cluster_nodes()
   local validate = remuda.cluster._peer_inbox_validate
   if type(validate) ~= "function" then error("peer group delivery requires an upgraded Remuda core", 0) end
-  fields.id, fields.created_at = config.mail.new_message_id(), os.date("!%Y-%m-%dT%H:%M:%SZ")
-  local wire = {version=3, kind=kind, id=fields.id, from=wire_address(sender, self),
+  fields.id = fields.id or config.mail.new_message_id()
+  fields.created_at = fields.created_at or os.date("!%Y-%m-%dT%H:%M:%SZ")
+  local managed = fields.thread_scope ~= nil
+  local wire = {version=managed and 4 or 3, kind=managed and "thread_delivery" or kind,
+    id=fields.id, from=wire_address(sender, self), thread_scope=fields.thread_scope,
     subject=fields.subject, text=text, created_at=fields.created_at,
     thread_id=fields.references and fields.references[1] or fields.id, references=fields.references,
     in_reply_to=fields.in_reply_to, forward_of=fields.forward_of, group_root=fields.group_root,
     recipients=remuda.json.array({})}
   for _, recipient in ipairs(recipients) do
     local address = wire_address(recipient.address, self)
-    address.role = recipient.role
+    address.role, address.copy = recipient.role, recipient.copy
     wire.recipients[#wire.recipients + 1] = address
   end
   fields.jobs = {}
@@ -100,8 +103,10 @@ local function address_valid(address)
 end
 
 local function validate_group(wire, source)
-  if type(wire) ~= "table" or wire.version ~= 3 or not identifier(wire.id) or not identifier(wire.thread_id)
-      or not fingerprint(wire.target_node) or not address_valid(wire.from) or wire.from.node ~= source
+  local managed = type(wire) == "table" and wire.version == 4 and wire.kind == "thread_delivery"
+  if type(wire) ~= "table" or (wire.version ~= 3 and not managed) or not identifier(wire.id) or not identifier(wire.thread_id)
+      or not fingerprint(wire.target_node) or not address_valid(wire.from)
+      or (not managed and wire.from.node ~= source)
       or not identifier(wire.from.id) or type(wire.subject) ~= "string" or wire.subject == ""
       or #wire.subject > 512 or wire.subject:find("%c") or type(wire.text) ~= "string" or wire.text == ""
       or #wire.text > 65536 or wire.text:find("[%z\1-\8\11\12\14-\31\127]")
@@ -109,12 +114,16 @@ local function validate_group(wire, source)
       or type(wire.recipients) ~= "table" or #wire.recipients == 0 or #wire.recipients > 64 then
     error("invalid peer group envelope", 0)
   end
+  if managed and (wire.group_root ~= nil or wire.thread_scope ~= source .. "/" .. wire.thread_id) then
+    error("managed thread delivery must come from its origin", 0)
+  end
+  if not managed and wire.thread_scope ~= nil then error("invalid legacy group thread scope", 0) end
   local scoped = wire.group_root ~= nil
   if scoped and (wire.kind ~= "send_many" or wire.from.kind ~= "session"
       or not identifier(wire.group_root) or wire.group_root == wire.id) then
     error("invalid peer group topic scope", 0)
   end
-  if wire.kind == "reply_all" then
+  if wire.kind == "reply_all" or managed then
     if not identifier(wire.in_reply_to) or wire.thread_id == wire.id or wire.forward_of ~= nil
         or type(wire.references) ~= "table" or #wire.references > 128 or wire.references[1] ~= wire.thread_id
         or wire.references[#wire.references] ~= wire.in_reply_to then error("invalid peer group reply chain", 0) end
@@ -132,7 +141,10 @@ local function validate_group(wire, source)
   local seen = {}
   for _, recipient in ipairs(wire.recipients) do
     if not address_valid(recipient) or (recipient.role ~= "to" and recipient.role ~= "cc")
-        or (not scoped and wire.kind ~= "reply_all" and recipient.kind ~= "session") or seen[key(recipient)] then
+        or (not managed and not scoped and wire.kind ~= "reply_all" and recipient.kind ~= "session")
+        or (recipient.copy ~= nil and (not managed or recipient.copy ~= true or
+          key(recipient) ~= key(wire.from) or recipient.id ~= wire.from.id))
+        or seen[key(recipient)] then
       error("invalid peer group recipient", 0)
     end
     seen[key(recipient)] = true
@@ -161,12 +173,15 @@ local function same_group_audience(wire, root, self)
 end
 
 local function authorized_parent(wire, target, self)
+  if wire.version == 4 then return true end
   local source_id = wire.group_root or wire.in_reply_to
   if not source_id then return true end
   local row, err = config.mail.operator_message(target.id, source_id)
   if err then error("cannot read the peer group scope: " .. tostring(err), 0) end
   local parent = row and remuda.json.decode(row.envelope)
   if not parent or parent.mail_version ~= 3 then return false end
+  local managed = remuda._butler_managed_threads
+  if managed and wire.kind == "reply_all" and managed.scope_for(target, parent) then return false end
   if wire.group_root then
     if not remuda._butler_group_mail.is_root(parent, source_id)
         or not same_group_audience(wire, parent, self) then return false end
@@ -225,23 +240,31 @@ function M.receive(wire, source)
     if existing.metadata ~= metadata or existing.body ~= wire.text then error("peer group ID already has different content", 0) end
     return remuda.json.decode(existing.ack)
   end
+  local view, replica
+  if wire.version == 4 then
+    view, replica = remuda._butler_managed_threads.replica(wire.thread_scope, source, wire.thread_id)
+  end
   local recipients, notices, ack = {}, {}, {message_id=wire.id, recipients=remuda.json.array({})}
+  local accepted = false
   for _, spec in ipairs(wire.recipients) do
-    local entry = {address=local_address(spec, self), role=spec.role, deliver=false}
+    local entry = {address=local_address(spec, self), role=spec.role, deliver=false, copy=spec.copy}
     recipients[#recipients + 1] = entry
     if spec.node == self then
       local receipt = {session=spec.session, instance_id=spec.instance_id, status="rejected"}
       local ok, actor = pcall(target_address, spec)
       if ok and authorized_parent(wire, actor, self) then
+        accepted = true
         receipt.status, receipt.recipient_id = "accepted", actor.id
         entry.deliver, entry.mailbox_id = true, actor.id
-        if actor.kind ~= "operator" then notices[#notices + 1] = actor end
+        if actor.kind ~= "operator" and not spec.copy then notices[#notices + 1] = actor end
       end
       ack.recipients[#ack.recipients + 1] = receipt
     end
   end
   if #ack.recipients == 0 then error("peer group has no local recipient", 0) end
+  if wire.version == 4 and not accepted then return ack end
   local fields = {id=wire.id, created_at=wire.created_at, subject=wire.subject, forward_of=wire.forward_of,
+    thread_scope=wire.thread_scope, thread_view=view, thread_head=replica,
     in_reply_to=wire.in_reply_to, references=wire.references, receipt={source=source, metadata=metadata, ack=remuda.json.encode(ack)}}
   local stored, err = config.mail.queue_logical(local_address(wire.from, self), recipients, wire.text, fields)
   if not stored then error("cannot store peer group: " .. tostring(err), 0) end
@@ -249,12 +272,16 @@ function M.receive(wire, source)
   return ack
 end
 
-local function legacy_topic_rejection(job, err)
+local function permanent_peer_rejection(job, err)
   local reason = type(err) == "string" and err:match("^[^\r\n]+")
-  if reason ~= "invalid peer group direction" and reason ~= "runtime error: invalid peer group direction"
-      and reason ~= "peer does not support group inbox v3" then return end
+  local v3 = reason == "invalid peer group direction" or reason == "runtime error: invalid peer group direction" or
+    reason == "peer does not support group inbox v3"
+  local v4 = reason == "peer does not support group inbox v4" or
+    reason == "runtime error: invalid peer inbox envelope" or reason == "Butler threaded peer inbox is unavailable"
+    or reason == "runtime error: Butler managed threads are unavailable"
+  if not v3 and not v4 then return end
   local wire = remuda.json.decode(job.payload)
-  if not wire.group_root then return end
+  if not (wire.group_root and v3) and not (wire.version == 4 and v4) then return end
   local receipts = remuda.json.array({})
   for _, spec in ipairs(wire.recipients) do
     if spec.node == job.node then
@@ -278,7 +305,7 @@ function M.tick()
     if ok and not ack and not err then active = active + 1
     else
       running[job_key] = nil
-      finish(job, ok and (ack or legacy_topic_rejection(job, err)) or nil)
+      finish(job, ok and (ack or permanent_peer_rejection(job, err)) or nil)
     end
   end
   if active >= MAX_JOBS then return end
@@ -316,3 +343,5 @@ function M.delivery_states(id)
 end
 
 remuda._butler_group_peer = M
+M.cluster_nodes, M.wire_address, M.local_address = cluster_nodes, wire_address, local_address
+M.address_valid, M.target_address = address_valid, target_address
