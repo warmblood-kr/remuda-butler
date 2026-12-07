@@ -1015,6 +1015,42 @@ local function thread_view_cases()
   assert(not pcall(run,{kind='history',thread_id='SHA256:malformed/'..root}),'malformed thread identity went through')
 end
 
+local function thread_transition_storage_cases()
+  local store=assert(remuda._butler_simple_inbox.store)
+  local scope='SHA256:transition/01ARZ3NDEKTSV4RRFFQ69G5FAB'
+  local first,second='01ARZ3NDEKTSV4RRFFQ69G5FAC','01ARZ3NDEKTSV4RRFFQ69G5FAD'
+  local node='SHA256:transition-peer'
+  local function change(previous_revision,stage,key)
+    return {scope=key or scope,previous_revision=previous_revision,state=remuda.json.encode({phase=stage})}
+  end
+  local function command(id)
+    return {id=id,node=node,payload='transition command'}
+  end
+  if phase==1 then
+    assert(not store.update_managed_thread(db,change(0,'probing'),{command(first),command(first)}))
+    assert(not store.managed_thread(db,scope) and not store.thread_command_status(db,first),
+      'failing to stage a second command must roll back the first command and the roster transition')
+    assert(store.update_managed_thread(db,change(0,'probing'),{command(first)}))
+    assert(store.finish_thread_command(db,first,nil,4100000000)==1)
+    assert(store.update_managed_thread(db,change(0,'binding',scope..'a')))
+    assert(store.update_managed_thread(db,change(0,'blocked',scope..'b')))
+    local pending=assert(store.pending_managed_threads(db,1))
+    assert(#pending==1 and pending[1].scope==scope and pending[1].revision==1)
+    pending=assert(store.pending_managed_threads(db,1,scope))
+    assert(#pending==1 and pending[1].scope==scope..'a' and #assert(store.pending_managed_threads(db,1,scope..'a'))==0)
+  elseif phase==2 then
+    assert(store.thread_command_status(db,first)=='pending')
+    assert(store.finish_thread_command(db,first,'accepted')==1)
+    assert(store.update_managed_thread(db,change(1,'binding'),{command(second)}))
+    assert(store.finish_thread_command(db,second,'rejected')==1)
+  elseif phase==3 then
+    assert(store.thread_command_status(db,first)=='accepted' and store.thread_command_status(db,second)=='rejected')
+    local pending=assert(store.pending_managed_threads(db,2))
+    assert(#pending==2 and pending[1].scope==scope and pending[1].revision==2,
+      'pending phases must survive restart and terminal phases must stay out of the queue')
+  end
+end
+
 if phase==1 then
   assert(mail.unread('aa')==1,'legacy unread missing before restart')
   local sent,err=mail.queue(sender,recipient,'new before restart')
@@ -1065,4 +1101,5 @@ else error('invalid phase') end
 managed_thread_storage_cases()
 thread_command_storage_cases()
 if phase==1 then thread_view_cases() end
+thread_transition_storage_cases()
 return 'phase '..phase..' ok'

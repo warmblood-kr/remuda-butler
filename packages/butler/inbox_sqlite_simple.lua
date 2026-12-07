@@ -1,6 +1,7 @@
 -- One-time import of legacy inbox logs and their message files.
 -- The caller owns the database connection and decides when to switch readers.
 local M = {}
+local PENDING_THREAD_PHASE = "json_extract(state, '$.phase') IN ('probing', 'binding')"
 
 local function checked(db, method, sql, args)
   local result, err = db[method](db, sql, args or {})
@@ -68,6 +69,8 @@ function M.prepare_logical(db)
   checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS managed_threads (
     scope TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL CHECK (revision > 0),
     state TEXT NOT NULL CHECK (json_valid(state)))]])
+  checked(db, 'exec', 'CREATE INDEX IF NOT EXISTS managed_threads_pending ON managed_threads (scope) WHERE '
+    .. PENDING_THREAD_PHASE)
   checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS peer_thread_command_outbox (
     id TEXT PRIMARY KEY NOT NULL, node TEXT NOT NULL, payload TEXT NOT NULL,
     status TEXT CHECK (status IN ('accepted', 'rejected')),
@@ -175,6 +178,14 @@ function M.managed_thread(db, scope)
   return rows[1]
 end
 
+function M.pending_managed_threads(db, limit, after_scope)
+  local sql = 'SELECT scope, revision, state FROM managed_threads WHERE ' .. PENDING_THREAD_PHASE
+  if after_scope then
+    return db:query(sql .. ' AND scope > ? ORDER BY scope LIMIT ?', {after_scope, limit})
+  end
+  return db:query(sql .. ' ORDER BY scope LIMIT ?', {limit})
+end
+
 local function save_managed_thread(db, head)
   local changed
   if head.previous_revision == 0 then
@@ -187,9 +198,20 @@ local function save_managed_thread(db, head)
   if changed ~= 1 then error('managed thread revision changed', 0) end
 end
 
+-- A command remains invisible to the mailbox until its authority commits mail.
+function M.enqueue_thread_command(db, id, node, payload)
+  return db:exec('INSERT INTO peer_thread_command_outbox (id, node, payload) VALUES (?, ?, ?)', {id, node, payload})
+end
+
 -- Standalone membership changes use the same compare-and-set as mail commits.
-function M.update_managed_thread(db, head)
-  return transaction(db, function() save_managed_thread(db, head) end)
+function M.update_managed_thread(db, head, commands)
+  return transaction(db, function()
+    save_managed_thread(db, head)
+    for _, command in ipairs(commands or {}) do
+      local wrote, err = M.enqueue_thread_command(db, command.id, command.node, command.payload)
+      if not wrote then error(err, 0) end
+    end
+  end)
 end
 
 local function stage_inline_offer(db, recipient, id, instance)
@@ -258,11 +280,6 @@ function M.deliver_logical(db, sender, id, envelope, body, deliveries, request, 
   end)
 end
 
--- A command remains invisible to the mailbox until its authority commits mail.
-function M.enqueue_thread_command(db, id, node, payload)
-  return db:exec('INSERT INTO peer_thread_command_outbox (id, node, payload) VALUES (?, ?, ?)', {id, node, payload})
-end
-
 function M.due_thread_commands(db, now, limit)
   return db:query([[SELECT id, node, payload, attempts FROM peer_thread_command_outbox
     WHERE status IS NULL AND next_attempt <= ? ORDER BY next_attempt, rowid LIMIT ?]], {now, limit})
@@ -275,6 +292,13 @@ function M.finish_thread_command(db, id, status, next_attempt)
   end
   return db:exec([[UPDATE peer_thread_command_outbox SET next_attempt = ?, attempts = attempts + 1
     WHERE id = ? AND status IS NULL]], {next_attempt, id})
+end
+
+function M.thread_command_status(db, id)
+  local rows, err = db:query([[SELECT COALESCE(status, 'pending') AS status
+    FROM peer_thread_command_outbox WHERE id = ?]], {id})
+  if not rows then return nil, err end
+  return rows[1] and rows[1].status
 end
 
 function M.thread_command_receipt(db, source, id)
