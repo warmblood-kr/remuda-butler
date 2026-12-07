@@ -146,7 +146,9 @@ local function seed(root, self)
   -- when the existing thread adopts explicit membership.
   for _, address in ipairs(root.cc) do include(address, true) end
   table.sort(nodes)
-  return model.new(peer.wire_address(root.from, self), original_to), nodes
+  local state = model.new(peer.wire_address(root.from, self), original_to)
+  if #state.members > 64 then error("managed threads support at most 64 participants", 0) end
+  return state, nodes
 end
 
 local function begin_migration(scope, revision, state, nodes, phase)
