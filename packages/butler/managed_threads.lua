@@ -1,0 +1,439 @@
+-- The original writer's node owns each managed thread. Other nodes submit
+-- writes to it and store only mailbox-authorized deliveries.
+local config = assert(remuda._butler_managed_threads_config)
+local mail, simple = config.mail, config.simple
+local peer, group = remuda._butler_group_peer, remuda._butler_group_mail
+local model, actions = remuda._butler_thread_membership, remuda._butler_thread_actions
+local M = {}
+if not simple or not actions.supports_wire() then
+  remuda._butler_managed_threads = nil
+  return
+end
+
+local store, db = simple.store, simple.db
+local scan_after
+
+local function read(result, err)
+  if err then error("managed thread storage: " .. tostring(err), 0) end
+  return result
+end
+
+local function head(scope)
+  local row = read(store.managed_thread(db, scope))
+  if row then return row.revision, remuda.json.decode(row.state) end
+  return 0
+end
+
+local function change(scope, revision, state)
+  return {scope=scope, previous_revision=revision, state=remuda.json.encode(state)}
+end
+
+local function held(actor, id)
+  if not config.identity.is_ulid(id) then error("expected a Butler message ID", 0) end
+  local row = read(mail.operator_message(actor.id, id))
+  return row and remuda.json.decode(row.envelope)
+end
+
+local function split(scope)
+  if type(scope) ~= "string" then return end
+  local origin, root = scope:match("^(.+)/([0-9A-Z]+)$")
+  if not root or not config.identity.is_ulid(root) then return end
+  return origin, root
+end
+
+local function root_of(actor, parent, self)
+  local root_id = (parent.references or {})[1] or parent.id
+  local root = held(actor, root_id)
+  if not group.is_root(root, root_id) then return end
+  local origin = peer.wire_address(root.from, self).node
+  return origin .. "/" .. root_id, root
+end
+
+function M.scope_for(actor, parent)
+  if parent.thread_scope then return parent.thread_scope end
+  if not group.is_root(parent, parent.id) and not (parent.references or {})[1] then return end
+  local ok, self = pcall(peer.cluster_nodes)
+  if not ok then return end
+  local scope = root_of(actor, parent, self)
+  if scope then
+    local _, state = head(scope)
+    if state and not state.aborted and (state.replica or not state.phase or state.phase == "binding") then
+      return scope
+    end
+  end
+end
+
+function M.replica(scope, origin, root)
+  local revision, prior = head(scope)
+  if prior then
+    if not prior.replica then error("cannot replace the local thread authority", 0) end
+    if not prior.aborted then return prior.view end
+  end
+  local receipt = read(store.peer_group_receipt(db, origin, root))
+  local row = receipt and read(store.logical_message(db, root))
+  local parent = row and remuda.json.decode(row.envelope)
+  local witnessed = false
+  if group.is_root(parent, root) and parent.from.host == "cluster:" .. origin then
+    for _, pin in ipairs(remuda.json.decode(receipt.ack).recipients) do
+      if pin.status == "accepted" then witnessed = true; break end
+    end
+  end
+  local view = witnessed and root or scope
+  return view, change(scope, revision, {replica=true, view=view, generation=prior and prior.generation})
+end
+
+local function cache_delivery_receipts()
+  local cached = {}
+  return function(id, address)
+    if not cached[id] then
+      cached[id] = {}
+      for _, row in ipairs(read(store.peer_group_outcomes(db, id))) do
+        local pins = {}
+        for _, pin in ipairs(row.ack and remuda.json.decode(row.ack).recipients or {}) do
+          pins[pin.session .. "\0" .. (pin.instance_id or "")] = pin
+        end
+        cached[id][row.node] = pins
+      end
+    end
+    local node = cached[id][address.node]
+    return node and node[address.session .. "\0" .. (address.instance_id or "")]
+  end
+end
+
+local function accepted(receipts)
+  return function(id, address, exact_id)
+    local receipt = receipts(id, address)
+    return receipt and receipt.status == "accepted" and
+      (exact_id == nil or receipt.recipient_id == exact_id)
+  end
+end
+
+local function normalized_state(state, receipts)
+  local members = remuda.json.array({})
+  for _, member in ipairs(state.members) do
+    local address = member.address
+    local pin = member.pending and receipts(member.pending, address)
+    if pin and pin.status == "accepted" then
+      local resolved = {node=address.node, kind=address.kind, session=address.session,
+        instance_id=address.instance_id, id=pin.recipient_id}
+      members[#members + 1] = {address=resolved}
+    elseif not pin or pin.status ~= "rejected" then
+      members[#members + 1] = member
+    end
+  end
+  return {owner=state.owner, members=members}
+end
+
+local function seed(root, self)
+  local original_to, nodes, known_nodes = {}, remuda.json.array({}), {}
+  local receipts = cache_delivery_receipts()
+  local function include(address, member)
+    local pin = peer.wire_address(address, self)
+    if pin.node ~= self then
+      local receipt = receipts(root.id, pin)
+      if not receipt then error("initial thread delivery is still pending", 0) end
+      if receipt.status ~= "accepted" then return end
+      pin.id = receipt.recipient_id
+      if not known_nodes[pin.node] then
+        known_nodes[pin.node] = true
+        nodes[#nodes + 1] = pin.node
+      end
+    end
+    if member then original_to[#original_to + 1] = pin end
+  end
+  for _, address in ipairs(root.to) do include(address, true) end
+  -- Legacy ReplyAll included both fields. Preserve that initial audience
+  -- when the existing thread adopts explicit membership.
+  for _, address in ipairs(root.cc) do include(address, true) end
+  table.sort(nodes)
+  local state = model.new(peer.wire_address(root.from, self), original_to)
+  if #state.members > 64 then error("managed threads support at most 64 participants", 0) end
+  return state, nodes
+end
+
+local function begin_migration(scope, revision, state, nodes, phase)
+  local _, root = split(scope)
+  local operation = phase == "probing" and "probe" or (state.aborting and "unbind" or "bind")
+  if operation == "bind" then state.generation = revision + 1 end
+  local queue, ids = {}, remuda.json.array({})
+  for _, node in ipairs(nodes) do
+    local job = actions.command(node, operation, {scope=scope, root=root, generation=state.generation})
+    queue[#queue + 1], ids[#ids + 1] = job, job.id
+  end
+  state.phase, state.nodes, state.commands = phase, nodes, ids
+  read(store.update_managed_thread(db, change(scope, revision, state), queue))
+end
+
+local function advance(row)
+  local state = remuda.json.decode(row.state)
+  local incomplete, rejected = false, false
+  for _, id in ipairs(state.commands) do
+    local status = read(store.thread_command_status(db, id))
+    if status == "rejected" then rejected = true
+    elseif status ~= "accepted" then incomplete = true end
+  end
+  if rejected and state.phase == "binding" and not state.aborting then
+    state.aborting = true
+    begin_migration(row.scope, row.revision, state, state.nodes, "binding")
+  elseif incomplete and (not rejected or state.phase == "binding") then return
+  elseif rejected or state.aborting then
+    state.phase, state.commands, state.nodes = "blocked", nil, nil
+    read(store.update_managed_thread(db, change(row.scope, row.revision, state)))
+  elseif state.phase == "probing" then
+    begin_migration(row.scope, row.revision, state, state.nodes, "binding")
+  else
+    state.phase, state.nodes, state.commands = nil, nil, nil
+    read(store.update_managed_thread(db, change(row.scope, row.revision, state)))
+  end
+end
+
+function M.tick()
+  actions.tick()
+  local rows = read(store.pending_managed_threads(db, 8, scan_after))
+  if #rows == 0 then scan_after = nil; return end
+  for _, row in ipairs(rows) do
+    scan_after = row.scope
+    advance(row)
+  end
+end
+
+local function parent_or_refuse(from, id)
+  local parent = held(from, id)
+  if not parent or parent.mail_version ~= 3 or parent.receipt_of then
+    error("message was not delivered to this group mailbox", 0)
+  end
+  return parent
+end
+
+local function roster(state, revision, actor, receipts)
+  local result = remuda.json.array({})
+  for _, address in ipairs(model.active(state, accepted(receipts))) do
+    result[#result + 1] = {session=address.session, node=address.node, instance_id=address.instance_id}
+  end
+  for _, member in ipairs(state.members) do
+    local address = member.address
+    if member.pending and not receipts(member.pending, address) then
+      result[#result + 1] = {session=address.session, node=address.node,
+        instance_id=address.instance_id, pending=true}
+    end
+  end
+  return {revision=revision, can_manage=model.owner(state, actor), members=result}
+end
+
+function M.roster(from, id)
+  local parent = parent_or_refuse(from, id)
+  local self = peer.cluster_nodes()
+  local scope, root = root_of(from, parent, self)
+  if not scope or not root or root.from.host ~= "local" or root.from.id ~= from.id then
+    error("this thread has no manageable root at this mailbox", 0)
+  end
+  local revision, state = head(scope)
+  return roster(state or seed(root, self), revision, peer.wire_address(from, self), cache_delivery_receipts())
+end
+
+local function chosen(specs, self)
+  if not specs then return end
+  group.pinned_recipients(specs)
+  local list = {}
+  for _, spec in ipairs(specs) do
+    list[#list + 1] = {address=peer.wire_address(peer.target(spec), self), role=spec.role}
+  end
+  return list
+end
+
+local function stage(scope, revision, state, actor, parent, specs, text, record, id, remote, allow_admission)
+  local self, receipts = peer.cluster_nodes(), cache_delivery_receipts()
+  local _, root = split(scope)
+  state = normalized_state(state, receipts)
+  local addresses, updated = model.plan(state, actor, chosen(specs, self), id, self,
+    accepted(receipts), allow_admission)
+  local recipients = {}
+  for _, choice in ipairs(addresses) do
+    local pin = choice.address
+    local address = pin.node == self and peer.target_address(pin) or peer.local_address(pin, self)
+    recipients[#recipients + 1] = {address=address, role=choice.role}
+  end
+  if remote then
+    recipients[#recipients + 1] = {address=peer.local_address(actor, self), role="to", copy=true}
+  end
+  local fields = {id=id, subject=group.thread_subject("Re: ", parent.subject),
+    in_reply_to=parent.id, references=group.reply_references(parent), thread_scope=scope, thread_view=root,
+    thread_command_receipt=remote}
+  if updated or revision == 0 then fields.thread_head = change(scope, revision, updated or state) end
+  return group.stage(peer.local_address(actor, self), recipients, text, fields, record, "reply_all")
+end
+
+function M.send(from, request, parent, specs, activate)
+  local scope, root
+  if not activate then
+    scope = M.scope_for(from, parent)
+    if not scope then return end
+  end
+  local self = peer.cluster_nodes()
+  if activate then
+    scope, root = root_of(from, parent, self)
+    if not root or root.from.host ~= "local" or root.from.id ~= from.id then
+      error("this thread has no manageable root at this mailbox", 0)
+    end
+  end
+  if not scope then return end
+  local origin = split(scope)
+  local text = group.text_body(request.text)
+  local pins = specs and group.pinned_recipients(specs) or ""
+  local record, replay = group.request_record(from, request.request_id, {4, request.kind, parent.id, pins}, text)
+  if replay then return {message_id=replay} end
+  local actor = peer.wire_address(from, self)
+  local revision, state = head(scope)
+  if origin ~= self then
+    local job = actions.command(origin, "reply", {scope=scope, from=actor, parent=parent.id, text=text,
+      selected=specs})
+    local request_key
+    if record then
+      local hash = assert(remuda.butler.guard_approval.sha256)
+      request_key = {actor=from.id, id=record.id,
+        digest=hash(remuda.json.encode(remuda.json.array({scope, record.metadata, text})))}
+    end
+    local id = actions.enqueue(job, request_key)
+    return {message_id=id, delivery="queued"}
+  end
+  if not state or state.phase == "blocked" then
+    if state and request.request_id and state.request_id == request.request_id then
+      error("thread participant change requires supported peers", 0)
+    end
+    local initial, nodes = seed(root, self)
+    if #nodes == 0 then state = initial
+    else
+      initial.request_id = request.request_id
+      begin_migration(scope, revision, initial, nodes, "probing")
+      error("thread participation is being prepared; try again shortly", 0)
+    end
+  elseif state.phase then
+    error("thread participation is being prepared; try again shortly", 0)
+  end
+  return stage(scope, revision, state, actor, parent, specs, text, record, mail.new_message_id(), nil, activate)
+end
+
+function M.remove(from, request)
+  local parent = parent_or_refuse(from, request.message_id)
+  local self = peer.cluster_nodes()
+  local scope, root = root_of(from, parent, self)
+  if not root or root.from.host ~= "local" or root.from.id ~= from.id then
+    error("this thread has no manageable root at this mailbox", 0)
+  end
+  local revision, state = head(scope)
+  if revision ~= request.revision then error("thread participants changed; open the list again", 0) end
+  local actor = peer.wire_address(from, self)
+  local next_state = model.remove(state or seed(root, self), actor, {
+    node=request.recipient.node or self, kind="session", session=request.recipient.session,
+    instance_id=request.recipient.instance_id})
+  if next_state then
+    if not state or state.phase == "blocked" then
+      if state and request.request_id and state.request_id == request.request_id then
+        error("thread participant change requires supported peers", 0)
+      end
+      local initial, nodes = seed(root, self)
+      if #nodes > 0 then
+        initial.request_id = request.request_id
+        begin_migration(scope, revision, initial, nodes, "probing")
+        error("thread participation is being prepared; try again shortly", 0)
+      end
+    end
+    if state and state.phase and state.phase ~= "blocked" then
+      error("thread participation is being prepared; try again shortly", 0)
+    end
+    read(store.update_managed_thread(db, change(scope, revision, next_state)))
+    revision = revision + 1
+  end
+  return roster(next_state or state or seed(root, self), revision, actor, cache_delivery_receipts())
+end
+
+local function visible_to(parent, actor, self)
+  local function match(address)
+    local pin = peer.wire_address(address, self)
+    return pin.node == actor.node and pin.session == actor.session and pin.instance_id == actor.instance_id and
+      pin.kind == actor.kind and (pin.id == nil or pin.id == actor.id)
+  end
+  if match(parent.from) then return true end
+  for _, set in ipairs({parent.to, parent.cc}) do
+    for _, recipient in ipairs(set) do if match(recipient) then return true end end
+  end
+  return false
+end
+
+local function receive_reply(wire, source, self, root)
+  local actor = wire.from
+  if not peer.address_valid(actor) or not actor.id or actor.node ~= source then return "rejected" end
+  local text = group.text_body(wire.text)
+  local metadata = remuda.json.encode(remuda.json.array({wire.scope, wire.parent,
+    actor.node, actor.kind, actor.session, actor.instance_id or "", actor.id, wire.selected or ""}))
+  local prior = read(store.thread_command_receipt(db, source, wire.id))
+  if prior then
+    if prior.metadata == metadata and prior.body == text then return "accepted" end
+    return "rejected"
+  end
+  local revision, state = head(wire.scope)
+  if not state or state.replica or state.phase == "blocked" then return "rejected" end
+  if state.phase then error("thread participation is being prepared; retry", 0) end
+  local receipts = cache_delivery_receipts()
+  if not model.may_reply(state, actor, accepted(receipts)) then
+    for _, member in ipairs(state.members) do
+      local address = member.address
+      if member.pending and address.node == actor.node and address.session == actor.session and
+          address.instance_id == actor.instance_id and not receipts(member.pending, address) then
+        error("thread admission delivery is not yet confirmed; retry", 0)
+      end
+    end
+    return "rejected"
+  end
+  if not config.identity.is_ulid(wire.parent) then return "rejected" end
+  local row = read(store.logical_message(db, wire.parent))
+  -- A v3 private reply between peers may be absent from the authority.
+  -- The current recipient can still reply to the witnessed root without
+  -- sharing that older private message with this node.
+  if not row and wire.selected == nil then row = read(store.logical_message(db, root)) end
+  local parent = row and remuda.json.decode(row.envelope)
+  if not parent or parent.mail_version ~= 3 or
+      (parent.thread_scope ~= wire.scope and not
+        (((parent.references or {})[1] or parent.id) == root and not parent.thread_scope)) or
+      not visible_to(parent, actor, self) then return "rejected" end
+  if wire.selected then
+    local ok, selection = pcall(chosen, wire.selected, self)
+    if not ok or not pcall(model.plan, normalized_state(state, receipts), actor, selection,
+        wire.id, self, accepted(receipts)) then return "rejected" end
+  end
+  stage(wire.scope, revision, state, actor, parent, wire.selected, text, nil, wire.id,
+    {source=source, metadata=metadata})
+  return "accepted"
+end
+
+function M.receive(wire, source)
+  local caller = config.principal.core_caller()
+  if type(caller) ~= "table" or caller.kind ~= "peer_inbox" then
+    error("managed thread commands require an authorized peer", 0)
+  end
+  local self = peer.cluster_nodes()
+  local status = "rejected"
+  if wire.target_node ~= self then error("managed thread command belongs to another node", 0) end
+  local origin, root = split(wire.scope)
+  if wire.operation == "probe" and origin == source and root == wire.root then
+    if M.replica(wire.scope, origin, root) == root then status = "accepted" end
+  elseif (wire.operation == "bind" or wire.operation == "unbind") and origin == source and root == wire.root
+      and type(wire.generation) == "number" and wire.generation > 0 and wire.generation % 1 == 0 then
+    local revision, prior = head(wire.scope)
+    local view = M.replica(wire.scope, origin, root)
+    if view == root then
+      local aborting = wire.operation == "unbind"
+      local generation = prior and prior.generation or 0
+      if wire.generation > generation or (wire.generation == generation and aborting and not prior.aborted) then
+        local state = {replica=true, view=view, generation=wire.generation, aborted=aborting or nil}
+        read(store.update_managed_thread(db, change(wire.scope, revision, state)))
+        status = "accepted"
+      elseif aborting or (wire.generation == generation and not prior.aborted) then status = "accepted" end
+    end
+  elseif wire.operation == "reply" and origin == self then
+    status = receive_reply(wire, source, self, root)
+  end
+  return {message_id=wire.id, status=status}
+end
+
+remuda._butler_managed_threads = M
