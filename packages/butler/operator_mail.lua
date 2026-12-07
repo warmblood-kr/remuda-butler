@@ -327,6 +327,8 @@ local function dispatch(request, from)
     return {message_id = send(from, selected_member(request), text, subject, pending).id}
   elseif request.kind == "reply" then
     local text, id = body(request.text), message_id(request.message_id)
+    local parent = remuda.json.decode(find(from.id, id).envelope)
+    if parent.mail_version == 3 then return remuda._butler_group_mail.reply_to(from, request, parent) end
     local remote = request.node and remuda._butler_peer_outbox.target(request)
     local pending, existing = existing_request(from, request, text, nil, id)
     if remote then
@@ -335,7 +337,6 @@ local function dispatch(request, from)
     end
     if existing then return {message_id = existing} end
     local agent = selected_member(request)
-    local parent = remuda.json.decode(find(from.id, id).envelope)
     if parent.from.id == from.id then
       return {message_id = follow_up(from, agent, id, parent, text, pending)}
     end
