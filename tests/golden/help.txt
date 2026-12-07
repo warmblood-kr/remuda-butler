@@ -18,6 +18,7 @@ Mail:
   remuda butler reply <message-id> <message...> | - | --file PATH
   remuda butler reply --all <message-id> <message...>
   remuda butler reply <message-id> --attach PATH [caption...]
+  remuda butler new-topic ROOT --subject SUBJECT [--request-id ID] <message...> | -
   remuda butler forward <message-id> <member> [note...]
 
 Sessions and teams:

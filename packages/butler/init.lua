@@ -1282,6 +1282,9 @@ an uncertain outcome requires inspection before a new request.
           .. "  remuda butler reply --all <message-id> <message...>\n"
           .. "  remuda butler reply <message-id> --attach PATH [caption...]",
         run = function(_, args, caller) return host._butler_command_run("reply", args, caller) end },
+      { id = "new-topic", order = 75, verb = "new-topic",
+        usage = "  remuda butler new-topic ROOT --subject SUBJECT [--request-id ID] <message...> | -",
+        run = function(_, args, caller) return host._butler_command_run("new-topic", args, caller) end },
       { id = "forward", order = 80, verb = "forward", usage = "  remuda butler forward <message-id> <member> [note...]",
         run = function(_, args, caller) return host._butler_command_run("forward", args, caller) end },
       { id = "approvals", order = 90, verb = "approvals", usage = "  remuda butler approvals",

@@ -308,8 +308,10 @@ local function group_mail_cases()
   remuda.butler.project_home(os.getenv('XDG_DATA_HOME')..'/group-workspace')
   remuda._butler_agent_builders.codex=function() return {'sleep','60'} end
   remuda._butler_launch('codex','group-cc')
-  local a,b=remuda._butler_bus.agents.butler,remuda._butler_bus.agents['group-cc']
-  assert(a.instance_id and b.instance_id,'group fixture needs two exact registrations')
+  remuda._butler_launch('codex','group-outsider')
+  local agents=remuda._butler_bus.agents
+  local a,b,c=agents.butler,agents['group-cc'],agents['group-outsider']
+  assert(a.instance_id and b.instance_id and c.instance_id,'group fixture needs exact registrations')
   local recipients=remuda.json.array({
     {role='to',session=a.session_name,instance_id=a.instance_id},
     {role='cc',session=b.session_name,instance_id=b.instance_id},
@@ -317,13 +319,13 @@ local function group_mail_cases()
   local send={kind='send_many',request_id='group-proof',recipients=recipients,text='Group original',subject='Group test'}
   local root=run(send).message_id
   local direct={kind='send',session=a.session_name,instance_id=a.instance_id,text='Original to one session'}
-  local function reject_other(parent, target)
+  local function reject_other(parent, target, reason)
     local ok,err=pcall(run,{kind='reply',message_id=parent,session=target.session_name,
       instance_id=target.instance_id,text='Follow-up cannot widen the audience'})
-    assert(not ok and tostring(err):find('not sent directly',1,true),tostring(err))
+    assert(not ok and tostring(err):find(reason,1,true),tostring(err))
   end
-  reject_other(run(direct).message_id,b)
-  reject_other(root,a)
+  reject_other(run(direct).message_id,b,'not sent directly')
+  reject_other(root,c,'not a participant')
   assert(run(send).message_id==root,'same group request staged twice')
   assert(#assert(db:query('SELECT body FROM simple_messages WHERE message_id=?',{root}))==1)
   assert(#assert(db:query('SELECT recipient FROM simple_inbox WHERE message_id=?',{root}))==3)
@@ -337,6 +339,33 @@ local function group_mail_cases()
   local page=run({kind='archive',thread_id=root,member_id=b.id})
   assert(page.messages[1].recipients[1].role=='to' and page.messages[1].recipients[2].role=='cc')
   assert(page.messages[2].message_id==reply and page.messages[2].in_reply_to==root)
+  local config=remuda._butler_group_mail_config
+  local actor=a
+  local stand_in=setmetatable({_butler_group_mail_config=setmetatable({
+    operator=setmetatable({member_sender=function()
+      return config.operator.selected_member({session=actor.session_name,instance_id=actor.instance_id})
+    end},{__index=config.operator}),
+  },{__index=config})},{__index=remuda})
+  assert(loadfile(os.getenv('XDG_DATA_HOME')..'/remuda/mods/butler/packages/butler/group_mail.lua','t',
+    setmetatable({remuda=stand_in},{__index=_ENV})))()
+  local new_topic=stand_in._butler_group_mail.cli_new_topic
+  local function reject_topic(handler, id, reason, body)
+    local ok,err=pcall(handler,id,'Follow-up topic',body or 'New subject body','new-topic-proof')
+    assert(not ok and tostring(err):find(reason,1,true),tostring(err))
+  end
+  reject_topic(remuda._butler_group_mail.cli_new_topic,root,'requires a current registered Butler session')
+  actor=c
+  reject_topic(new_topic,root,'not delivered to this mailbox')
+  actor=a
+  reject_topic(new_topic,reply,'original group message ID')
+  local queued=new_topic(root,'Follow-up topic','New subject body','new-topic-proof')
+  assert(new_topic(root,'Follow-up topic','New subject body','new-topic-proof')==queued,'topic retry duplicated')
+  reject_topic(new_topic,root,'different content','Changed body')
+  local topic=assert(queued:match('^queued (%S+)$'))
+  local new=run({kind='open',message_id=topic})
+  assert(new.thread_id==topic and topic~=root and not new.in_reply_to and new.subject=='Follow-up topic')
+  assert(new.from.id==a.id and #new.recipients==2 and mail.is_unread(b.id,topic))
+  assert(not mail.operator_message(c.id,topic),'unrelated session received the topic')
   local forwarded=run({kind='forward',message_id=root,recipients={recipients[2]},text='Handoff'}).message_id
   local opened=run({kind='open',message_id=forwarded})
   assert(opened.thread_id==forwarded and opened.forward_of==root and opened.text=='Handoff\n\nGroup original')
@@ -351,6 +380,77 @@ local function group_mail_cases()
   assert(db:exec('DROP TRIGGER drop_cc_delivery',{}))
   local f=assert(io.open(marker,'wb'));f:write(remuda.json.encode({root=root,cc=b.id,forward=forwarded}));f:close()
 end
+
+local function peer_group_topic_cases()
+  local config=remuda._butler_group_peer_config
+  local home,source,owner_node='SHA256:'..('D'):rep(43),'SHA256:'..('E'):rep(43),'SHA256:'..('F'):rep(43)
+  local agent=remuda._butler_bus.agents.butler
+  local target={node=home,kind='session',id=agent.id,session=agent.session_name,
+    instance_id=agent.instance_id,role='to'}
+  local author={node=source,kind='session',id='01ARZ3NDEKTSV4RRFFQ69G5FAZ',session='butler',
+    instance_id='source-instance',role='to'}
+  local owner={node=owner_node,kind='operator',id='01ARZ3NDEKTSV4RRFFQ69G5FAY',session='operator',role='to'}
+  local stand_in=setmetatable({
+    cluster={nodes=function() return {{fingerprint=home,self=true},{fingerprint=source},{fingerprint=owner_node}} end},
+    _butler_group_peer_config=setmetatable({principal={core_caller=function() return {kind='peer_inbox'} end},
+      notify=function() end},{__index=config}),
+  },{__index=remuda})
+  assert(loadfile(os.getenv('XDG_DATA_HOME')..'/remuda/mods/butler/packages/butler/group_peer.lua','t',
+    setmetatable({remuda=stand_in},{__index=_ENV})))()
+  local group=stand_in._butler_group_peer
+  local receive=group.receive
+  local function wire(from, scope, addresses)
+    local id=mail.new_message_id()
+    return {version=3,kind='send_many',id=id,thread_id=id,group_root=scope,
+      created_at=os.date('!%Y-%m-%dT%H:%M:%SZ'),subject='Topic proof',text='Peer body',
+      from=from,target_node=home,recipients=remuda.json.array(addresses)}
+  end
+  local root=wire(owner,nil,{target,author})
+  assert(receive(root,owner_node).recipients[1].status=='accepted')
+  local function refused(from, scope, other)
+    local topic=wire(from,scope,{target,other})
+    assert(receive(topic,source).recipients[1].status=='rejected')
+    assert(not mail.operator_message(agent.id,topic.id),'unauthorized topic reached the mailbox')
+  end
+  refused(author,mail.new_message_id(),owner)
+  local stale=remuda.json.decode(remuda.json.encode(author))
+  stale.instance_id='retired-source-instance'
+  refused(stale,root.id,owner)
+  local outsider=remuda.json.decode(remuda.json.encode(owner))
+  outsider.id='01ARZ3NDEKTSV4RRFFQ69G5FAX'
+  refused(author,root.id,outsider)
+  local valid=wire(author,root.id,{target,owner})
+  assert(receive(valid,source).recipients[1].status=='accepted')
+  assert(receive(valid,source).recipients[1].recipient_id==agent.id,'replay lost the exact receipt')
+  local stored=remuda.json.decode(assert(mail.operator_message(agent.id,valid.id)).envelope)
+  assert(stored.id==valid.id and not stored.group_root and not stored.in_reply_to,
+    'audience proof leaked into the new topic lineage')
+
+  -- Keep SQLite and the group worker real. Simulate a definitive old Butler
+  -- refusal at one node and a transport failure that should remain retryable.
+  stand_in.cluster._peer_inbox_validate=function() return true end
+  stand_in.cluster._peer_inbox_start=function(node) return node==source and 1 or 2 end
+  stand_in.cluster._peer_inbox_poll=function(handle)
+    if handle==1 then return nil,'runtime error: invalid peer group direction\nstack traceback:' end
+    return nil,'peer inbox timed out; delivery is unconfirmed'
+  end
+  local sender=config.operator.selected_member(target)
+  local recipients={
+    {role='to',address={host='cluster:'..source,kind='session',id=author.id,
+      session=author.session,instance_id=author.instance_id}},
+    {role='to',address={host='cluster:'..owner_node,kind='operator',id=owner.id,session=owner.session}},
+  }
+  local fields={subject='Mixed peer versions',group_root=root.id}
+  group.prepare(sender,recipients,'Queued topic',fields,'send_many')
+  local queued=assert(mail.queue_logical(sender,recipients,'Queued topic',fields))
+  group.tick()
+  group.tick()
+  local outcomes=group.delivery_states(queued.id)
+  assert(outcomes[source][author.session..'\0'..author.instance_id]=='rejected',
+    'old Butler refusal should be durable and separate from delivery')
+  assert(not next(outcomes[owner_node]),'transport uncertainty should remain queued')
+end
+
 local function automatic_inline_cases()
   local config = assert(remuda._butler_inline_mail_config)
   local agent = assert(remuda._butler_bus.agents.butler)
@@ -772,7 +872,10 @@ local function conversation_cases()
   peer_thread_cases()
   peer_outbox_cases()
   group_mail_cases()
-  if phase==1 then operator_history_cases() end
+  if phase==1 then
+    peer_group_topic_cases()
+    operator_history_cases()
+  end
 end
 
 if phase==1 then

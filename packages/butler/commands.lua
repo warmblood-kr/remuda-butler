@@ -55,7 +55,7 @@ local USAGE_SECTIONS = {
       .. " (example: remuda butler --agent codex)\n"
       .. "  --headless    start without entering the Remuda TUI\n"
       .. "  An existing root keeps its kind." },
-  { id = "mail", title = "Mail", verbs = { "send", "send-to-leader", "send-to-user", "inbox", "inbox-ready", "reply", "forward" } },
+  { id = "mail", title = "Mail", verbs = { "send", "send-to-leader", "send-to-user", "inbox", "inbox-ready", "reply", "new-topic", "forward" } },
   { id = "sessions", title = "Sessions and teams",
     verbs = { "sessions", "agents", "launch", "topic", "team", "close", "compact" } },
   { id = "approvals", title = "Approvals", verbs = { "approvals", "approve", "deny", "request-text-approval", "approve-text" } },
@@ -1136,6 +1136,32 @@ command(70, "reply", "  remuda butler reply <message-id> <message...> | -\n"
       if sent then return sent end
     end
     return remuda._butler_reply(identity or OPERATOR, message_id, body)
+  end)
+end)
+local NEW_TOPIC_USAGE = "  remuda butler new-topic ROOT --subject SUBJECT [--request-id ID] <message...> | -"
+local NEW_TOPIC_CLI_SPEC = { name = "remuda butler", verbs = {
+  ["new-topic"] = {
+    about = "Start a new mail thread with the participants of an original group message in your session inbox.",
+    options = {
+      { long = "subject", value = "SUBJECT", required = true, help = "Subject of the new thread" },
+      { long = "request-id", value = "ID", help = "Reuse this ID to retry the same submission" },
+    },
+    args = { { name = "ROOT", help = "Original group message ID" },
+      { name = "BODY", help = "Message words, or - to read stdin", multiple = true } },
+    next = "remuda butler new-topic --help",
+  },
+} }
+command(75, "new-topic", NEW_TOPIC_USAGE, function(args, caller)
+  local report = cli_parser(NEW_TOPIC_CLI_SPEC, args)
+  if report.kind == "help" then return report.text end
+  if not report.ok then return remuda.fail(report.text, report.code) end
+  local words = report.values.BODY
+  if type(words) == "string" then words = { words } end
+  return cli_result(function()
+    if words[1] == "-" and #words ~= 1 then error("stdin message form takes no extra arguments", 0) end
+    local body = words[1] == "-" and stdin_message(caller) or table.concat(words, " ")
+    return remuda._butler_group_mail.cli_new_topic(report.values.ROOT, report.values.subject,
+      body, report.values["request-id"])
   end)
 end)
 local FORWARD_CLI_SPEC = {
