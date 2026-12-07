@@ -295,9 +295,13 @@ function M.send(from, request, parent, specs, activate)
     return {message_id=id, delivery="queued"}
   end
   if not state or state.phase == "blocked" then
+    if state and request.request_id and state.request_id == request.request_id then
+      error("thread participant change requires supported peers", 0)
+    end
     local initial, nodes = seed(root, self)
     if #nodes == 0 then state = initial
     else
+      initial.request_id = request.request_id
       begin_migration(scope, revision, initial, nodes, "probing")
       error("thread participation is being prepared; try again shortly", 0)
     end
@@ -322,8 +326,12 @@ function M.remove(from, request)
     instance_id=request.recipient.instance_id})
   if next_state then
     if not state or state.phase == "blocked" then
+      if state and request.request_id and state.request_id == request.request_id then
+        error("thread participant change requires supported peers", 0)
+      end
       local initial, nodes = seed(root, self)
       if #nodes > 0 then
+        initial.request_id = request.request_id
         begin_migration(scope, revision, initial, nodes, "probing")
         error("thread participation is being prepared; try again shortly", 0)
       end
