@@ -65,6 +65,9 @@ function M.prepare_logical(db)
   checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS peer_group_receipts (
     source TEXT NOT NULL, message_id TEXT NOT NULL, metadata TEXT NOT NULL, ack TEXT NOT NULL,
     PRIMARY KEY (source, message_id), FOREIGN KEY (message_id) REFERENCES simple_messages(message_id))]])
+  checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS managed_threads (
+    scope TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL CHECK (revision > 0),
+    state TEXT NOT NULL CHECK (json_valid(state)))]])
   checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS inline_mail_pending (
     recipient TEXT NOT NULL, message_id TEXT NOT NULL,
     instance_id TEXT NOT NULL CHECK (instance_id <> ''),
@@ -157,6 +160,29 @@ local function transaction(db, work)
   return true
 end
 
+function M.managed_thread(db, scope)
+  local rows, err = db:query('SELECT revision, state FROM managed_threads WHERE scope = ?', {scope})
+  if not rows then return nil, err end
+  return rows[1]
+end
+
+local function save_managed_thread(db, head)
+  local changed
+  if head.previous_revision == 0 then
+    changed = checked(db, 'exec', [[INSERT INTO managed_threads (scope, revision, state)
+      VALUES (?, 1, ?) ON CONFLICT(scope) DO NOTHING]], {head.scope, head.state})
+  else
+    changed = checked(db, 'exec', [[UPDATE managed_threads SET revision = revision + 1, state = ?
+      WHERE scope = ? AND revision = ?]], {head.state, head.scope, head.previous_revision})
+  end
+  if changed ~= 1 then error('managed thread revision changed', 0) end
+end
+
+-- Standalone membership changes use the same compare-and-set as mail commits.
+function M.update_managed_thread(db, head)
+  return transaction(db, function() save_managed_thread(db, head) end)
+end
+
 local function stage_inline_offer(db, recipient, id, instance)
   if instance == nil then return end
   local staged = checked(db, 'exec', [[INSERT INTO inline_mail_pending
@@ -214,6 +240,7 @@ function M.deliver_logical(db, sender, id, envelope, body, deliveries, request, 
       checked(db, 'exec', [[INSERT INTO peer_group_receipts (source, message_id, metadata, ack)
         VALUES (?, ?, ?, ?)]], {receipt.source, id, receipt.metadata, receipt.ack})
     end
+    if group.thread_head then save_managed_thread(db, group.thread_head) end
   end)
 end
 

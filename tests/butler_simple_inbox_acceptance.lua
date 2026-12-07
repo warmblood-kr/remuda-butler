@@ -878,6 +878,54 @@ local function conversation_cases()
   end
 end
 
+local function managed_thread_storage_cases()
+  local store=assert(remuda._butler_simple_inbox.store)
+  local root='01ARZ3NDEKTSV4RRFFQ69G5FAV'
+  local scope='SHA256:originA/'..root
+  local other_scope='SHA256:originB/'..root
+  local initial,expanded,removed='{"members":["a"]}','{"members":["a","b"]}','{"members":["b"]}'
+  local owner='roster-owner'
+  local function expect(scope,revision,state)
+    local row=assert(store.managed_thread(db,scope))
+    assert(row.revision==revision and row.state==state,'wrong durable roster state')
+  end
+  local function head(previous_revision,state)
+    return {scope=scope,previous_revision=previous_revision,state=state}
+  end
+  if phase==1 then
+    local missing,err=store.managed_thread(db,scope)
+    assert(not missing and not err,'a missing roster should not be a query error')
+    assert(store.update_managed_thread(db,head(0,initial)))
+    assert(store.update_managed_thread(db,{scope=other_scope,previous_revision=0,state=initial}))
+    local deliveries={{recipient=owner,read=1,metadata='{}'}}
+    local request={id='roster-send',metadata='initial and invited participants'}
+    assert(store.deliver_logical(db,owner,'roster-sent','{}','first shared message',deliveries,request,
+      {thread_head=head(1,expanded)}))
+    expect(scope,2,expanded)
+    local rejected,why=store.deliver_logical(db,owner,'roster-rolled-back','{}','stale send',deliveries,
+      {id='roster-stale-send',metadata='old revision'},
+      {thread_head=head(1,removed),jobs={{node='SHA256:target',payload='would send'}}})
+    assert(not rejected and why=='managed thread revision changed')
+    assert(not store.operator_message(db,owner,'roster-rolled-back'),'stale roster left sent mail')
+    assert(not store.operator_request(db,owner,'roster-stale-send'),'stale roster left a request receipt')
+    assert(#assert(store.peer_group_outcomes(db,'roster-rolled-back'))==0,'stale roster left a peer send')
+    assert(#assert(db:query('SELECT message_id FROM simple_messages WHERE message_id = ?',
+      {'roster-rolled-back'}))==0,'stale roster left message content')
+  elseif phase==2 then
+    expect(scope,2,expanded)
+    local sent=assert(store.operator_request(db,owner,'roster-send'))
+    assert(sent.message_id=='roster-sent' and sent.body=='first shared message')
+    local rejected,why=store.update_managed_thread(db,head(0,removed))
+    assert(not rejected and why=='managed thread revision changed','creation replay overwrote newer roster')
+    assert(store.update_managed_thread(db,head(2,removed)))
+  elseif phase==3 then
+    expect(scope,3,removed)
+    assert(store.operator_message(db,owner,'roster-sent').body=='first shared message',
+      'removing a member should leave previously sent mail in place')
+  end
+  expect(other_scope,1,initial)
+end
+
 if phase==1 then
   assert(mail.unread('aa')==1,'legacy unread missing before restart')
   local sent,err=mail.queue(sender,recipient,'new before restart')
@@ -925,4 +973,5 @@ elseif phase==3 then
   local legacy_intent=assert(db:query('SELECT message_id FROM read_receipt_intents WHERE recipient=? AND message_id=?',{'6161','B'}))
   assert(#legacy_intent==0,'restart backfilled an already-read message')
 else error('invalid phase') end
+managed_thread_storage_cases()
 return 'phase '..phase..' ok'
