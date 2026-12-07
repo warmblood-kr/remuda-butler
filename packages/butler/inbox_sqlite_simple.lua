@@ -382,6 +382,13 @@ function M.deliver_peer(db, recipient, id, envelope, body, delivery, peer, inlin
   end, inline_instance)
 end
 
+local function thread_view_sql(envelope, id)
+  return ("COALESCE(json_extract(%s, '$.thread_view'), json_extract(%s, '$.references[0]'), %s)")
+    :format(envelope, envelope, id)
+end
+
+local THREAD_VIEW = thread_view_sql('envelope', 'message_id')
+
 function M.operator_page(db, operator, peer, cursor, limit, thread, backward)
   local sql = [[SELECT seq, message_id, envelope, body, is_read FROM readable_inbox
     WHERE recipient = ?]]
@@ -409,7 +416,7 @@ function M.operator_page(db, operator, peer, cursor, limit, thread, backward)
     params[#params + 1], params[#params + 2], params[#params + 3] = peer, peer, peer
   end
   if thread then
-    sql = sql .. [[ AND COALESCE(json_extract(envelope, '$.references[0]'), message_id) = ?]]
+    sql = sql .. ' AND ' .. THREAD_VIEW .. ' = ?'
     params[#params + 1] = thread
   end
   params[#params + 1] = limit
@@ -423,7 +430,7 @@ function M.mark_thread_read(db, operator, thread, through_seq)
     WHERE recipient = ?1 AND is_read = 0 AND seq IN (
       SELECT seq FROM readable_inbox
       WHERE recipient = ?1 AND is_read = 0 AND seq <= ?2
-        AND COALESCE(json_extract(envelope, '$.references[0]'), message_id) = ?3
+        AND ]] .. THREAD_VIEW .. [[ = ?3
     )]], {operator, through_seq, thread})
 end
 
@@ -434,18 +441,21 @@ end
 -- Unread counts include every incoming message in each requested thread.
 function M.operator_topics(db, operator, thread_ids, operator_id)
   return db:query([[WITH requested AS (SELECT value AS thread_id FROM json_each(?1)),
+    messages AS (
+      SELECT seq, message_id, envelope, is_read, ]] .. THREAD_VIEW .. [[ AS thread_id
+      FROM readable_inbox WHERE recipient = ?2 AND json_extract(envelope, '$.receipt_of') IS NULL
+    ),
     replies AS (
-      SELECT json_extract(envelope, '$.references[0]') AS thread_id, count(*) AS reply_count,
-        max(seq) AS last_reply_seq,
+      SELECT thread_id, count(*) AS reply_count, min(seq) AS first_reply_seq, max(seq) AS last_reply_seq,
         sum(CASE WHEN is_read = 0 AND json_extract(envelope, '$.from.kind') IS NOT 'operator'
           AND json_extract(envelope, '$.from.id') IS NOT ?3 THEN 1 ELSE 0 END) AS unread_count
-      FROM readable_inbox
-      WHERE recipient = ?2 AND json_extract(envelope, '$.receipt_of') IS NULL
-        AND json_extract(envelope, '$.references[0]') IN (SELECT thread_id FROM requested)
-        AND message_id <> json_extract(envelope, '$.references[0]')
-      GROUP BY json_extract(envelope, '$.references[0]')
+      FROM messages
+      WHERE thread_id IN (SELECT thread_id FROM requested) AND message_id <> thread_id
+      GROUP BY thread_id
     )
     SELECT requested.thread_id, root.message_id, root.envelope, root.body, root.is_read,
+      first_visible.message_id AS first_visible_id, first_visible.envelope AS first_visible_envelope,
+      first_visible.body AS first_visible_body, first_visible.is_read AS first_visible_read,
       COALESCE(replies.reply_count, 0) AS reply_count,
       COALESCE(replies.unread_count, 0) + CASE
         WHEN root.is_read = 0 AND json_extract(root.envelope, '$.receipt_of') IS NULL
@@ -454,9 +464,19 @@ function M.operator_topics(db, operator, thread_ids, operator_id)
       json_extract(last_reply.envelope, '$.created_at') AS last_reply_at
     FROM requested
     LEFT JOIN readable_inbox AS root ON root.recipient = ?2 AND root.message_id = requested.thread_id
+      AND ]] .. thread_view_sql('root.envelope', 'root.message_id') .. [[ = requested.thread_id
     LEFT JOIN replies ON replies.thread_id = requested.thread_id
+    LEFT JOIN readable_inbox AS first_visible
+      ON first_visible.recipient = ?2 AND first_visible.seq = replies.first_reply_seq
+        AND root.message_id IS NULL AND instr(requested.thread_id, '/') > 0
     LEFT JOIN readable_inbox AS last_reply
       ON last_reply.recipient = ?2 AND last_reply.seq = replies.last_reply_seq]], {thread_ids, operator, operator_id})
+end
+
+function M.logical_message(db, id)
+  local rows, err = db:query('SELECT message_id, envelope, body FROM simple_messages WHERE message_id = ?', {id})
+  if not rows then return nil, err end
+  return rows[1]
 end
 
 function M.operator_message(db, operator, id)

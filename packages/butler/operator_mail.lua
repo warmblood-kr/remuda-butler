@@ -39,6 +39,15 @@ local function message_id(value)
   return value
 end
 
+local function thread_query_id(value)
+  if value == nil or config.identity.is_ulid(value) then return value end
+  if type(value) == "string" and #value == 77 then
+    local origin, root = value:match("^SHA256:([A-Za-z0-9+/]+)/([A-Z0-9]+)$")
+    if origin and #origin == 43 and config.identity.is_ulid(root) and root:match("^[0-7]") then return value end
+  end
+  error("expected a Butler thread ID", 0)
+end
+
 local function selection(request)
   if type(request.session) ~= "string" or request.session == ""
       or type(request.instance_id) ~= "string" or request.instance_id == "" then
@@ -141,7 +150,7 @@ local function projection(row, owner)
       end
     end
   end
-  return {message_id = row.message_id, thread_id = (message.references or {})[1] or row.message_id,
+  return {message_id = row.message_id, thread_id = message.thread_view or (message.references or {})[1] or row.message_id,
     in_reply_to = message.in_reply_to, receipt_of = message.receipt_of,
     from = pin_local_reply_sender(message.from),
     to = message.to[1], subject = message.subject, created_at = message.created_at,
@@ -238,6 +247,8 @@ local function topic_map(owner_id, messages)
     topics[row.thread_id] = {
       thread_id = row.thread_id,
       root = row.message_id and projection(row) or nil,
+      first_visible = row.first_visible_id and projection({message_id=row.first_visible_id,
+        envelope=row.first_visible_envelope, body=row.first_visible_body, is_read=row.first_visible_read}) or nil,
       reply_count = row.reply_count,
       unread_count = row.unread_count,
       last_reply_at = row.last_reply_at,
@@ -275,7 +286,7 @@ local function history(from, request)
   if request.session ~= nil or request.instance_id ~= nil or request.node ~= nil then
     target = selected_target(request)
   end
-  local thread = request.thread_id ~= nil and message_id(request.thread_id) or nil
+  local thread = thread_query_id(request.thread_id)
   local backward = after == nil
   local rows = fetch_rows(from, target, before or after, thread, backward)
   local count = math.min(#rows, PAGE_SIZE)
@@ -309,7 +320,7 @@ local function dispatch(request, from)
     return page(from, selected_target(request), request)
   elseif request.kind == "archive" then
     local member = request.member_id ~= nil and message_id(request.member_id) or nil
-    local thread = request.thread_id ~= nil and message_id(request.thread_id) or nil
+    local thread = thread_query_id(request.thread_id)
     return page(from, member, request, thread)
   elseif request.kind == "history" then
     return history(from, request)

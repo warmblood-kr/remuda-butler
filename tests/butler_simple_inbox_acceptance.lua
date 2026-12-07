@@ -967,6 +967,54 @@ local function thread_command_storage_cases()
   end
 end
 
+local function thread_view_cases()
+  local run=assert(remuda._butler_operator_mail)
+  local store=assert(remuda._butler_simple_inbox.store)
+  local operator=remuda._butler_operator_inbox.configured_owner()
+  local owner=(operator.id:gsub('.',function(byte) return string.format('%02x',byte:byte()) end))
+  local root=mail.new_message_id()
+  local scope_a='SHA256:'..('A/'):rep(21)..'//'..root
+  local scope_b='SHA256:'..('B'):rep(43)..'/'..root
+  local function save(id,text,view,reply,mailbox)
+    local envelope={id=id,mail_version=3,thread_view=view,from=sender,subject='View scope',
+      to=remuda.json.array({operator}),cc=remuda.json.array({}),created_at='2026-12-07T01:23:45Z'}
+    if reply then
+      envelope.in_reply_to=root
+      envelope.references=remuda.json.array({root})
+    end
+    assert(store.deliver_logical(db,owner,id,remuda.json.encode(envelope),text,
+      {{recipient=mailbox or owner,read=0,metadata='{}'}},nil,{}))
+    return id
+  end
+  save(root,'actual legacy root')
+  local legacy=save(mail.new_message_id(),'existing legacy reply',nil,true)
+  local continued=save(mail.new_message_id(),'verified legacy view',root,true)
+  local hidden=save(mail.new_message_id(),'other mailbox secret',scope_a,true,'unrelated-mailbox')
+  local first=save(mail.new_message_id(),'first visible reply',scope_a,true)
+  local later=save(mail.new_message_id(),'later visible reply',scope_a,true)
+  local foreign=save(mail.new_message_id(),'reply from a distinct scope',scope_b,true)
+  assert(store.logical_message(db,hidden).body=='other mailbox secret','authority did not read immutable mail')
+  assert(not store.operator_message(db,owner,hidden),'other mailbox fixture leaked before projection')
+  local topics={}
+  for _,topic in ipairs(run({kind='history'}).topics) do topics[topic.thread_id]=topic end
+  assert(topics[root].root.text=='actual legacy root' and topics[root].reply_count==2)
+  assert(topics[scope_a].root==nil and topics[scope_a].first_visible.message_id==first
+    and topics[scope_a].reply_count==2 and topics[scope_a].unread_count==2)
+  assert(topics[scope_b].root==nil and topics[scope_b].first_visible.message_id==foreign
+    and topics[scope_b].reply_count==1 and topics[scope_b].unread_count==1)
+  local archive=run({kind='archive',thread_id=root}).messages
+  assert(#archive==3 and archive[1].message_id==root and archive[2].message_id==legacy
+    and archive[3].message_id==continued,'existing history did not keep the verified legacy view')
+  local opened=run({kind='history',thread_id=scope_a})
+  assert(#opened.messages==2 and opened.messages[1].message_id==first and opened.messages[2].message_id==later
+    and opened.messages[2].thread_id==scope_a and opened.thread_unread_count==0)
+  assert(store.operator_message(db,owner,foreign).is_read==0,'opening one scope marked another read')
+  assert(store.operator_message(db,'unrelated-mailbox',hidden).is_read==0,'thread read touched another mailbox')
+  assert(store.operator_message(db,owner,root).is_read==0,'thread read changed the legacy view')
+  assert(not pcall(run,{kind='open',message_id=scope_a}),'thread identity must not be accepted as a message ID')
+  assert(not pcall(run,{kind='history',thread_id='SHA256:malformed/'..root}),'malformed thread identity went through')
+end
+
 if phase==1 then
   assert(mail.unread('aa')==1,'legacy unread missing before restart')
   local sent,err=mail.queue(sender,recipient,'new before restart')
@@ -1016,4 +1064,5 @@ elseif phase==3 then
 else error('invalid phase') end
 managed_thread_storage_cases()
 thread_command_storage_cases()
+if phase==1 then thread_view_cases() end
 return 'phase '..phase..' ok'
