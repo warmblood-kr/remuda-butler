@@ -485,11 +485,10 @@ function M.mark_thread_read(db, operator, thread, through_seq)
     )]], {operator, through_seq, thread})
 end
 
--- Thread IDs come only from the already-authorized page. Roots and replies
--- use the same operator mailbox as the unscoped thread view, so a session
--- added as a participant can show earlier mail that this operator can read.
+-- Thread IDs come only from the already-authorized page. A managed thread
+-- whose root is absent starts at the first message visible in this mailbox.
+-- That starter is not a reply, but still contributes to the unread count.
 -- The last reply follows mailbox order, including replies from skewed clocks.
--- Unread counts include every incoming message in each requested thread.
 function M.operator_topics(db, operator, thread_ids, operator_id)
   return db:query([[WITH requested AS (SELECT value AS thread_id FROM json_each(?1)),
     messages AS (
@@ -507,7 +506,8 @@ function M.operator_topics(db, operator, thread_ids, operator_id)
     SELECT requested.thread_id, root.message_id, root.envelope, root.body, root.is_read,
       first_visible.message_id AS first_visible_id, first_visible.envelope AS first_visible_envelope,
       first_visible.body AS first_visible_body, first_visible.is_read AS first_visible_read,
-      COALESCE(replies.reply_count, 0) AS reply_count,
+      COALESCE(replies.reply_count, 0) - CASE
+        WHEN first_visible.message_id IS NOT NULL THEN 1 ELSE 0 END AS reply_count,
       COALESCE(replies.unread_count, 0) + CASE
         WHEN root.is_read = 0 AND json_extract(root.envelope, '$.receipt_of') IS NULL
           AND json_extract(root.envelope, '$.from.kind') IS NOT 'operator'
@@ -519,7 +519,7 @@ function M.operator_topics(db, operator, thread_ids, operator_id)
     LEFT JOIN replies ON replies.thread_id = requested.thread_id
     LEFT JOIN readable_inbox AS first_visible
       ON first_visible.recipient = ?2 AND first_visible.seq = replies.first_reply_seq
-        AND root.message_id IS NULL AND instr(requested.thread_id, '/') > 0
+        AND root.message_id IS NULL AND json_extract(first_visible.envelope, '$.thread_scope') IS NOT NULL
     LEFT JOIN readable_inbox AS last_reply
       ON last_reply.recipient = ?2 AND last_reply.seq = replies.last_reply_seq]], {thread_ids, operator, operator_id})
 end

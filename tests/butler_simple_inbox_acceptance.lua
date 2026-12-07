@@ -975,8 +975,8 @@ local function thread_view_cases()
   local root=mail.new_message_id()
   local scope_a='SHA256:'..('A/'):rep(21)..'//'..root
   local scope_b='SHA256:'..('B'):rep(43)..'/'..root
-  local function save(id,text,view,reply,mailbox)
-    local envelope={id=id,mail_version=3,thread_view=view,from=sender,subject='View scope',
+  local function save(id,text,view,reply,mailbox,scope)
+    local envelope={id=id,mail_version=3,thread_view=view,thread_scope=scope,from=sender,subject='View scope',
       to=remuda.json.array({operator}),cc=remuda.json.array({}),created_at='2026-12-07T01:23:45Z'}
     if reply then
       envelope.in_reply_to=root
@@ -988,20 +988,30 @@ local function thread_view_cases()
   end
   save(root,'actual legacy root')
   local legacy=save(mail.new_message_id(),'existing legacy reply',nil,true)
-  local continued=save(mail.new_message_id(),'verified legacy view',root,true)
-  local hidden=save(mail.new_message_id(),'other mailbox secret',scope_a,true,'unrelated-mailbox')
-  local first=save(mail.new_message_id(),'first visible reply',scope_a,true)
-  local later=save(mail.new_message_id(),'later visible reply',scope_a,true)
-  local foreign=save(mail.new_message_id(),'reply from a distinct scope',scope_b,true)
+  local continued=save(mail.new_message_id(),'verified legacy view',root,true,nil,scope_a)
+  local hidden=save(mail.new_message_id(),'other mailbox secret',scope_a,true,'unrelated-mailbox',scope_a)
+  local first=save(mail.new_message_id(),'first visible reply',scope_a,true,nil,scope_a)
+  local later=save(mail.new_message_id(),'later visible reply',scope_a,true,nil,scope_a)
+  local foreign=save(mail.new_message_id(),'reply from a distinct scope',scope_b,true,nil,scope_b)
+  local newcomer='newcomer-mailbox'
+  local joined=save(mail.new_message_id(),'first shared with newcomer',root,true,newcomer,scope_a)
+  local following=save(mail.new_message_id(),'later reply to newcomer',root,true,newcomer,scope_a)
+  local visible=assert(store.operator_topics(db,newcomer,remuda.json.encode({root}),newcomer))[1]
+  assert(visible.message_id==nil and visible.first_visible_id==joined
+    and visible.first_visible_body=='first shared with newcomer','same-node newcomer needs a mailbox-visible starter')
+  assert(visible.reply_count==1 and visible.unread_count==2,'visible starter is unread but not a reply')
+  local history=assert(store.operator_page(db,newcomer,nil,nil,10,root,true))
+  assert(#history==2 and history[1].message_id==following and history[2].message_id==joined,
+    'same-node newcomer history must not include pre-admission messages')
   assert(store.logical_message(db,hidden).body=='other mailbox secret','authority did not read immutable mail')
   assert(not store.operator_message(db,owner,hidden),'other mailbox fixture leaked before projection')
   local topics={}
   for _,topic in ipairs(run({kind='history'}).topics) do topics[topic.thread_id]=topic end
   assert(topics[root].root.text=='actual legacy root' and topics[root].reply_count==2)
   assert(topics[scope_a].root==nil and topics[scope_a].first_visible.message_id==first
-    and topics[scope_a].reply_count==2 and topics[scope_a].unread_count==2)
+    and topics[scope_a].reply_count==1 and topics[scope_a].unread_count==2)
   assert(topics[scope_b].root==nil and topics[scope_b].first_visible.message_id==foreign
-    and topics[scope_b].reply_count==1 and topics[scope_b].unread_count==1)
+    and topics[scope_b].reply_count==0 and topics[scope_b].unread_count==1)
   local archive=run({kind='archive',thread_id=root}).messages
   assert(#archive==3 and archive[1].message_id==root and archive[2].message_id==legacy
     and archive[3].message_id==continued,'existing history did not keep the verified legacy view')
