@@ -1023,9 +1023,15 @@ local function notify_queued(message, alias, what)
   return "queued " .. message.id .. " for " .. alias .. "; notice deferred"
     .. (notice and notice.error and (": " .. tostring(notice.error)) or " until its pane is free")
 end
+local function deliver_reply(message)
+  if message.to.kind == "operator" then
+    remuda._butler_operator_inbox.pin_local_reply_sender(message.from)
+  end
+  return deliver_message(message)
+end
 function remuda._butler_reply(from, message_id, text)
   local sender = sender_address(from)
-  local message, err, recipient = mail.reply(sender, message_id, text, from == OPERATOR, deliver_message,
+  local message, err, recipient = mail.reply(sender, message_id, text, from == OPERATOR, deliver_reply,
     remuda._butler_peer_outbox.reply)
   if not message then error(err, 0) end
   if message.matrix_reply then return "queued Matrix reply " .. message.id .. " for " .. message.source_mail_id end
