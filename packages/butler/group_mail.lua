@@ -35,6 +35,11 @@ local function held_message(sender, id)
   return remuda.json.decode(row.envelope), row.body
 end
 
+function M.is_root(message, id)
+  return message and message.mail_version == 3 and message.id == id and not message.receipt_of
+    and not message.in_reply_to and #(message.references or {}) == 0
+end
+
 local function request_record(sender, key, fields, text)
   if key == nil then return end
   if type(key) ~= "string" or #key > 128 or not key:match("^[A-Za-z0-9_-]+$") then
@@ -111,20 +116,26 @@ local function stage_reply(sender, original, recipients, text, record)
     in_reply_to=original.id, references=references}, record, "reply_all")
 end
 
+local function prior_recipients(original, sender)
+  local recipients, seen, includes_sender = {}, {}, false
+  local function include(address, role)
+    local resolved = resolve_prior(address)
+    if resolved.host == "local" and resolved.id == sender.id then includes_sender = true end
+    add(resolved, role, sender, recipients, seen)
+  end
+  include(original.from, "to")
+  for _, recipient in ipairs(original.to) do include(recipient, "to") end
+  for _, recipient in ipairs(original.cc) do include(recipient, "cc") end
+  return recipients, includes_sender
+end
+
 local function reply_all(sender, request)
   local original = held_message(sender, request.message_id)
   if original.mail_version ~= 3 then error("reply-all needs a group message", 0) end
   local text = text_body(request.text)
   local record, existing = request_record(sender, request.request_id, {3, "reply_all", original.id}, text)
   if existing then return {message_id=existing} end
-  local recipients, seen = {}, {}
-  local function include(address, role)
-    add(resolve_prior(address), role, sender, recipients, seen)
-  end
-  include(original.from, "to")
-  for _, recipient in ipairs(original.to) do include(recipient, "to") end
-  for _, recipient in ipairs(original.cc) do include(recipient, "cc") end
-  return stage_reply(sender, original, recipients, text, record)
+  return stage_reply(sender, original, prior_recipients(original, sender), text, record)
 end
 
 function M.reply_to(sender, request, original)
@@ -188,6 +199,19 @@ end
 
 function M.cli_reply_all(id, text)
   return "queued " .. reply_all(operator.member_sender(), {message_id=id, text=text}).message_id
+end
+
+function M.cli_new_topic(id, subject, text, request_id)
+  local sender = operator.member_sender()
+  local original = held_message(sender, id)
+  if not M.is_root(original, id) then error("new-topic needs the original group message ID", 0) end
+  subject, text = subject_text(subject), text_body(text)
+  local record, existing = request_record(sender, request_id, {3, "new_topic", id, subject}, text)
+  if existing then return "queued " .. existing end
+  local recipients, includes_sender = prior_recipients(original, sender)
+  if not includes_sender then error("this session is not a participant in the original group", 0) end
+  local result = stage(sender, recipients, text, {subject=subject, group_root=id}, record, "send_many")
+  return "queued " .. result.message_id
 end
 
 remuda._butler_group_mail = M

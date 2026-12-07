@@ -57,6 +57,11 @@ To start a new conversation with the local user, a registered session can use
 `remuda butler send-to-user --subject TEXT MESSAGE`.
 In a local group conversation, `remuda butler reply --all MESSAGE_ID MESSAGE`
 addresses the sender and the To and CC participants, excluding the caller.
+A registered session can start a separate discussion with the same recipients
+using `remuda butler new-topic ROOT --subject 'Next subject' 'Message'`. Use the
+original group message ID from your inbox. The command prints a queued message
+ID. Reuse `--request-id ID` to retry the same submission without duplicating it.
+Remote recipient nodes need a Butler version that supports `new-topic`.
 The daemon determines the caller. The configured value identifies where mail
 is stored and can be omitted to keep the existing operator behavior.
 
