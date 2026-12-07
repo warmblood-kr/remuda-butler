@@ -68,6 +68,15 @@ function M.prepare_logical(db)
   checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS managed_threads (
     scope TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL CHECK (revision > 0),
     state TEXT NOT NULL CHECK (json_valid(state)))]])
+  checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS peer_thread_command_outbox (
+    id TEXT PRIMARY KEY NOT NULL, node TEXT NOT NULL, payload TEXT NOT NULL,
+    status TEXT CHECK (status IN ('accepted', 'rejected')),
+    next_attempt INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0)]])
+  checked(db, 'exec', [[CREATE INDEX IF NOT EXISTS peer_thread_command_due
+    ON peer_thread_command_outbox (next_attempt) WHERE status IS NULL]])
+  checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS peer_thread_command_receipts (
+    source TEXT NOT NULL, message_id TEXT NOT NULL, metadata TEXT NOT NULL,
+    PRIMARY KEY (source, message_id), FOREIGN KEY (message_id) REFERENCES simple_messages(message_id))]])
   checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS inline_mail_pending (
     recipient TEXT NOT NULL, message_id TEXT NOT NULL,
     instance_id TEXT NOT NULL CHECK (instance_id <> ''),
@@ -240,8 +249,39 @@ function M.deliver_logical(db, sender, id, envelope, body, deliveries, request, 
       checked(db, 'exec', [[INSERT INTO peer_group_receipts (source, message_id, metadata, ack)
         VALUES (?, ?, ?, ?)]], {receipt.source, id, receipt.metadata, receipt.ack})
     end
+    if group.thread_command_receipt then
+      local receipt = group.thread_command_receipt
+      checked(db, 'exec', [[INSERT INTO peer_thread_command_receipts (source, message_id, metadata)
+        VALUES (?, ?, ?)]], {receipt.source, id, receipt.metadata})
+    end
     if group.thread_head then save_managed_thread(db, group.thread_head) end
   end)
+end
+
+-- A command remains invisible to the mailbox until its authority commits mail.
+function M.enqueue_thread_command(db, id, node, payload)
+  return db:exec('INSERT INTO peer_thread_command_outbox (id, node, payload) VALUES (?, ?, ?)', {id, node, payload})
+end
+
+function M.due_thread_commands(db, now, limit)
+  return db:query([[SELECT id, node, payload, attempts FROM peer_thread_command_outbox
+    WHERE status IS NULL AND next_attempt <= ? ORDER BY next_attempt, rowid LIMIT ?]], {now, limit})
+end
+
+function M.finish_thread_command(db, id, status, next_attempt)
+  if status ~= nil then
+    return db:exec([[UPDATE peer_thread_command_outbox SET status = ?, payload = ''
+      WHERE id = ? AND status IS NULL]], {status, id})
+  end
+  return db:exec([[UPDATE peer_thread_command_outbox SET next_attempt = ?, attempts = attempts + 1
+    WHERE id = ? AND status IS NULL]], {next_attempt, id})
+end
+
+function M.thread_command_receipt(db, source, id)
+  local rows, err = db:query([[SELECT r.metadata, m.body FROM peer_thread_command_receipts r
+    JOIN simple_messages m ON r.message_id = m.message_id WHERE r.source = ? AND r.message_id = ?]], {source, id})
+  if not rows then return nil, err end
+  return rows[1]
 end
 
 function M.peer_group_receipt(db, source, id)

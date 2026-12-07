@@ -926,6 +926,47 @@ local function managed_thread_storage_cases()
   expect(other_scope,1,initial)
 end
 
+local function thread_command_storage_cases()
+  local store=assert(remuda._butler_simple_inbox.store)
+  local owner,source='command-owner','SHA256:command-source'
+  local command,refused='01ARZ3NDEKTSV4RRFFQ69G5FAX','01ARZ3NDEKTSV4RRFFQ69G5FAY'
+  -- Keep the synthetic commands beyond the delivery worker's clock.
+  local retry_at=4000000000
+  if phase==1 then
+    assert(store.enqueue_thread_command(db,command,source,'immutable command JSON')==1)
+    assert(store.enqueue_thread_command(db,refused,source,'unsupported command JSON')==1)
+    assert(store.finish_thread_command(db,command,nil,retry_at)==1)
+    assert(store.finish_thread_command(db,refused,nil,retry_at)==1)
+    assert(not store.operator_message(db,owner,command),'staging must not create a sent copy')
+    assert(#assert(store.due_thread_commands(db,retry_at-1,10))==0)
+    local deliveries={{recipient=owner,read=1,metadata='{}'}}
+    local options={thread_command_receipt={source=source,metadata='authenticated intent'},
+      thread_head={scope='missing-head',previous_revision=2,state='{}'}}
+    local wrote,err=store.deliver_logical(db,owner,command,'{}','reply body',deliveries,nil,options)
+    assert(not wrote and err=='managed thread revision changed')
+    assert(not store.thread_command_receipt(db,source,command),'a failed commit left a command receipt')
+    options.thread_head=nil
+    assert(store.deliver_logical(db,owner,command,'{}','reply body',deliveries,nil,options))
+    assert(not store.deliver_logical(db,owner,command,'{}','changed body',deliveries,nil,options))
+  elseif phase==2 then
+    local due=assert(store.due_thread_commands(db,retry_at,1))
+    assert(#due==1 and due[1].id==command and due[1].node==source and due[1].attempts==1
+      and due[1].payload=='immutable command JSON','restart must preserve the exact outstanding command')
+    local receipt=assert(store.thread_command_receipt(db,source,command))
+    assert(receipt.metadata=='authenticated intent' and receipt.body=='reply body')
+    assert(not store.thread_command_receipt(db,'wrong-source',command),'receipt must bind the source')
+    assert(store.finish_thread_command(db,command,'accepted')==1)
+    assert(store.finish_thread_command(db,refused,'rejected')==1)
+    assert(store.finish_thread_command(db,command,nil,retry_at)==0,'a retry reopened a terminal command')
+  elseif phase==3 then
+    assert(#assert(store.due_thread_commands(db,retry_at,10))==0)
+    local rows=assert(db:query([[SELECT status,payload FROM peer_thread_command_outbox
+      WHERE id IN (?,?) ORDER BY id]],{command,refused}))
+    assert(#rows==2 and rows[1].status=='accepted' and rows[2].status=='rejected'
+      and rows[1].payload=='' and rows[2].payload=='','terminal results and payload settlement must survive restart')
+  end
+end
+
 if phase==1 then
   assert(mail.unread('aa')==1,'legacy unread missing before restart')
   local sent,err=mail.queue(sender,recipient,'new before restart')
@@ -974,4 +1015,5 @@ elseif phase==3 then
   assert(#legacy_intent==0,'restart backfilled an already-read message')
 else error('invalid phase') end
 managed_thread_storage_cases()
+thread_command_storage_cases()
 return 'phase '..phase..' ok'
