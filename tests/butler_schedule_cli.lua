@@ -321,4 +321,32 @@ do
   eq("nothing was written", writes, before)
 end
 
+-- The workspace hook shows the same store and accepts a repeated submit
+-- acknowledgement without modifying the stored occurrence or retrying delivery.
+do
+  local old_path = remuda._butler_schedule_env.path
+  local workspace_path = os.tmpname()
+  os.remove(workspace_path)
+  remuda._butler_schedule_env.path = workspace_path
+  local workspace = assert(remuda._butler_workspace_schedule)
+  eq("workspace starts empty", #workspace({kind = "list"}).entries, 0)
+  local input = {kind = "create", creation_id = string.rep("a", 32), name = "workspace-check",
+    target = "dev-1", spec = "7 * * * *", text = "Check the queue", once = true}
+  local result = workspace(input)
+  eq("workspace reports the node limit", result.limit, schedule.MAX_SCHEDULES)
+  eq("workspace lists the target", result.entries[1].target, "dev-1")
+  eq("new one-shot is pending", result.entries[1].completed, false)
+  ok("workspace entry is visible from CLI", cli.cli(words("list")):find("workspace-check", 1, true))
+  local saved = writes
+  eq("replaying the same creation lists one entry", #workspace(input).entries, 1)
+  eq("retry does not rewrite the schedule", writes, saved)
+  input.text = "Different message"
+  ok("changed payload does not match successful replay", not pcall(workspace, input))
+  input.name, input.target = "wrong-recipient", "not-live"
+  ok("workspace cannot create for a missing target", not pcall(workspace, input))
+  eq("rejected requests do not write", writes, saved)
+  os.remove(workspace_path)
+  remuda._butler_schedule_env.path = old_path
+end
+
 print(("butler_schedule_cli: %d cases passed"):format(count))

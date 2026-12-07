@@ -46,7 +46,7 @@ local RUNTIME_HELPERS = {
   "_butler_notify_policy", "_butler_composer_decision", "_butler_approved_text_policy",
   "_butler_task_retry_policy", "_butler_human_active", "_butler_prompt_is_empty",
   "_butler_notice_after", "_butler_notice_clock", "_butler_notice_human_idle",
-  "_butler_schedule_env", "_butler_telemetry_for", "_butler_agent_startup",
+  "_butler_schedule_env", "_butler_workspace_schedule", "_butler_telemetry_for", "_butler_agent_startup",
   "_butler_operator_mail", "_butler_paired_inbox", "_butler_operator_inbox", "_butler_peer_inbox",
   "_butler_peer_outbox", "_butler_group_mail", "_butler_group_peer", "_butler_inline_mail",
   "_butler_inline_mail_config",
