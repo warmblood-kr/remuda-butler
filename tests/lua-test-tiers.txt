@@ -85,6 +85,7 @@ deep tests/butler_status_hook.lua
 deep tests/butler_status_switch.lua
 deep tests/butler_system.lua
 deep tests/butler_teach_auto_mode_modal.lua
+fast tests/butler_thread_membership.lua
 deep tests/butler_trust_dialog.lua
 deep tests/butler_typed_lines.lua
 deep tests/butler_typed_lines_accept.lua

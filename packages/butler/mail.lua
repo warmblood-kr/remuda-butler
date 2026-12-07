@@ -1121,19 +1121,24 @@ local function queue_logical(from, recipients, text, fields, request)
     delivered_to[#delivered_to + 1] = {recipient=file_component(recipient), read=read,
       metadata=remuda.json.encode({message_id=id, role=role}), inline_instance=offer}
   end
-  if not fields.receipt then add_delivery(from.id, "sent", 1) end
+  local local_sent = not fields.receipt and not fields.thread_command_receipt
+  if local_sent then add_delivery(from.id, "sent", 1) end
   for _, recipient in ipairs(recipients) do
-    local list = recipient.role == "cc" and cc or to
-    list[#list + 1] = address(recipient.address)
+    if not recipient.copy then
+      local list = recipient.role == "cc" and cc or to
+      list[#list + 1] = address(recipient.address)
+    end
     if recipient.deliver ~= false then
       local target = recipient.mailbox_id or recipient.address.id
       load_inbox(target)
-      add_delivery(target, recipient.role, 0, inline_instance(from, recipient.address))
+      if recipient.copy then add_delivery(target, "sent", 1)
+      else add_delivery(target, recipient.role, 0, inline_instance(from, recipient.address)) end
     end
   end
   local envelope = {id=id, mail_version=3, from=address(from), to=to, cc=cc, subject=fields.subject,
     created_at=fields.created_at or os.date("!%Y-%m-%dT%H:%M:%SZ"), in_reply_to=fields.in_reply_to,
-    references=fields.references, forward_of=fields.forward_of, content_type=object.content_type,
+    references=fields.references, forward_of=fields.forward_of, thread_scope=fields.thread_scope,
+    thread_view=fields.thread_view, content_type=object.content_type,
     body={object_id=object.id, bytes=object.bytes, content_type=object.content_type}}
   local json = remuda.json.encode(envelope)
   local prepared, err = prepare_storage()
@@ -1145,12 +1150,14 @@ local function queue_logical(from, recipients, text, fields, request)
     id, json, text, delivered_to, request, fields)
   if not wrote then return nil, why end
   bus.messages[id], bus.objects[object.id] = envelope, object
-  if not fields.receipt then mark_delivered(from.id, id) end
+  if local_sent then mark_delivered(from.id, id) end
   for _, recipient in ipairs(recipients) do
     if recipient.deliver ~= false then
       local target = recipient.mailbox_id or recipient.address.id
-      local unread = mailbox(target)
-      unread[#unread + 1] = id
+      if not recipient.copy then
+        local unread = mailbox(target)
+        unread[#unread + 1] = id
+      end
       mark_delivered(target, id)
     end
   end

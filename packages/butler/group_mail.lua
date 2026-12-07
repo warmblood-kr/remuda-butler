@@ -106,14 +106,18 @@ local function stage(sender, recipients, text, fields, record, kind)
   return {message_id=result.id}
 end
 
-local function stage_reply(sender, original, recipients, text, record)
+local function reply_references(original)
   local references = remuda.json.array({})
   for _, parent in ipairs(original.references or {}) do references[#references + 1] = parent end
   references[#references + 1] = original.id
+  return references
+end
+
+local function stage_reply(sender, original, recipients, text, record)
   -- Version 3 authenticates a group reply against its parent. Its recipient
   -- list can be the full audience or a single participant.
   return stage(sender, recipients, text, {subject=thread_subject("Re: ", original.subject),
-    in_reply_to=original.id, references=references}, record, "reply_all")
+    in_reply_to=original.id, references=reply_references(original)}, record, "reply_all")
 end
 
 local function prior_recipients(original, sender)
@@ -132,6 +136,11 @@ end
 local function reply_all(sender, request)
   local original = held_message(sender, request.message_id)
   if original.mail_version ~= 3 then error("reply-all needs a group message", 0) end
+  local managed = remuda._butler_managed_threads
+  if managed then
+    local sent = managed.send(sender, request, original)
+    if sent then return sent end
+  end
   local text = text_body(request.text)
   local record, existing = request_record(sender, request.request_id, {3, "reply_all", original.id}, text)
   if existing then return {message_id=existing} end
@@ -139,6 +148,12 @@ local function reply_all(sender, request)
 end
 
 function M.reply_to(sender, request, original)
+  local managed = remuda._butler_managed_threads
+  if managed then
+    local sent = managed.send(sender, request, original, {{role="to", session=request.session,
+      instance_id=request.instance_id, node=request.node}})
+    if sent then return sent end
+  end
   local text = text_body(request.text)
   local record, existing = request_record(sender, request.request_id,
     {3, "reply", original.id, request.session, request.instance_id, request.node}, text)
@@ -192,6 +207,14 @@ function M.run(sender, request)
   end
   local owner = operator.configured_owner()
   if sender.id ~= owner.id then error("group mail requires an operator inbox", 0) end
+  local managed = remuda._butler_managed_threads
+  if request.kind == "thread_roster" or request.kind == "thread_send" or request.kind == "thread_remove" then
+    if not managed then error("Butler managed threads are unavailable", 0) end
+    if request.kind == "thread_roster" then return managed.roster(owner, request.message_id) end
+    if request.kind == "thread_remove" then return managed.remove(owner, request) end
+    local original = held_message(owner, request.message_id)
+    return managed.send(owner, request, original, request.recipients, true)
+  end
   if request.kind == "reply_all" then return reply_all(owner, request) end
   if request.kind == "send_many" or request.kind == "forward" then return compose(owner, request) end
   error("unknown operator mail request", 0)
@@ -215,3 +238,5 @@ function M.cli_new_topic(id, subject, text, request_id)
 end
 
 remuda._butler_group_mail = M
+M.pinned_recipients, M.request_record, M.stage = pinned_recipients, request_record, stage
+M.reply_references, M.thread_subject, M.text_body = reply_references, thread_subject, text_body
