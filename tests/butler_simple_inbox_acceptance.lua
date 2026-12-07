@@ -880,6 +880,7 @@ end
 
 local function managed_thread_storage_cases()
   local store=assert(remuda._butler_simple_inbox.store)
+  assert(store.prepare_operator_requests(db))
   local root='01ARZ3NDEKTSV4RRFFQ69G5FAV'
   local scope='SHA256:originA/'..root
   local other_scope='SHA256:originB/'..root
