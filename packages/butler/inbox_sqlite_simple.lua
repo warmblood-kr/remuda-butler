@@ -77,6 +77,10 @@ function M.prepare_logical(db)
     next_attempt INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0)]])
   checked(db, 'exec', [[CREATE INDEX IF NOT EXISTS peer_thread_command_due
     ON peer_thread_command_outbox (next_attempt) WHERE status IS NULL]])
+  checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS peer_thread_command_requests (
+    actor TEXT NOT NULL, request_id TEXT NOT NULL, intent_digest TEXT NOT NULL,
+    command_id TEXT NOT NULL UNIQUE, PRIMARY KEY (actor, request_id),
+    FOREIGN KEY (command_id) REFERENCES peer_thread_command_outbox(id))]])
   checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS peer_thread_command_receipts (
     source TEXT NOT NULL, message_id TEXT NOT NULL, metadata TEXT NOT NULL,
     PRIMARY KEY (source, message_id), FOREIGN KEY (message_id) REFERENCES simple_messages(message_id))]])
@@ -199,8 +203,31 @@ local function save_managed_thread(db, head)
 end
 
 -- A command remains invisible to the mailbox until its authority commits mail.
-function M.enqueue_thread_command(db, id, node, payload)
-  return db:exec('INSERT INTO peer_thread_command_outbox (id, node, payload) VALUES (?, ?, ?)', {id, node, payload})
+function M.enqueue_thread_command(db, id, node, payload, request)
+  local insert = 'INSERT INTO peer_thread_command_outbox (id, node, payload) VALUES (?, ?, ?)'
+  local params = {id, node, payload}
+  if not request then return db:exec(insert, params) end
+  local effective_id, status
+  local ok, err = transaction(db, function()
+    local rows = checked(db, 'query', [[SELECT jobs.id, jobs.node, jobs.status, requests.intent_digest
+      FROM peer_thread_command_requests AS requests
+      JOIN peer_thread_command_outbox AS jobs ON jobs.id = requests.command_id
+      WHERE requests.actor = ? AND requests.request_id = ?]], {request.actor, request.id})
+    local previous = rows[1]
+    if previous then
+      if previous.intent_digest ~= request.digest or previous.node ~= node then
+        error('thread command request ID already has different content', 0)
+      end
+      effective_id, status = previous.id, previous.status or 'pending'
+      return
+    end
+    checked(db, 'exec', insert, params)
+    checked(db, 'exec', [[INSERT INTO peer_thread_command_requests (actor, request_id, intent_digest, command_id)
+      VALUES (?, ?, ?, ?)]], {request.actor, request.id, request.digest, id})
+    effective_id, status = id, 'pending'
+  end)
+  if not ok then return nil, err end
+  return effective_id, status
 end
 
 -- Standalone membership changes use the same compare-and-set as mail commits.

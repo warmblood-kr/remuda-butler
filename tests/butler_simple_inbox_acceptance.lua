@@ -1051,6 +1051,49 @@ local function thread_transition_storage_cases()
   end
 end
 
+local function thread_command_idempotency_cases()
+  local store=assert(remuda._butler_simple_inbox.store)
+  local stable,retry,other='01ARZ3NDEKTSV4RRFFQ69G5F9A','01ARZ3NDEKTSV4RRFFQ69G5F9B','01ARZ3NDEKTSV4RRFFQ69G5F9C'
+  local node='SHA256:request-authority'
+  local request={actor='send-actor',id='retry-id',digest=('a'):rep(64)}
+  local function enqueue(id,payload)
+    return store.enqueue_thread_command(db,id,node,payload,request)
+  end
+  if phase==1 then
+    assert(db:exec([[CREATE TEMP TRIGGER fail_command_request BEFORE INSERT ON peer_thread_command_requests
+      BEGIN SELECT RAISE(ABORT,'request ledger failed'); END]],{}))
+    local refused,why=enqueue(stable,'first attempt')
+    assert(not refused and why:find('request ledger failed',1,true) and not store.thread_command_status(db,stable))
+    assert(db:exec('DROP TRIGGER fail_command_request',{}))
+    local id,status=enqueue(stable,'immutable first payload')
+    assert(id==stable and status=='pending')
+    id,status=enqueue(retry,'wire regenerated with a fresh ID')
+    assert(id==stable and status=='pending' and not store.thread_command_status(db,retry))
+    assert(store.finish_thread_command(db,stable,nil,4200000000)==1)
+    request.digest=('b'):rep(64)
+    refused,why=enqueue(retry,'changes original intent')
+    assert(not refused and why=='thread command request ID already has different content')
+    request.actor='distinct-actor'
+    id,status=enqueue(other,'independent intent')
+    assert(id==other and status=='pending')
+    assert(store.finish_thread_command(db,other,'rejected')==1)
+  elseif phase==2 then
+    local id,status=enqueue(retry,'fresh wire on restart')
+    assert(id==stable and status=='pending' and not store.thread_command_status(db,retry))
+    local due=assert(store.due_thread_commands(db,4200000000,1))
+    assert(#due==1 and due[1].id==stable and due[1].payload=='immutable first payload')
+    assert(store.finish_thread_command(db,stable,'accepted')==1)
+  elseif phase==3 then
+    local id,status=enqueue(retry,'fresh wire following confirmation')
+    assert(id==stable and status=='accepted' and not store.thread_command_status(db,retry))
+    local refused,why=store.enqueue_thread_command(db,retry,'SHA256:other-authority','changed destination',request)
+    assert(not refused and why=='thread command request ID already has different content')
+    request.actor,request.digest='distinct-actor',('b'):rep(64)
+    id,status=enqueue(retry,'retry the rejected command')
+    assert(id==other and status=='rejected' and not store.thread_command_status(db,retry))
+  end
+end
+
 if phase==1 then
   assert(mail.unread('aa')==1,'legacy unread missing before restart')
   local sent,err=mail.queue(sender,recipient,'new before restart')
@@ -1102,4 +1145,5 @@ managed_thread_storage_cases()
 thread_command_storage_cases()
 if phase==1 then thread_view_cases() end
 thread_transition_storage_cases()
+thread_command_idempotency_cases()
 return 'phase '..phase..' ok'
