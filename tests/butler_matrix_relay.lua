@@ -3505,6 +3505,13 @@ ctx_tests.room_id_forms = (function()
     end)
   end
 
+  local function create_invite(room, inviter, creator, alias)
+    local invitation = invite_with_state(room, inviter, alias)
+    table.insert(invitation[room].invite_state.events, 1,
+      { type = "m.room.create", sender = creator, state_key = "", content = {} })
+    return invitation
+  end
+
   local function test_domainless_room_open_invite_denies()
     local other = "!" .. ("C"):rep(43)
     local cases = {
@@ -3513,6 +3520,12 @@ ctx_tests.room_id_forms = (function()
         deny = "deny_server=denied.example", reason = "invite_denied" },
       { name = "alias server", room = other, inviter = STRANGER, alias = "#x:denied.example",
         deny = "deny_server=denied.example", reason = "invite_denied" },
+      { name = "creator server", room = other, inviter = STRANGER, creator = "@maker:denied.example",
+        deny = "deny_server=denied.example", reason = "invite_denied" },
+      { name = "allowed creator", room = other, inviter = STRANGER, creator = "@maker:example.org",
+        deny = "deny_server=denied.example" },
+      { name = "old form ignores creator", room = NEW, inviter = STRANGER, creator = "@maker:denied.example",
+        deny = "deny_server=denied.example" },
       { name = "malformed domainless id", room = "!" .. V12:sub(2, 43) .. ".", inviter = STRANGER,
         deny = "", reason = "invite_not_allowlisted" },
     }
@@ -3521,7 +3534,8 @@ ctx_tests.room_id_forms = (function()
       local dir, path = open_invite_fixture(spec.deny .. "\n")
       local client, delivered = invite_client(), {}
       local relay = started_relay(path, client, delivered)
-      local invitation = invite_with_state(spec.room, spec.inviter, spec.alias)
+      local invitation = spec.creator and create_invite(spec.room, spec.inviter, spec.creator, spec.alias)
+        or invite_with_state(spec.room, spec.inviter, spec.alias)
       local ok, err = pcall(function()
         client:sync({ json = { next_batch = "s" .. index, rooms = { invite = invitation } } })
         client:pump({ json = { room_id = spec.room } })

@@ -481,7 +481,7 @@ local function server_parts(value, prefix)
   return normalize_server_name(server), normalize_server_name(host)
 end
 
-function matrix.invite_is_denied(conf, room_id, alias, inviter)
+function matrix.invite_is_denied(conf, room_id, alias, inviter, creator)
   if type(conf) ~= "table" then return false end
   local deny_room_ids = type(conf.deny_room_ids) == "table" and conf.deny_room_ids or {}
   local deny_room_aliases = type(conf.deny_room_aliases) == "table" and conf.deny_room_aliases or {}
@@ -501,6 +501,10 @@ function matrix.invite_is_denied(conf, room_id, alias, inviter)
     end
   end
   local room_server, room_host = server_parts(room_id, "!")
+  -- A room ID without a server part (room version 12): the creator's server stands in.
+  if type(room_id) == "string" and not room_id:find(":", 1, true) then
+    room_server, room_host = server_parts(creator, "@")
+  end
   local inviter_server, inviter_host = server_parts(inviter, "@")
   local alias_server, alias_host = server_parts(alias, "#")
   if (room_server and (deny_servers[room_server] or deny_servers[room_host]))

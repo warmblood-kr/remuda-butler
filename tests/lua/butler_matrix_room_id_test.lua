@@ -107,6 +107,7 @@ T.test("open-invite denies apply to domainless rooms", function()
   start_butler()
   T.eq(T.eval([[
     local V12 = ]] .. string.format("%q", V12) .. [[
+    local OLD = "!new:example.org"
     local matrix = remuda.butler.matrix
     local conf = {
       deny_room_ids = { [V12] = true },
@@ -120,6 +121,14 @@ T.test("open-invite denies apply to domainless rooms", function()
     expect(not matrix.invite_is_denied(conf, other, nil, "@mallory:example.org"), "unrelated domainless room")
     expect(matrix.invite_is_denied(conf, other, nil, "@mallory:denied.example"), "inviter server")
     expect(matrix.invite_is_denied(conf, other, "#x:denied.example", "@mallory:example.org"), "alias server")
+    expect(matrix.invite_is_denied(conf, other, nil, "@mallory:example.org", "@creator:denied.example"),
+      "creator server of a domainless room")
+    expect(matrix.invite_is_denied(conf, other, nil, "@mallory:example.org", "@creator:DENIED.EXAMPLE."),
+      "creator server comparison normalizes like the others")
+    expect(not matrix.invite_is_denied(conf, other, nil, "@mallory:example.org", "@creator:example.org"),
+      "allowed creator server")
+    expect(not matrix.invite_is_denied(conf, OLD, nil, "@mallory:example.org", "@creator:denied.example"),
+      "the old room form keeps judging by its own server, not the creator")
     return #wrong == 0 and "ok" or table.concat(wrong, ", ")
   ]]), "ok", "invite_is_denied")
 end)
