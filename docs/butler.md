@@ -782,7 +782,8 @@ Room IDs come in two forms: `!local:server`, and from room version 12 a form
 with no server part, `!` followed by the 43-character URL-safe base64 hash of
 the room's create event (for example
 `!Nhcu5BS-UMnFX7hBVfVSoXiD7OgH6iRT-xyIuqDnpYQ`). Both work in joins, `room=`,
-`notify_room=`, `deny_room=` and `mark-all`; anything else is refused. A room ID
+`notify_room=`, `deny_room=`, `mark-all` and `leave` (which removes the room's
+config lines); anything else is refused. A room ID
 without a server part names no room server, so for an open-mode invite to such a
 room `deny_server` checks the server of the room's creator when the invite
 carries the `m.room.create` event, and otherwise only the inviter and alias
