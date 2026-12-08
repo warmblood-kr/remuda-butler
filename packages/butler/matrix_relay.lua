@@ -199,9 +199,7 @@ local function cap_field(value, limit)
   return matrix.utf8_prefix(value, limit)
 end
 
-local function valid_room_id(value)
-  return type(value) == "string" and value:match("^!%S+:%S+$") ~= nil
-end
+local valid_room_id = assert(matrix.valid_room_id, "load butler/matrix_request before butler/matrix_relay")
 
 local function valid_mxid(value)
   return type(value) == "string" and value:match("^@[^:%s]+:%S+$") ~= nil

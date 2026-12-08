@@ -3339,6 +3339,219 @@ local function test_rooms_lists_open_mode_room_metadata_and_denies()
   remove_dir(dir)
 end
 
+-- Room version 12 IDs have no server part: `!` plus the 43-character
+-- unpadded URL-safe base64 hash of the create event. Every room path runs the
+-- old form and this form through the same assertions.
+-- No new main-chunk local (the 200-local limit): the cases hang off ctx_tests.
+ctx_tests.room_id_forms = (function()
+  local V12 = "!Nhcu5BS-UMnFX7hBVfVSoXiD7OgH6iRT-xyIuqDnpYQ"
+  local ROOM_FORMS = { NEW, V12 }
+
+  local function each_room_form(run)
+    local failures = {}
+    for _, room in ipairs(ROOM_FORMS) do
+      local ok, err = pcall(run, room)
+      if not ok then failures[#failures + 1] = room .. ": " .. tostring(err) end
+    end
+    assert(#failures == 0, table.concat(failures, "\n"))
+  end
+
+  local function test_room_id_forms_join_by_operator_id()
+    each_room_form(function(room)
+      local dir, path = invite_fixture()
+      local ok, err = pcall(with_operator_config, path, 200, function(calls)
+        local result
+        matrix.join({ room = room }, function(value) result = value end)
+        assert(result and not result.error, "operator join failed: " .. tostring(result and result.error))
+        assert(#calls == 1 and calls[1].method == "POST"
+          and calls[1].url:find("/rooms/" .. encoded(room) .. "/join", 1, true),
+          "operator join must POST join for the room ID")
+        local line = room_line(path, room)
+        assert(line and line:find("how=operator", 1, true), "operator join must store how=operator")
+        assert(assert(matrix.read_config(path)).rooms[room] == "joined", "the stored room must reload as joined")
+      end)
+      remove_dir(dir)
+      assert(ok, err)
+    end)
+  end
+
+  -- matrix_write keeps its own copy of the grammar for loads without
+  -- matrix_request; both copies must answer alike.
+  local function test_write_fallback_room_id_grammar_matches_the_shared_one()
+    local base = V12:sub(2, 43)
+    local cases = {
+      { NEW, true }, { "!abc:example.org:8448", true }, { V12, true },
+      { "!short", false }, { "!" .. base, false }, { V12 .. "A", false },
+      { "!" .. base .. "/", false }, { "!" .. base .. ".", false }, { "!" .. base .. "=", false },
+    }
+    local dir, path = invite_fixture()
+    local failures = {}
+    local ok, err = pcall(with_operator_config, path, 200, function()
+      local shared = matrix.valid_room_id
+      for _, label in ipairs({ "shared", "fallback" }) do
+        if label == "fallback" then matrix.valid_room_id = nil end
+        for _, case in ipairs(cases) do
+          local result
+          local called, call_err = pcall(matrix.join, { room = case[1] }, function(value) result = value end)
+          local refused = not called or (result and type(result.error) == "string"
+            and result.error:find("invalid Matrix room ID", 1, true) ~= nil)
+          if (not refused) ~= case[2] then
+            failures[#failures + 1] = label .. " " .. string.format("%q", case[1])
+              .. (called and "" or (" " .. tostring(call_err)))
+          end
+        end
+        matrix.valid_room_id = shared
+      end
+    end)
+    remove_dir(dir)
+    assert(ok, err)
+    assert(#failures == 0, "write grammar disagreed: " .. table.concat(failures, ", "))
+  end
+
+  local function test_room_id_forms_join_by_alias()
+    each_room_form(function(room)
+      local dir, path = invite_fixture()
+      local old_pending = remuda.pending
+      local ok, err = pcall(with_alias_http, path, function(_, index)
+        if index == 1 then return directory_response(room) end
+        return { status = 200, body = '{"room_id":"' .. room .. '"}' }
+      end, function(calls)
+        local captured
+        remuda.pending = function()
+          return { resolve = function(_, code, stdout, stderr)
+            captured = { code = code, stdout = stdout, stderr = stderr }
+          end }
+        end
+        matrix.cli({ "matrix", "join", ALIAS })
+        tick_timers(1)
+        assert(#calls == 2 and calls[2].method == "POST"
+          and calls[2].url:find("/rooms/" .. encoded(room) .. "/join", 1, true),
+          "an alias must resolve to the room ID and POST join for it")
+        local line = room_line(path, room)
+        assert(line and line:find("how=operator", 1, true) and line:find("alias=" .. ALIAS, 1, true),
+          "the config line must keep the resolved ID and the alias")
+        assert(captured and captured.code == 0, "alias join must succeed: "
+          .. tostring(captured and (captured.stderr ~= "" and captured.stderr or captured.stdout)))
+      end)
+      remuda.pending = old_pending
+      remove_dir(dir)
+      assert(ok, err)
+    end)
+  end
+
+  local function test_room_id_forms_join_by_invite_and_receive()
+    each_room_form(function(room)
+      local dir, path = open_invite_fixture()
+      local client, delivered = invite_client(), {}
+      local relay = started_relay(path, client, delivered)
+      local ok, err = pcall(function()
+        client:sync({ json = { next_batch = "s1",
+          rooms = { invite = invite_with_state(room, STRANGER, "#open:example.org") } } })
+        client:pump({ json = { room_id = room } })
+        assert(client:joins(room) == 1, "open mode must join a stranger invite once")
+        local line = room_line(path, room)
+        assert(line and line:find("how=invite", 1, true) and line:find("inviter=" .. STRANGER, 1, true),
+          "open mode must store how=invite and the inviter")
+        assert(client:messages(HOME, "Joined " .. room) == 1, "open mode must post one HOME line")
+      end)
+      relay:stop()
+      remove_dir(dir)
+      assert(ok, "open invite: " .. tostring(err))
+
+      dir, path = invite_fixture()
+      client, delivered = invite_client(), {}
+      relay = started_relay(path, client, delivered)
+      ok, err = pcall(function()
+        client:sync({ json = { next_batch = "s1", rooms = { invite = invite(room, OWNER) } } })
+        client:pump({ json = { room_id = room } })
+        assert(client:joins(room) == 1, "an owner invite must join once")
+        local line = room_line(path, room)
+        assert(line and line:find("how=owner-invite", 1, true), "an owner invite must store how=owner-invite")
+        client:sync({ json = { next_batch = "s2", rooms = { join = owner_message(room, "$in-room") } } })
+        assert(delivered_ids(delivered, "$in-room"), "sync must deliver owner messages from the joined room")
+      end)
+      relay:stop()
+      remove_dir(dir)
+      assert(ok, "owner invite: " .. tostring(err))
+    end)
+  end
+
+  local function test_room_id_forms_state_survives_restart()
+    each_room_form(function(room)
+      local dir, path = invite_fixture(nil, "room=" .. room .. " how=invite inviter=" .. STRANGER .. "\n")
+      local timestamps = matrix.json_array({ { room_id = room, at = os.time(), invite_event_id = "$invite" } })
+      local state_file = assert(io.open(path .. ".since", "wb"))
+      state_file:write(assert(matrix.encode_json({ auto_join_timestamps = timestamps })))
+      state_file:close()
+      local client, delivered = invite_client(), {}
+      local relay = started_relay(path, client, delivered)
+      local ok, err = pcall(function()
+        local joined = relay:state().auto_join_timestamps
+        assert(#joined == 1 and joined[1].room_id == room, "the auto-join record must load for the room")
+        assert(relay:record_own_event(room, "$mine", "$mine"), "record_own_event must accept the room")
+      end)
+      relay:stop()
+      if ok then
+        client, delivered = invite_client(), {}
+        relay = started_relay(path, client, delivered)
+        ok, err = pcall(function()
+          assert(#relay:state().auto_join_timestamps == 1, "the auto-join record must survive a restart")
+          assert(relay:can_reply_to("$mine"), "the own-event record must survive a restart")
+        end)
+        relay:stop()
+      end
+      remove_dir(dir)
+      assert(ok, err)
+    end)
+  end
+
+  local function test_domainless_room_open_invite_denies()
+    local other = "!" .. ("C"):rep(43)
+    local cases = {
+      { name = "room id", room = V12, inviter = STRANGER, deny = "deny_room=" .. V12, reason = "invite_denied" },
+      { name = "inviter server", room = other, inviter = "@mallory:denied.example",
+        deny = "deny_server=denied.example", reason = "invite_denied" },
+      { name = "alias server", room = other, inviter = STRANGER, alias = "#x:denied.example",
+        deny = "deny_server=denied.example", reason = "invite_denied" },
+      { name = "malformed domainless id", room = "!" .. V12:sub(2, 43) .. ".", inviter = STRANGER,
+        deny = "", reason = "invite_not_allowlisted" },
+    }
+    local failures = {}
+    for index, spec in ipairs(cases) do
+      local dir, path = open_invite_fixture(spec.deny .. "\n")
+      local client, delivered = invite_client(), {}
+      local relay = started_relay(path, client, delivered)
+      local invitation = invite_with_state(spec.room, spec.inviter, spec.alias)
+      local ok, err = pcall(function()
+        client:sync({ json = { next_batch = "s" .. index, rooms = { invite = invitation } } })
+        client:pump({ json = { room_id = spec.room } })
+        if spec.reason then
+          assert(client:joins(spec.room) == 0, "must refuse before POST join")
+          local item
+          for _, q in ipairs(relay:quarantine_list()) do
+            if q.reason == spec.reason then item = q end
+          end
+          assert(item and item.room_id == spec.room, "must quarantine as " .. spec.reason)
+        else
+          assert(client:joins(spec.room) == 1, "must join")
+        end
+      end)
+      if not ok then failures[#failures + 1] = spec.name .. ": " .. tostring(err) end
+      relay:stop()
+      remove_dir(dir)
+    end
+    assert(#failures == 0, table.concat(failures, "\n"))
+  end
+  return {
+    { "test_room_id_forms_join_by_operator_id", test_room_id_forms_join_by_operator_id },
+    { "test_write_fallback_room_id_grammar_matches_the_shared_one", test_write_fallback_room_id_grammar_matches_the_shared_one },
+    { "test_room_id_forms_join_by_alias", test_room_id_forms_join_by_alias },
+    { "test_room_id_forms_join_by_invite_and_receive", test_room_id_forms_join_by_invite_and_receive },
+    { "test_room_id_forms_state_survives_restart", test_room_id_forms_state_survives_restart },
+    { "test_domainless_room_open_invite_denies", test_domainless_room_open_invite_denies },
+  }
+end)()
+
 local function test_invalid_room_id_hint_mentions_element_x_alias_fallback()
   local dir, path = invite_fixture()
   with_operator_config(path, 200, function()
@@ -8150,6 +8363,12 @@ for _, case in ipairs({
   { "test_rooms_lists_open_mode_room_metadata_and_denies", test_rooms_lists_open_mode_room_metadata_and_denies },
   { "test_matrix_join_leave_any_caller_kind", test_matrix_join_leave_any_caller_kind },
   { "test_invalid_room_id_hint_mentions_element_x_alias_fallback", test_invalid_room_id_hint_mentions_element_x_alias_fallback },
+  ctx_tests.room_id_forms[1],
+  ctx_tests.room_id_forms[2],
+  ctx_tests.room_id_forms[3],
+  ctx_tests.room_id_forms[4],
+  ctx_tests.room_id_forms[5],
+  ctx_tests.room_id_forms[6],
   { "test_join_failure_rolls_back_room_line", test_join_failure_rolls_back_room_line },
   { "test_joined_room_survives_restart", test_joined_room_survives_restart },
   { "test_running_relay_picks_up_operator_join_from_config", test_running_relay_picks_up_operator_join_from_config },
