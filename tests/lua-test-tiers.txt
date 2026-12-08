@@ -187,6 +187,7 @@ deep tests/lua/butler_matrix_guidance_test.lua
 deep tests/lua/butler_matrix_request_combined_test.lua
 deep tests/lua/butler_matrix_request_lifecycle_test.lua
 deep tests/lua/butler_matrix_request_queue_test.lua
+deep tests/lua/butler_matrix_room_id_test.lua
 deep tests/lua/butler_mcp_capability_lifecycle_test.lua
 deep tests/lua/butler_memory_store_test.lua
 deep tests/lua/butler_native_identity_stale_test.lua

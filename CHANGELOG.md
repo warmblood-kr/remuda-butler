@@ -50,6 +50,14 @@ restart.
 - Guard audit, guard approvals, typed lines, shell lines and approve-text are now on by default (typed lines, shell lines and approve-text still need Matrix and the owner allowlist). A missing guard marker file or Matrix config key means on; an explicit `off` / `false` keeps working (`guard off`, `guard approvals off`, `typed-lines off`, `shell-lines off`, `approve-text off`) and an unreadable value means off. Guard deny and grants stay off. Upgrading users who never set a switch get these features on.
 
 ### Fixed
+- Matrix room IDs without a server part (room version 12: `!` and a 43-character
+  URL-safe base64 hash) are accepted for operator joins by ID or alias, open-mode
+  and owner invites, and `room=`, `notify_room=` and `deny_room=` config lines,
+  so such rooms are joined, saved, reloaded and synced like `!local:server`
+  rooms. The old form is unchanged and malformed IDs are still refused. For an
+  open-mode invite to such a room, `deny_server` also checks the server of the
+  room's creator when the invite state carries `m.room.create`. Joins still send
+  no `via` server.
 - An active `sqlite-active` marker with a missing inbox database now fails closed instead of creating an empty database and reporting an empty mailbox. Startup reads the marker state (present, absent, or indeterminate) and requires the existing `inbox.db` before the create-if-needed open; fresh installs still initialize, an indeterminate marker refuses, and no marker or message file is deleted. This covers only a missing main database: WAL-only loss, a valid empty or replaced database, the check/open race, and old-writer/rollback controls remain unsolved.
 - Native adoption now runs through the installed Butler instance. The post-yield identity fence compared the module table with the published facade, but `install()` always publishes the instance instead of the module, so every real `remuda butler native adopt-codex` / `adopt-opencode` was refused as `session_replaced_during_adopt` before prepare or the helper. The fence now requires the public and private ownership aliases to still name exactly that instance, and keeps the row/instance, agent-object, decision-snapshot, reload and reinstall refusals.
 - `remuda butler native` is now in the installed command catalog. `commands.lua` registered the verb behind the root-only caller check, but the lifecycle contribution table in `init.lua` did not export it, so `adopt-codex` and `adopt-opencode` answered with the generic usage and exit 2 even though the runtime had the modules. The exported entry forwards to the same owner-checked runner, and `remuda butler help` gains a Native delivery section.

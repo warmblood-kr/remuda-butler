@@ -199,9 +199,7 @@ local function cap_field(value, limit)
   return matrix.utf8_prefix(value, limit)
 end
 
-local function valid_room_id(value)
-  return type(value) == "string" and value:match("^!%S+:%S+$") ~= nil
-end
+local valid_room_id = assert(matrix.valid_room_id, "load butler/matrix_request before butler/matrix_relay")
 
 local function valid_mxid(value)
   return type(value) == "string" and value:match("^@[^:%s]+:%S+$") ~= nil
@@ -2671,7 +2669,7 @@ function relay.new(options)
       if type(invitation) == "table" and room_kind ~= "home" and room_kind ~= "all"
         and (not open_mode or room_kind == nil or room_kind == "joined") and not joining[room_id] then
         local inviter, invite_event_id, matching_invites, same_inviter = nil, nil, 0, true
-        local canonical_aliases = {}
+        local canonical_aliases, creators = {}, {}
         local changed_invite_metadata = false
         local room_name
         local invite_state = invitation.invite_state
@@ -2697,6 +2695,9 @@ function relay.new(options)
               local alias = matrix.sanitize_directory_text(raw_alias, 128)
               if alias ~= raw_alias then changed_invite_metadata = true end
               if matrix.valid_room_alias(raw_alias) then canonical_aliases[raw_alias] = true end
+            elseif event.type == "m.room.create" and event.state_key == ""
+              and type(event.sender) == "string" then
+              creators[#creators + 1] = event.sender
             elseif event.type == "m.room.name" and event.state_key == ""
               and type(event.content) == "table" and type(event.content.name) == "string"
               and room_name == nil then
@@ -2721,6 +2722,9 @@ function relay.new(options)
             local denied = matrix.invite_is_denied(cfg, room_id, nil, raw_inviter)
             for _, alias in ipairs(aliases) do
               if matrix.invite_is_denied(cfg, room_id, alias, raw_inviter) then denied = true end
+            end
+            for _, creator in ipairs(creators) do
+              if matrix.invite_is_denied(cfg, room_id, nil, raw_inviter, creator) then denied = true end
             end
             if changed_invite_metadata then
               quarantine_invite(room_id, safe_inviter, "invite_not_allowlisted")

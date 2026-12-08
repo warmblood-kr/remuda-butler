@@ -472,9 +472,12 @@ end
 
 local sanitize_directory_text = matrix.sanitize_directory_text
 
+-- Copy of matrix.valid_room_id (matrix_request.lua, the source of truth) for
+-- loads without matrix_request; the two must accept the same IDs.
 local function room_id_valid(room)
-  return type(matrix.valid_room_id) == "function" and matrix.valid_room_id(room)
-    or type(room) == "string" and room:match("^!%S+:%S+$") ~= nil
+  if type(matrix.valid_room_id) == "function" then return matrix.valid_room_id(room) end
+  if type(room) ~= "string" then return false end
+  return room:match("^!%S+:%S+$") ~= nil or (#room == 44 and room:match("^![A-Za-z0-9_%-]+$") ~= nil)
 end
 
 local function room_alias_valid(alias)

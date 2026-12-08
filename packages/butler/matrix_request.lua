@@ -182,9 +182,15 @@ local function warn_invalid_config_line(path, line_number, key, value)
   end)
 end
 
-local function config_valid_room_id(value)
-  return type(value) == "string" and value:match("^!%S+:%S+$") ~= nil
+-- The one Matrix room ID grammar; matrix_relay uses it and matrix_write keeps a copy.
+-- `!local:server`, or a room version 12 ID with no server part: `!` and the
+-- 43-character unpadded URL-safe base64 hash of the room's create event.
+local function valid_room_id(value)
+  if type(value) ~= "string" then return false end
+  if value:match("^!%S+:%S+$") then return true end
+  return #value == 44 and value:match("^![A-Za-z0-9_%-]+$") ~= nil
 end
+matrix.valid_room_id = valid_room_id
 
 local function config_valid_room_alias(value)
   if type(value) ~= "string" or #value > 255 or value:find("[%c%s/]") then return false end
@@ -268,12 +274,12 @@ local function read_config(path)
         local inviter = value:match("%s+inviter=(%S+)")
         if inviter then inviter = sanitize_directory_text(inviter, 128) end
         if inviter and not config_valid_mxid(inviter) then inviter = nil end
-        if room and config_valid_room_id(room) then
+        if room and valid_room_id(room) then
           extra_rooms[#extra_rooms + 1] = { room = room, how = how, alias = alias, inviter = inviter }
         end
       elseif key == "notify_room" then
         local room, notify = value:match("^(%S+)%s+mode=(%S+)$")
-        if config_valid_room_id(room) and (notify == "all" or notify == "mentions-followed" or notify == "none") then
+        if valid_room_id(room) and (notify == "all" or notify == "mentions-followed" or notify == "none") then
           room_notifications[room] = notify
         else
           warn_invalid_config_line(path, i, key, value)
@@ -285,7 +291,7 @@ local function read_config(path)
           warn_invalid_config_line(path, i, key, value)
         end
       elseif key == "deny_room" then
-        if config_valid_room_id(value) then
+        if valid_room_id(value) then
           deny_room_ids[value] = true
         elseif config_valid_room_alias(value) then
           deny_room_aliases[value] = true
@@ -455,11 +461,6 @@ function matrix.take_post_slot(config_path)
   return true
 end
 
-local function valid_room_id(room)
-  return type(room) == "string" and room:match("^!%S+:%S+$") ~= nil
-end
-matrix.valid_room_id = valid_room_id
-
 local function valid_room_alias(alias)
   if type(alias) ~= "string" or #alias > 255 or alias:find("[%c%s/]" ) then return false end
   local localpart, server = alias:match("^#([^:]+):(.+)$")
@@ -480,7 +481,7 @@ local function server_parts(value, prefix)
   return normalize_server_name(server), normalize_server_name(host)
 end
 
-function matrix.invite_is_denied(conf, room_id, alias, inviter)
+function matrix.invite_is_denied(conf, room_id, alias, inviter, creator)
   if type(conf) ~= "table" then return false end
   local deny_room_ids = type(conf.deny_room_ids) == "table" and conf.deny_room_ids or {}
   local deny_room_aliases = type(conf.deny_room_aliases) == "table" and conf.deny_room_aliases or {}
@@ -500,6 +501,10 @@ function matrix.invite_is_denied(conf, room_id, alias, inviter)
     end
   end
   local room_server, room_host = server_parts(room_id, "!")
+  -- A room ID without a server part (room version 12): the creator's server stands in.
+  if type(room_id) == "string" and not room_id:find(":", 1, true) then
+    room_server, room_host = server_parts(creator, "@")
+  end
   local inviter_server, inviter_host = server_parts(inviter, "@")
   local alias_server, alias_host = server_parts(alias, "#")
   if (room_server and (deny_servers[room_server] or deny_servers[room_host]))
