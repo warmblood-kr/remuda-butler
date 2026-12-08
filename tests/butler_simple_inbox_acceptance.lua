@@ -294,13 +294,46 @@ local function peer_outbox_cases()
   cluster._peer_inbox_validate=preflight
 end
 
+local function group_reply_many_cases(run, root, first, second, outsider)
+  local original_cc=second
+  second={role='to',session=second.session,instance_id=second.instance_id}
+  local selected={kind='reply_many',message_id=root,request_id='group-selected-proof',
+    recipients=remuda.json.array({first,second}),text='Selected participants'}
+  local function refused(request, reason)
+    local ok, why=pcall(run,request)
+    assert(not ok and tostring(why):find(reason,1,true),tostring(why))
+  end
+  local function invalid(recipients, reason)
+    refused({kind=selected.kind,message_id=root,request_id='invalid-selection',
+      text='Should not be written',recipients=remuda.json.array(recipients)},reason)
+  end
+  invalid({},'select 1 to 64')
+  invalid({first,first},'duplicate group reply recipient')
+  invalid({first,original_cc},'selected replies require To recipients')
+  invalid({first,outsider},'not a participant')
+  invalid({first,{role='to',session=second.session,instance_id='retired-instance'}},
+    'not the current registered Butler instance')
+  assert(#assert(db:query('SELECT message_id FROM simple_messages WHERE body=?',{'Should not be written'}))==0,
+    'invalid audience left a partial message')
+  local id=run(selected).message_id
+  assert(run(selected).message_id==id,'selected reply replay duplicated')
+  local changed={kind=selected.kind,message_id=root,request_id=selected.request_id,
+    recipients=remuda.json.array({first}),text=selected.text}
+  refused(changed,'different content')
+  local reply=run({kind='open',message_id=id})
+  assert(reply.in_reply_to==root and reply.thread_id==root and #reply.recipients==2)
+  assert(#assert(db:query('SELECT recipient FROM simple_inbox WHERE message_id=?',{id}))==3)
+  return selected,id
+end
+
 local function group_mail_cases()
   local run=remuda._butler_operator_mail
   local marker=os.getenv('XDG_DATA_HOME')..'/group-mail.json'
   if phase==2 then
     local f=assert(io.open(marker,'rb'));local saved=remuda.json.decode(f:read('*a'));f:close()
     local page=run({kind='archive',thread_id=saved.root,member_id=saved.cc})
-    assert(#page.messages==2 and page.messages[2].in_reply_to==saved.root,'group archive lost To/CC thread')
+    assert(#page.messages==3 and page.messages[2].in_reply_to==saved.root,'group archive lost To/CC thread')
+    assert(run(saved.selected).message_id==saved.selected_id,'selected reply replay after restart duplicated')
     local projected=run({kind='open',message_id=saved.forward})
     assert(projected.forward_of==saved.root and projected.thread_id==saved.forward,'forward relationship lost')
     return
@@ -339,6 +372,8 @@ local function group_mail_cases()
   local page=run({kind='archive',thread_id=root,member_id=b.id})
   assert(page.messages[1].recipients[1].role=='to' and page.messages[1].recipients[2].role=='cc')
   assert(page.messages[2].message_id==reply and page.messages[2].in_reply_to==root)
+  local selected,selected_id=group_reply_many_cases(run,root,recipients[1],recipients[2],
+    {role='to',session=c.session_name,instance_id=c.instance_id})
   local config=remuda._butler_group_mail_config
   local actor=a
   local stand_in=setmetatable({_butler_group_mail_config=setmetatable({
@@ -378,7 +413,9 @@ local function group_mail_cases()
   assert(#assert(db:query('SELECT message_id FROM simple_messages WHERE body=?',{send.text}))==0,
     'failed recipient left a partial group message')
   assert(db:exec('DROP TRIGGER drop_cc_delivery',{}))
-  local f=assert(io.open(marker,'wb'));f:write(remuda.json.encode({root=root,cc=b.id,forward=forwarded}));f:close()
+  local f=assert(io.open(marker,'wb'))
+  f:write(remuda.json.encode({root=root,cc=b.id,forward=forwarded,selected=selected,selected_id=selected_id}))
+  f:close()
 end
 
 local function peer_group_topic_cases()
