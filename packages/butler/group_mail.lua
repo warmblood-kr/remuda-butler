@@ -3,7 +3,7 @@
 local config = assert(remuda._butler_group_mail_config)
 local operator = assert(config.operator)
 local core_caller = assert(config.principal.core_caller)
-local M = {}
+local M = {supports_reply_many=true}
 
 local function identifier(value)
   if not config.identity.is_ulid(value) then error("expected a Butler message ID", 0) end
@@ -147,18 +147,8 @@ local function reply_all(sender, request)
   return stage_reply(sender, original, prior_recipients(original, sender), text, record)
 end
 
-function M.reply_to(sender, request, original)
-  local managed = remuda._butler_managed_threads
-  if managed then
-    local sent = managed.send(sender, request, original, {{role="to", session=request.session,
-      instance_id=request.instance_id, node=request.node}})
-    if sent then return sent end
-  end
-  local text = text_body(request.text)
-  local record, existing = request_record(sender, request.request_id,
-    {3, "reply", original.id, request.session, request.instance_id, request.node}, text)
-  if existing then return {message_id=existing} end
-  local target = remuda._butler_group_peer.target(request)
+local function selected_participant(original, spec)
+  local target = remuda._butler_group_peer.target(spec)
   local function matches(address)
     return address.kind ~= "operator" and address.host == target.host
       and address.session == target.session and address.instance_id == target.instance_id
@@ -175,7 +165,46 @@ function M.reply_to(sender, request, original)
     end
   end
   if not participant then error("the selected session is not a participant in this group message", 0) end
-  return stage_reply(sender, original, {{address=resolve_prior(participant), role="to"}}, text, record)
+  return resolve_prior(participant)
+end
+
+function M.reply_to(sender, request, original)
+  local managed = remuda._butler_managed_threads
+  if managed then
+    local sent = managed.send(sender, request, original, {{role="to", session=request.session,
+      instance_id=request.instance_id, node=request.node}})
+    if sent then return sent end
+  end
+  local text = text_body(request.text)
+  local record, existing = request_record(sender, request.request_id,
+    {3, "reply", original.id, request.session, request.instance_id, request.node}, text)
+  if existing then return {message_id=existing} end
+  return stage_reply(sender, original, {{address=selected_participant(original, request), role="to"}}, text, record)
+end
+
+local function reply_many(sender, request)
+  local original = held_message(sender, request.message_id)
+  if original.mail_version ~= 3 then error("reply-many needs a group message", 0) end
+  local pins = pinned_recipients(request.recipients)
+  for _, spec in ipairs(request.recipients) do
+    if spec.role ~= "to" then error("selected replies require To recipients", 0) end
+  end
+  local managed = remuda._butler_managed_threads
+  if managed then
+    local sent = managed.send(sender, request, original, request.recipients)
+    if sent then return sent end
+  end
+  local text = text_body(request.text)
+  local record, existing = request_record(sender, request.request_id, {3, "reply_many", original.id, pins}, text)
+  if existing then return {message_id=existing} end
+  local recipients, seen = {}, {}
+  for _, spec in ipairs(request.recipients) do
+    local address = selected_participant(original, spec)
+    local count = #recipients
+    add(address, "to", sender, recipients, seen)
+    if #recipients == count then error("duplicate group reply recipient", 0) end
+  end
+  return stage_reply(sender, original, recipients, text, record)
 end
 
 local function compose(sender, request)
@@ -216,6 +245,7 @@ function M.run(sender, request)
     return managed.send(owner, request, original, request.recipients, true)
   end
   if request.kind == "reply_all" then return reply_all(owner, request) end
+  if request.kind == "reply_many" then return reply_many(owner, request) end
   if request.kind == "send_many" or request.kind == "forward" then return compose(owner, request) end
   error("unknown operator mail request", 0)
 end
