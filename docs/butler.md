@@ -778,6 +778,17 @@ An alias deny matches only when the invite carries that canonical alias; use
 are ignored with a warning. An open-mode join records
 `room=ROOM_ID how=invite inviter=@user:server`; allowlist-mode owner invites
 record `how=owner-invite`, and operator `join` records `how=operator`.
+Room IDs come in two forms: `!local:server`, and from room version 12 a form
+with no server part, `!` followed by the 43-character URL-safe base64 hash of
+the room's create event (for example
+`!Nhcu5BS-UMnFX7hBVfVSoXiD7OgH6iRT-xyIuqDnpYQ`). Both work in joins, `room=`,
+`notify_room=`, `deny_room=` and `mark-all`; anything else is refused. A room ID
+without a server part names no room server, so for an open-mode invite to such a
+room `deny_server` checks the server of the room's creator when the invite
+carries the `m.room.create` event, and otherwise only the inviter and alias
+servers; `deny_room=!ROOM_ID` always blocks the room itself. Joins send no `via`
+server: joining a room this homeserver is not in, by ID or alias and without an
+invite, can fail with M_FORBIDDEN; invite the bot first, then retry.
 Operators can join with a room ID, `#alias:server`, or a public room name. An
 alias is saved as a display label; it does not grant trust. A public name joins
 only when exactly one public room matches; multiple matches are listed for the
