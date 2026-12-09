@@ -1269,6 +1269,8 @@ an uncertain outcome requires inspection before a new request.
           .. '  remuda butler send --from <from> <to> <message...> | --from <from> --file PATH <to>\n'
           .. '  To send to another cluster node: remuda butler send MEMBER@NODE "message"',
         run = function(_, args, caller) return host._butler_command_run("send", args, caller) end },
+      { id = "mail-status", order = 41, verb = "mail-status", usage = "  remuda butler mail-status MESSAGE_ID",
+        run = function(_, args, caller) return host._butler_command_run("mail-status", args, caller) end },
       { id = "send-to-leader", order = 50, verb = "send-to-leader", usage = "  remuda butler send-to-leader [--done] <message...> | - | --file PATH\n"
           .. "  Without --done, creates no new auto-close request and keeps an earlier one.\n"
           .. "  To send text that starts with -, put -- first: remuda butler send-to-leader -- -text",

@@ -55,7 +55,7 @@ local USAGE_SECTIONS = {
       .. " (example: remuda butler --agent codex)\n"
       .. "  --headless    start without entering the Remuda TUI\n"
       .. "  An existing root keeps its kind." },
-  { id = "mail", title = "Mail", verbs = { "send", "send-to-leader", "send-to-user", "inbox", "inbox-ready", "reply", "new-topic", "forward" } },
+  { id = "mail", title = "Mail", verbs = { "send", "mail-status", "send-to-leader", "send-to-user", "inbox", "inbox-ready", "reply", "new-topic", "forward" } },
   { id = "sessions", title = "Sessions and teams",
     verbs = { "sessions", "agents", "launch", "topic", "team", "close", "compact" } },
   { id = "approvals", title = "Approvals", verbs = { "approvals", "approve", "deny", "request-text-approval", "approve-text" } },
@@ -893,10 +893,26 @@ command(40, "send", '  remuda butler send <to> <message...> | <to> - | --file PA
     return cli_result(function() error("cannot send with a different sender", 0) end)
   end
   local operator_inbox = remuda._butler_operator_inbox
-  if from == OPERATOR and operator_inbox and operator_inbox.enabled() and not to:find("@", 1, true) then
-    return cli_result(function() return operator_inbox.cli_send(to, body) end)
+  if from == OPERATOR and operator_inbox then
+    local member, node = to:match("^([^@]+)@([^@]+)$")
+    if node then return cli_result(function() return operator_inbox.cli_send_remote(member, node, body) end) end
+    if operator_inbox.enabled() and not to:find("@", 1, true) then
+      return cli_result(function() return operator_inbox.cli_send(to, body) end)
+    end
   end
   return cli_result(function() return remuda._butler_send(from, to, body) end)
+end)
+command(41, "mail-status", "  remuda butler mail-status MESSAGE_ID", function(args, caller)
+  if args[2] == "--help" then
+    return "Usage: remuda butler mail-status MESSAGE_ID\nCheck whether your remote mail is queued, accepted or rejected."
+  end
+  local id = args[2]
+  if #args ~= 2 or not remuda._butler_identity.is_ulid(id) then return nil end
+  return cli_result(function()
+    local member = current_agent(caller)
+    if not member then return remuda._butler_operator_inbox.cli_mail_status(id) end
+    return remuda._butler_peer_outbox.report(id, remuda._butler_identity.mail_id(member, false))
+  end)
 end)
 local SEND_TO_LEADER_CLI_SPEC = {
   name = "remuda butler",

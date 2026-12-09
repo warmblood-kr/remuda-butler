@@ -373,6 +373,12 @@ function M.prepare_peer_outbox(db)
       next_attempt INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, recipient_id TEXT,
       FOREIGN KEY (sender, message_id) REFERENCES simple_inbox (recipient, message_id)
     )]])
+    local columns = checked(db, 'query', 'PRAGMA table_info(peer_inbox_outbox)')
+    local has_rejection = false
+    for _, column in ipairs(columns) do
+      if column.name == 'rejection' then has_rejection = true end
+    end
+    if not has_rejection then checked(db, 'exec', 'ALTER TABLE peer_inbox_outbox ADD COLUMN rejection TEXT') end
     checked(db, 'exec', [[CREATE INDEX IF NOT EXISTS peer_inbox_outbox_due
       ON peer_inbox_outbox (next_attempt) WHERE recipient_id IS NULL]])
   end)
@@ -390,13 +396,21 @@ end
 
 function M.due_peer_outbox(db, now, limit)
   return db:query([[SELECT message_id, node, payload, attempts FROM peer_inbox_outbox
-    WHERE recipient_id IS NULL AND next_attempt <= ? ORDER BY next_attempt, rowid LIMIT ?]], {now, limit})
+    WHERE recipient_id IS NULL AND rejection IS NULL AND next_attempt <= ?
+    ORDER BY next_attempt, rowid LIMIT ?]], {now, limit})
 end
 
-function M.peer_outbox_outcome(db, id)
-  local rows, err = db:query('SELECT node, recipient_id FROM peer_inbox_outbox WHERE message_id = ?', {id})
+function M.peer_outbox_outcome(db, id, sender)
+  local rows, err = db:query([[SELECT node, recipient_id, rejection FROM peer_inbox_outbox
+    WHERE message_id = ?1 AND (?2 = '' OR sender = ?2)]], {id, sender or ''})
   if not rows then return nil, err end
   return rows[1]
+end
+
+function M.reject_peer_outbox(db, id, reason)
+  -- An older reader of this DB must not retry a final rejection either.
+  return db:exec([[UPDATE peer_inbox_outbox SET rejection = ?, next_attempt = 9223372036854775807
+    WHERE message_id = ? AND recipient_id IS NULL AND rejection IS NULL]], {reason, id})
 end
 
 function M.accept_peer_outbox(db, id, recipient_id)
@@ -577,6 +591,13 @@ function M.mark_read(db, recipient, id, receipt, receipt_id)
   end
   return db:exec('UPDATE simple_inbox SET is_read = 1 WHERE recipient = ? AND message_id = ? AND is_read = 0',
     {recipient, id})
+end
+
+function M.mark_peer_read(db, recipient, id, receipt_id)
+  return transaction(db, function()
+    local ok, err = M.mark_read(db, recipient, id, true, receipt_id)
+    if not ok then error(err, 0) end
+  end)
 end
 
 -- A ready pull is reserved on the same inbox connection before its payload

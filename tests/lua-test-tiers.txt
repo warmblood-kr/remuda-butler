@@ -181,6 +181,7 @@ deep tests/lua/butler_launch_guards_test.lua
 deep tests/lua/butler_launch_readiness_retry_test.lua
 deep tests/lua/butler_mail_parity_test.lua
 deep tests/lua/butler_mail_test.lua
+fast tests/butler_cluster_mail_route.lua
 deep tests/lua/butler_matrix_cli_help_test.lua
 deep tests/lua/butler_matrix_cli_spec_fallback_test.lua
 deep tests/lua/butler_matrix_guidance_test.lua

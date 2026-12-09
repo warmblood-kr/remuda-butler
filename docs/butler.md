@@ -440,16 +440,27 @@ using its node name or ID from `remuda cluster nodes`.
 remuda butler send worker@studio "Please check the build."
 ```
 
-Both nodes need the cluster-mail versions of Remuda and Butler. The recipient
-must be a registered member on a reachable node. A queued message ID confirms
-the receiving Butler saved the message. When the recipient fetches it with
-`remuda butler inbox`, a read receipt with the original message ID returns to
-the sender's Butler inbox. An operator outside a Butler session can send mail
-but has no sender inbox for the read receipt.
-To answer cluster mail, send a new message to the sender's member address.
+With compatible Butler versions on both nodes and a sending Remuda supporting
+recipient pinning, answer from the recipient's inbox using the usual command.
 
-Remote sends must fit in one cluster request frame. The command reports an
-oversized body, unreachable node, or unconfirmed delivery as an error.
+```sh
+remuda butler inbox MESSAGE_ID
+remuda butler reply MESSAGE_ID "The build passed."
+remuda butler mail-status MESSAGE_ID
+```
+
+`reply` and MCP `butler_reply` keep each answer in the original thread. A queued
+message is saved in the sender's outbox. `mail-status` on the sender's node can
+confirm that the recipient inbox accepted it. A separate read receipt returns
+when the recipient reads the message. Operators can use the same commands from
+a local terminal. The first supported remote send creates the local operator
+mailbox if needed, independently of Browser pairing.
+
+Older peers can still exchange ordinary messages. The CLI labels those sends
+`unthreaded cluster mail`. To continue an older message, start a new thread.
+If the recipient cannot be verified, the send fails before sending the body.
+An already queued message is retried with the same ID and recipient after a
+timeout. Remote messages must fit in one cluster request frame.
 
 ## Handoff letters
 

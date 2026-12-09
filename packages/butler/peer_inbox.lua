@@ -1,5 +1,5 @@
--- Threaded peer mail is data from the authenticated native listener. Legacy
--- aliases and receipt delivery stay on the separate cluster_mail path.
+-- Threaded peer mail arrives from the authenticated native listener.
+-- cluster_mail resolves member aliases and carries read receipts.
 local config = assert(remuda._butler_peer_inbox_config)
 local core_caller = assert(config.principal.core_caller)
 local outbox = {}
@@ -36,13 +36,14 @@ local function fields(value, allowed)
   return true
 end
 
-local ENVELOPE = {version=true, kind=true, id=true, created_at=true, subject=true, text=true,
+local ENVELOPE = {version=true, kind=true, id=true, created_at=true, subject=true, text=true, read_receipt=true,
   thread_id=true, in_reply_to=true, from=true, to=true}
 local ADDRESS = {kind=true, id=true, session=true, instance_id=true}
 
 local function validate(message, source)
   if not fingerprint(source) or not fields(message, ENVELOPE) or message.version ~= 2 or not id(message.id)
-      or not id(message.thread_id) or type(message.created_at) ~= "string"
+      or not id(message.thread_id) or (message.read_receipt ~= nil and message.read_receipt ~= true)
+      or type(message.created_at) ~= "string"
       or not message.created_at:match("^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%dZ$")
       or type(message.subject) ~= "string" or message.subject == "" or #message.subject > 512
       or message.subject:find("%c") or type(message.text) ~= "string" or message.text == ""
@@ -52,15 +53,18 @@ local function validate(message, source)
     error("invalid peer inbox envelope", 0)
   end
   local from, to = message.from, message.to
+  local from_session = from.kind == "session" and label(from.instance_id)
+  local to_session = to.kind == "session" and label(to.session) and label(to.instance_id)
   if message.kind == "send" and message.thread_id == message.id and message.in_reply_to == nil
-      and from.kind == "operator" and from.instance_id == nil and to.kind == "session"
-      and label(to.session) and label(to.instance_id) and (to.id == nil or id(to.id)) then return end
+      and to_session then
+    if from.kind == "operator" and from.instance_id == nil and (to.id == nil or id(to.id)) then return end
+    if from_session and id(to.id) then return end
+  end
   if message.kind == "reply" and id(message.in_reply_to) and message.in_reply_to ~= message.id
       and message.thread_id ~= message.id then
-    if from.kind == "session" and label(from.instance_id)
+    if from_session
         and to.kind == "operator" and id(to.id) and to.session == nil and to.instance_id == nil then return end
-    if from.kind == "operator" and from.instance_id == nil and to.kind == "session"
-        and id(to.id) and label(to.session) and label(to.instance_id) then return end
+    if to_session and id(to.id) and (from_session or from.kind == "operator" and from.instance_id == nil) then return end
   end
   error("invalid peer inbox message direction or thread", 0)
 end
@@ -68,8 +72,11 @@ end
 local function live_target(target)
   local principal = config.principal.resolve({kind="session", session=target.session, instance_id=target.instance_id})
   local agent = principal.tag == "member" and config.bus.agents[principal.alias]
-  if not agent or not config.principal.enforcing(agent) or not config.principal.live(agent)
-      or target.id ~= nil and target.id ~= principal.id then
+  local known = target.id and (config.bus.identity_ids or {})[target.id]
+  if (known and known.ended_at) or (agent and target.id and target.id ~= principal.id) then
+    error("Butler direct mail rejected: recipient session changed", 0)
+  end
+  if not agent or not config.principal.enforcing(agent) or not config.principal.live(agent) then
     error("peer inbox target is not the current registered session", 0)
   end
   local address = config.identity.mail_address(principal.alias)
@@ -138,13 +145,19 @@ local function session_reply_target(message, source)
   local to = parent and parent.to and parent.to[1]
   local from = parent and parent.from
   local host = "cluster:" .. source
-  local sent = same_session(from, recipient) and same_operator(to, host, message.from.id)
-  local received = same_operator(from, host, message.from.id) and same_session(to, recipient)
+  local sender = message.from
+  local remote = {host=host, id=sender.id, session=sender.session, instance_id=sender.instance_id}
+  local function matches_sender(address)
+    if sender.kind == "operator" then return same_operator(address, host, sender.id) end
+    return same_session(address, remote)
+  end
+  local sent = same_session(from, recipient) and matches_sender(to)
+  local received = matches_sender(from) and same_session(to, recipient)
   if not (direct_parent(parent, message.in_reply_to) and (sent or received)) then
-    error("peer inbox reply has no authorized sent parent", 0)
+    error("Butler direct mail rejected: no authorized reply parent", 0)
   end
   local references = references_for(parent)
-  if references[1] ~= message.thread_id then error("peer inbox reply thread does not match its parent", 0) end
+  if references[1] ~= message.thread_id then error("Butler direct mail rejected: reply thread does not match parent", 0) end
   return recipient, references
 end
 
@@ -162,15 +175,17 @@ local function receive(message, source)
   end
   validate(message, source)
   local sender, target = message.from, message.to
-  local metadata = remuda.json.encode(remuda.json.array({message.version, message.kind,
+  local fields = {message.version, message.kind,
     message.created_at, message.subject, message.thread_id, message.in_reply_to or "",
     sender.kind, sender.id, sender.session, sender.instance_id or "",
-    target.kind, target.id or "", target.session or "", target.instance_id or ""}))
+    target.kind, target.id or "", target.session or "", target.instance_id or ""}
+  if message.read_receipt then fields[#fields + 1] = true end
+  local metadata = remuda.json.encode(remuda.json.array(fields))
   local prior, err = config.mail.peer_delivery(source, message.id)
   if err then error("cannot read the peer inbox delivery: " .. tostring(err), 0) end
   if prior then
     if prior.metadata ~= metadata or prior.body ~= message.text then
-      error("peer inbox message ID already has different content", 0)
+      error("Butler direct mail rejected: message ID already has different content", 0)
     end
     return {message_id=message.id, recipient_id=prior.recipient_id}
   end
@@ -181,7 +196,7 @@ local function receive(message, source)
   local from = {host="cluster:" .. source, kind=sender.kind, id=sender.id, alias=sender.session,
     session=sender.session, instance_id=sender.instance_id}
   local committed, why = config.mail.queue_peer(from, recipient, message, references,
-    {source=source, metadata=metadata, recipient_id=recipient.id})
+    {source=source, metadata=metadata, recipient_id=recipient.id, read_receipt=message.read_receipt})
   if not committed then error(why, 0) end
   if target.kind == "session" then pcall(config.notify, committed, recipient) end
   return {message_id=committed.id, recipient_id=recipient.id}
@@ -192,6 +207,27 @@ local function transport()
   if cluster and type(cluster._peer_inbox_start) == "function" and type(cluster._peer_inbox_poll) == "function" then
     return cluster
   end
+end
+
+function outbox.available()
+  return config.simple ~= nil and transport() ~= nil
+end
+
+function outbox.resolve(member)
+  if not outbox.available() then return {status="unsupported"} end
+  local found, _, agent = pcall(config.identity.mail_id, member, false)
+  if not (found and agent and config.principal.enforcing(agent) and config.principal.live(agent)) then
+    return {status="unknown-member"}
+  end
+  return {status="resolved", id=agent.id, session=agent.session_name, instance_id=agent.instance_id}
+end
+
+local function session_sender(sender)
+  local agent = config.bus.agents[sender.alias]
+  if not agent or agent.id ~= sender.id or not config.principal.enforcing(agent) or not config.principal.live(agent) then
+    error("threaded peer mail requires the registered session's exact instance", 0)
+  end
+  return {kind="session", id=sender.id, session=agent.session_name, instance_id=agent.instance_id}
 end
 
 local function stage(sender, recipient, message, references, node, request)
@@ -215,10 +251,14 @@ end
 
 function outbox.send(sender, target, text, subject, request)
   local message_id = config.mail.new_message_id()
+  local from = sender.kind == "operator" and {kind="operator", id=sender.id, session=sender.session}
+    or session_sender(sender)
+  sender.kind, sender.session, sender.instance_id = from.kind, from.session, from.instance_id
   local wire = {version=2, kind="send", id=message_id, thread_id=message_id, text=text,
+    read_receipt=target.read_receipt,
     subject=subject or "Message from " .. sender.alias, created_at=os.date("!%Y-%m-%dT%H:%M:%SZ"),
-    from={kind="operator", id=sender.id, session=sender.session},
-    to={kind="session", session=target.session, instance_id=target.instance_id}}
+    from=from, to={kind="session", id=target.id ~= "" and target.id or nil,
+      session=target.session, instance_id=target.instance_id}}
   return stage(sender, target, wire, nil, target.host:sub(9), request)
 end
 
@@ -254,7 +294,8 @@ function outbox.operator_reply(sender, target, message_id, text, request)
   end
   if same_operator(from, "local", sender.id) then
     target.id = follow_up_recipient(parent, target)
-  elseif from and from.kind == "session" and id(from.id) and from.host == target.host
+  elseif parent.to and same_operator(parent.to[1], "local", sender.id)
+      and from and from.kind == "session" and id(from.id) and from.host == target.host
       and from.session == target.session and from.instance_id == target.instance_id then
     target.id = from.id
   else
@@ -263,6 +304,7 @@ function outbox.operator_reply(sender, target, message_id, text, request)
   target.kind = "session"
   local references = references_for(parent)
   local wire = {version=2, kind="reply", id=config.mail.new_message_id(), thread_id=references[1],
+    read_receipt=parent.read_receipt,
     in_reply_to=parent.id, text=text, subject=reply_subject(parent), created_at=os.date("!%Y-%m-%dT%H:%M:%SZ"),
     from={kind="operator", id=sender.id, session=sender.session},
     to={kind="session", id=target.id, session=target.session, instance_id=target.instance_id}}
@@ -270,36 +312,43 @@ function outbox.operator_reply(sender, target, message_id, text, request)
 end
 
 function outbox.reply(sender, message_id, text)
-  local agent = config.bus.agents[sender.alias]
-  if not agent or agent.id ~= sender.id or not config.principal.enforcing(agent) or not config.principal.live(agent) then
-    error("threaded peer reply requires the registered session that received this message", 0)
-  end
+  local from = session_sender(sender)
   local row, err = config.mail.operator_message(sender.id, message_id)
   if err then error("cannot read the peer inbox parent: " .. tostring(err), 0) end
   local parent = row and remuda.json.decode(row.envelope)
   local recipient = parent and parent.from
   local target = parent and parent.to and parent.to[1]
   local node = recipient and recipient.host:match("^cluster:(.+)$")
-  if not (parent and parent.peer_thread == 2 and parent.id == message_id
-      and recipient and recipient.kind == "operator" and fingerprint(node)
-      and target and target.id == sender.id and target.session == agent.session_name
-      and target.instance_id == agent.instance_id) then
+  if not (direct_parent(parent, message_id) and recipient and fingerprint(node)
+      and target and target.host == "local" and target.id == from.id and target.session == from.session
+      and target.instance_id == from.instance_id) then
     error("threaded peer reply requires a mail delivered to this exact session", 0)
   end
   local references = references_for(parent)
-  sender.session, sender.instance_id = agent.session_name, agent.instance_id
+  sender.kind, sender.session, sender.instance_id = from.kind, from.session, from.instance_id
+  local to = {kind=recipient.kind, id=recipient.id}
+  if recipient.kind == "session" then to.session, to.instance_id = recipient.session, recipient.instance_id end
   local wire = {version=2, kind="reply", id=config.mail.new_message_id(),
+    read_receipt=parent.read_receipt,
     thread_id=references[1], in_reply_to=parent.id, text=text, subject=reply_subject(parent), created_at=os.date("!%Y-%m-%dT%H:%M:%SZ"),
-    from={kind="session", id=sender.id, session=sender.session, instance_id=sender.instance_id},
-    to={kind="operator", id=recipient.id}}
+    from=from, to=to}
   return {id=stage(sender, recipient, wire, references, node), peer_reply=true}
 end
 
-function outbox.status(message_id)
+function outbox.status(message_id, sender_id)
   local store, db = outbox_store()
-  local saved, err = store.peer_outbox_outcome(db, message_id)
-  if not saved then error("cannot read peer outbox status: " .. tostring(err), 0) end
+  local saved, err = store.peer_outbox_outcome(db, message_id, sender_id and config.mail.storage_key(sender_id))
+  if err then error("cannot read peer outbox status: " .. tostring(err), 0) end
+  if not saved then error("message is not in your peer outbox", 0) end
+  if saved.rejection then return "rejected", saved.rejection end
   return saved.recipient_id and "accepted" or "queued"
+end
+
+function outbox.report(message_id, sender_id)
+  local state, reason = outbox.status(message_id, sender_id)
+  if state == "accepted" then return "accepted " .. message_id .. " by the recipient inbox" end
+  if state == "rejected" then return "rejected " .. message_id .. ": " .. reason end
+  return "queued " .. message_id .. "; recipient storage is unconfirmed"
 end
 
 local function retry(store, db, job, now)
@@ -319,8 +368,13 @@ function outbox.tick()
     else
       running[message_id] = nil
       local decoded, ack = pcall(remuda.json.decode, answer)
-      if called and decoded and type(ack) == "table" and ack.message_id == message_id and id(ack.recipient_id) then
+      local reason = type(err) == "string" and (err:match("^Butler direct mail rejected: ([^\n]+)")
+        or err:match("^runtime error: Butler direct mail rejected: ([^\n]+)"))
+      if called and decoded and type(ack) == "table" and ack.message_id == message_id and id(ack.recipient_id)
+          and (not job.expected_recipient or job.expected_recipient == ack.recipient_id) then
         store.accept_peer_outbox(db, message_id, ack.recipient_id)
+      elseif called and reason then
+        store.reject_peer_outbox(db, message_id, reason)
       else
         retry(store, db, job, now)
       end
@@ -334,6 +388,7 @@ function outbox.tick()
       local started, handle = pcall(cluster._peer_inbox_start, job.node, job.payload)
       if started and type(handle) == "number" then
         job.handle = handle
+        job.expected_recipient = remuda.json.decode(job.payload).to.id
         running[job.message_id] = job
         active = active + 1
         if active == MAX_JOBS then break end

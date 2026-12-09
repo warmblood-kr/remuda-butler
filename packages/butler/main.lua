@@ -763,7 +763,16 @@ local function butler_matrix()
   return remuda.butler and remuda.butler.matrix
 end
 remuda._butler_cluster_mail_config = {
-  mail = mail, mail_id = mail_id, address = mail_address, address_by_id = mail_address_by_id,
+  mail = mail, mail_id = mail_id, address = mail_address,
+  address_by_id = function(id)
+    local member = mail_address_by_id(id)
+    if member then return member end
+    local operator = remuda._butler_operator_inbox
+    if operator.enabled() then
+      local owner = operator.configured_owner()
+      if owner.id == id then return owner end
+    end
+  end,
   notify = function(message, recipient, kind)
     notify_mail_delivery({ from = message.from, kind = kind }, message, recipient.id)
     take_delivery_notice_result(message, recipient.alias)
@@ -795,7 +804,7 @@ remuda.exec("butler/managed_threads")
 remuda._butler_read_receipts_config = {
   simple = simple,
   mail = mail,
-  reader_address = mail_address_by_id,
+  reader_address = remuda._butler_cluster_mail_config.address_by_id,
   cluster_receipt = remuda._butler_cluster_mail.receipt,
   matrix = {
     available = function()

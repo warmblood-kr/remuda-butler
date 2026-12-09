@@ -13,6 +13,10 @@ local function label(value)
     and not value:find("[%c/\\]")
 end
 
+local function peer_label(value)
+  return type(value) == "string" and #value <= 256 and value ~= "" and not value:find("%c")
+end
+
 local function start(node, envelope)
   local cluster = remuda.cluster
   if not cluster or type(cluster._butler_mail_start) ~= "function" then
@@ -26,15 +30,18 @@ local function envelope(from, to, text, id, created_at, receipt_of)
     id = id, created_at = created_at, receipt_of = receipt_of }
 end
 
-function M.send(from, node, to, text)
-  if not (label(node) or node:match("^SHA256:[A-Za-z0-9+/=_-]+$")) or not label(to) then error("use MEMBER@NODE for cluster mail", 0) end
+local function send_legacy(reply, from, node, to, text)
   local id = mail.new_message_id()
-  local reply = remuda.pending({ timeout = 20 })
-  local job = start(node, envelope(from, to, text, id, os.date("!%Y-%m-%dT%H:%M:%SZ")))
+  -- A legacy operator send had no addressable sender. Keep its receipt
+  -- behavior until both nodes can verify the operator's recorded sent copy.
+  if from.kind == "operator" then from = {id="", alias=from.alias} end
+  local ok, job = pcall(start, node, envelope(from, to, text, id, os.date("!%Y-%m-%dT%H:%M:%SZ")))
+  if not ok then return reply:resolve(1, "", tostring(job) .. "\n") end
   local function poll()
     local accepted, why = remuda.cluster._butler_mail_poll(job)
     if accepted == id then
-      return reply:resolve(0, "queued " .. id .. " for " .. to .. "@" .. node .. "\n", "")
+      return reply:resolve(0, "queued " .. id .. " for " .. to .. "@" .. node
+        .. " (unthreaded cluster mail)\n", "")
     end
     if accepted or why then
       return reply:resolve(1, "", "Butler cluster mail " .. id .. ": "
@@ -43,13 +50,62 @@ function M.send(from, node, to, text)
     remuda.after(0.1, poll)
   end
   remuda.after(0.1, poll)
+end
+
+function M.send(from, node, to, text)
+  if not (label(node) or node:match("^SHA256:[A-Za-z0-9+/=_-]+$")) or not label(to) then error("use MEMBER@NODE for cluster mail", 0) end
+  local reply = remuda.pending({ timeout = 20 })
+  local outbox = remuda._butler_peer_outbox
+  if not (identifier(from.id) and outbox and outbox.available()) then
+    send_legacy(reply, from, node, to, text)
+    return reply
+  end
+  local job, peer = start(node, {resolve=1, to=to})
+  if not peer then
+    send_legacy(reply, from, node, to, text)
+    return reply
+  end
+  local function poll()
+    local answer, why = remuda.cluster._butler_mail_poll(job)
+    if not answer and not why then return remuda.after(0.1, poll) end
+    if not answer then
+      -- The probe has no body and is deliberately invalid to old Butler.
+      -- Only its explicit validation refusal permits starting legacy mail.
+      local problem = (why:match("^([^\n]+)") or ""):gsub("^runtime error: ", "")
+      if problem == "invalid Butler cluster mail envelope" then
+        return send_legacy(reply, from, peer, to, text)
+      end
+      return reply:resolve(1, "", "Butler could not verify the remote address: " .. why .. "\n")
+    end
+    local decoded, target = pcall(remuda.json.decode, answer)
+    if decoded and type(target) == "table" and target.status == "unsupported" then
+      return send_legacy(reply, from, peer, to, text)
+    end
+    if not (decoded and type(target) == "table" and target.status == "resolved"
+        and identifier(target.id) and (not identifier(to) or to == target.id)
+        and peer_label(target.session) and peer_label(target.instance_id)) then
+      local reason = type(target) == "table" and target.status == "unknown-member" and "member is not registered on that node"
+        or "peer did not return a verified member address"
+      return reply:resolve(1, "", "Butler could not verify the remote address: " .. reason .. "\n")
+    end
+    target.host, target.kind, target.read_receipt = "cluster:" .. peer, "session", true
+    local ok, id = pcall(outbox.send, from, target, text)
+    if not ok then return reply:resolve(1, "", tostring(id) .. "\n") end
+    return reply:resolve(0, "queued " .. id .. " for peer delivery\n", "")
+  end
+  remuda.after(0.1, poll)
   return reply
 end
 
 function M.receive(source, serialized)
   local e = remuda.json.decode(serialized)
-  if type(source) ~= "string" or not source:match("^SHA256:[A-Za-z0-9+/=_-]+$")
-      or type(e) ~= "table" or not identifier(e.id) or not label(e.to)
+  if type(source) ~= "string" or not source:match("^SHA256:[A-Za-z0-9+/=_-]+$") or type(e) ~= "table" then
+    error("invalid Butler cluster mail envelope", 0)
+  end
+  if e.resolve == 1 and label(e.to) and e.text == nil then
+    return remuda.json.encode(remuda._butler_peer_outbox.resolve(e.to))
+  end
+  if not identifier(e.id) or not label(e.to)
       or not label(e.sender_alias) or (e.sender_id ~= "" and not identifier(e.sender_id))
       or type(e.text) ~= "string" or #e.text == 0 or #e.text > 65536
       or e.text:find("[%z\1-\8\11\12\14-\31\127]")
@@ -62,6 +118,22 @@ function M.receive(source, serialized)
   local recipient
   if e.receipt_of then
     recipient = config.address_by_id(e.to)
+    if recipient and remuda._butler_peer_outbox.available() then
+      local row, why = mail.operator_message(recipient.id, e.receipt_of)
+      if why then error("cannot verify the receipt's original mail: " .. tostring(why), 0) end
+      local original = row and remuda.json.decode(row.envelope)
+      if original and original.peer_thread == 2 then
+        local to = original.to[1]
+        if not (original.read_receipt and original.from.id == recipient.id and original.from.host == "local"
+            and to and to.host == "cluster:" .. source and to.id == e.sender_id) then
+          error("read receipt does not match the original peer mail", 0)
+        end
+      elseif recipient.kind == "operator" then
+        error("read receipt has no original peer mail", 0)
+      end
+    elseif recipient and recipient.kind == "operator" then
+      error("cannot verify an operator read receipt without the peer inbox", 0)
+    end
   else
     local _, live = config.mail_id(e.to, false)
     recipient = config.address(live.alias)
