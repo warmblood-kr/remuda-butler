@@ -76,6 +76,21 @@ local function subject(name,run,without_provider)
   _G.remuda,_G._butler_session_trace=original,trace
   if not ok then error(why,0)end
 end
+T.test('input status encodes empty and filtered receipt lists as JSON arrays',function()
+ subject('empty-status',function(s)
+  local cli=dofile('packages/butler/input_queue_cli.lua')
+  local operator={tag='operator'}
+  T.eq(cli.cli({'status'},operator),'[]')
+  s.request('AE04','private input')
+  T.eq(cli.cli({'status','unknown'},operator),'[]')
+  local id=s.queue.status()[1].id
+  local status=remuda.json.decode(cli.cli({'status',id},operator))
+  T.eq(#status,1)
+  T.eq(status[1].id,id)
+  T.eq(pcall(cli.cli,{'status'},{tag='member'}),false)
+ end,true)
+end)
+
 T.test('approved FIFO retains waiting first and later requests beyond TTL',function()
  subject('fifo',function(s)
   s.bus.pending_tasks.codex=true
