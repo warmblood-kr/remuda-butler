@@ -19,6 +19,10 @@ local function fingerprint(value)
   return type(value) == "string" and #value <= 120 and value:match("^SHA256:[A-Za-z0-9+/=_-]+$")
 end
 
+local function reject(reason)
+  error("Butler direct mail rejected: " .. reason, 0)
+end
+
 local function outbox_store()
   local simple = config.simple
   if not simple then error("threaded peer mail requires SQLite", 0) end
@@ -74,7 +78,7 @@ local function live_target(target)
   local agent = principal.tag == "member" and config.bus.agents[principal.alias]
   local known = target.id and (config.bus.identity_ids or {})[target.id]
   if (known and known.ended_at) or (agent and target.id and target.id ~= principal.id) then
-    error("Butler direct mail rejected: recipient session changed", 0)
+    reject("recipient session changed")
   end
   if not agent or not config.principal.enforcing(agent) or not config.principal.live(agent) then
     error("peer inbox target is not the current registered session", 0)
@@ -111,7 +115,7 @@ end
 
 local function reply_target(message, source)
   local owner = config.configured_owner()
-  if message.to.id ~= owner.id then error("peer inbox reply has no authorized sent parent", 0) end
+  if message.to.id ~= owner.id then reject("no authorized sent parent") end
   local row, err = config.mail.operator_message(owner.id, message.in_reply_to)
   if err then error("cannot read the peer reply parent: " .. tostring(err), 0) end
   local parent = row and remuda.json.decode(row.envelope)
@@ -121,7 +125,7 @@ local function reply_target(message, source)
       and sender and sender.host == "local" and sender.kind == "operator" and sender.id == owner.id
       and sent and sent.host == "cluster:" .. source and sent.session == message.from.session
       and sent.instance_id == message.from.instance_id and (sent.id == "" or sent.id == message.from.id)) then
-    error("peer inbox reply has no authorized sent parent", 0)
+    reject("no authorized sent parent")
   end
   if sent.id == "" then
     local store, db = outbox_store()
@@ -130,10 +134,10 @@ local function reply_target(message, source)
     if not outcome or outcome.node ~= source or not outcome.recipient_id then
       error("peer inbox reply parent delivery is unconfirmed", 0)
     end
-    if outcome.recipient_id ~= message.from.id then error("peer inbox reply has no authorized sent parent", 0) end
+    if outcome.recipient_id ~= message.from.id then reject("no authorized sent parent") end
   end
   local references = references_for(parent)
-  if references[1] ~= message.thread_id then error("peer inbox reply thread does not match its parent", 0) end
+  if references[1] ~= message.thread_id then reject("peer inbox reply thread does not match its parent") end
   return owner, references
 end
 
@@ -154,10 +158,10 @@ local function session_reply_target(message, source)
   local sent = same_session(from, recipient) and matches_sender(to)
   local received = matches_sender(from) and same_session(to, recipient)
   if not (direct_parent(parent, message.in_reply_to) and (sent or received)) then
-    error("Butler direct mail rejected: no authorized reply parent", 0)
+    reject("no authorized sent parent")
   end
   local references = references_for(parent)
-  if references[1] ~= message.thread_id then error("Butler direct mail rejected: reply thread does not match parent", 0) end
+  if references[1] ~= message.thread_id then reject("peer inbox reply thread does not match its parent") end
   return recipient, references
 end
 
@@ -185,7 +189,7 @@ local function receive(message, source)
   if err then error("cannot read the peer inbox delivery: " .. tostring(err), 0) end
   if prior then
     if prior.metadata ~= metadata or prior.body ~= message.text then
-      error("Butler direct mail rejected: message ID already has different content", 0)
+      reject("message ID already has different content")
     end
     return {message_id=message.id, recipient_id=prior.recipient_id}
   end
