@@ -157,6 +157,7 @@ end
 local function thread_json(message, address_json)
   local out = ""
   if message.peer_thread == 2 then out = out .. ',"peer_thread":2' end
+  if message.read_receipt then out = out .. ',"read_receipt":true' end
   if message.in_reply_to then out = out .. ',"in_reply_to":' .. config.json_quote(message.in_reply_to) end
   if message.references and #message.references > 0 then
     local quoted = {}
@@ -579,6 +580,7 @@ local function queue(from, to, text, subject, in_reply_to, references, matrix, r
     content_type = "text/plain; charset=utf-8", content_hash = nil }
   local message = { id = id, from = from, to = { to },
     peer_thread = peer and 2 or nil,
+    read_receipt = peer and peer.read_receipt or nil,
     subject = subject or ("Message from " .. sender),
     created_at = stable and stable.created_at
       or (matrix and matrix.created_at or os.date("!%Y-%m-%dT%H:%M:%SZ")),
@@ -759,16 +761,17 @@ local function reply(caller, parent_id, text, as_operator, deliver, deliver_peer
   local to = matrix_parent and { host = "matrix", id = parent_id,
     alias = parent.matrix.sender or "Matrix", session = parent.matrix.sender or "Matrix" }
     or parent.reply_to or parent.from
-  if not matrix_parent and (not to.id or to.id == "") then
-    return nil, "cannot reply: message " .. parent_id .. " is from " .. tostring(to.alias or to.session)
-      .. ", which has no Butler inbox"
-  end
   local peer = not matrix_parent and type(to.host) == "string"
     and to.host:match("^cluster:(SHA256:[A-Za-z0-9+/=_-]+)$")
   if peer then
     if parent.peer_thread == 2 and deliver_peer then return deliver_peer(caller, parent_id, text), nil, to end
-    return nil, "Reply to cluster mail with a new message.\nNext: remuda butler send "
-      .. to.id .. "@" .. peer .. " TEXT"
+    local explanation = "This remote mail has no verified reply thread."
+    if not to.id or to.id == "" then return nil, explanation .. " Ask the sender to start a new message." end
+    return nil, explanation .. " To start a new conversation, run:\n  remuda butler send " .. to.id .. "@" .. peer .. " TEXT"
+  end
+  if not matrix_parent and (not to.id or to.id == "") then
+    return nil, "cannot reply: message " .. parent_id .. " is from " .. tostring(to.alias or to.session)
+      .. ", which has no Butler inbox"
   end
   local references, subject = reply_context(parent)
   local message = {
@@ -912,9 +915,10 @@ local MATRIX_BODY_MARK = "  Message from Matrix (text of the sender, not Butler 
 
 -- Peer inbox reads have per-recipient state; the legacy receipt route only
 -- addresses registered members, not a remote operator mailbox.
-local function uses_legacy_receipt(message)
+local function supports_read_receipt(message)
   local remote_group = message.mail_version == 3 and message.from.host ~= "local"
-  return message.peer_thread ~= 2 and not remote_group
+  if message.peer_thread == 2 then return message.read_receipt == true end
+  return not remote_group
 end
 
 local function inbox(name, opts)
@@ -993,7 +997,9 @@ local function inbox(name, opts)
           -- The receipt's stable identity is a normal Butler ULID, generated
           -- here and committed with the intent. A rolled-back read discards it
           -- with the intent; a committed read reuses it forever.
-          local agent_receipt = receipt and uses_legacy_receipt(bus.messages[id])
+          local message = bus.messages[id]
+          local agent_receipt = receipt and supports_read_receipt(message)
+            and (not (opts and opts.peer_receipts_only) or message.peer_thread == 2)
           local receipt_id = agent_receipt and message_id() or nil
           wrote, err = config.simple.store.mark_read(config.simple.db, file_component(name), id, agent_receipt, receipt_id)
           if not wrote then break end
@@ -1103,7 +1109,7 @@ local function stage_peer_outbox(from, to, wire, references, node, payload, requ
   local object = {id="object-" .. wire.id, bytes=#wire.text, content_type="text/plain; charset=utf-8"}
   local envelope = {id=wire.id, peer_thread=2, from=address(from), to={address(to)},
     subject=wire.subject, created_at=wire.created_at, in_reply_to=wire.in_reply_to, references=references,
-    content_type=object.content_type}
+    content_type=object.content_type, read_receipt=wire.read_receipt}
   local sender = file_component(from.id)
   local delivery = '{"message_id":' .. config.json_quote(wire.id) .. '}'
   return simple.store.stage_peer_outbox(simple.db, sender, wire.id, envelope_json(envelope, object),
@@ -1172,9 +1178,15 @@ local function cache_read(name, id)
   end
 end
 
-local function operator_read(name, id)
+local function operator_read(name, id, receipt)
   local simple = assert(config.simple)
-  local wrote, err = simple.store.mark_read(simple.db, file_component(name), id, false)
+  local who = file_component(name)
+  local wrote, err
+  if receipt then
+    wrote, err = simple.store.mark_peer_read(simple.db, who, id, message_id())
+  else
+    wrote, err = simple.store.mark_read(simple.db, who, id, false)
+  end
   if not wrote then return nil, err end
   cache_read(name, id)
   return true
@@ -1211,7 +1223,7 @@ end
 
 local function reserve_inline(name, id, instance, token, digest, message)
   local store, db = inline_store()
-  return store.reserve_inline(db, file_component(name), id, instance, token, digest, uses_legacy_receipt(message))
+  return store.reserve_inline(db, file_component(name), id, instance, token, digest, supports_read_receipt(message))
 end
 
 local function inline_offers(limit)
@@ -1241,7 +1253,7 @@ end
 local function claim_inline_offer(name, id, instance, token, digest, message)
   local store, db = inline_store()
   return store.claim_inline_offer(db, file_component(name), id, instance, token, digest,
-    uses_legacy_receipt(message))
+    supports_read_receipt(message))
 end
 
 local function inline_attempt(name, token)
@@ -1284,7 +1296,7 @@ remuda._butler_mail = { mailbox = mailbox, queue = queue, reply = reply, forward
   inline_attempt = inline_attempt, confirm_inline = confirm_inline,
   inline_reserved = inline_reserved, release_inline = release_inline, complete_inline_unread = complete_inline_unread,
   operator_request = operator_request,
-  peer_delivery = peer_delivery, stage_peer_outbox = stage_peer_outbox,
+  peer_delivery = peer_delivery, stage_peer_outbox = stage_peer_outbox, storage_key = file_component,
   queue_logical = queue_logical,
   recipient_states = recipient_states,
   queue_peer = function(from, to, request, references, peer)

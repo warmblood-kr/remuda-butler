@@ -164,11 +164,14 @@ local function find(owner_id, id)
   return row
 end
 
-local function open(owner_id, id)
-  local message = projection(find(owner_id, id), owner_id)
+local function open(owner_id, id, receipts)
+  local row = find(owner_id, id)
+  local message = projection(row, owner_id)
   if not message.is_read then
-    local ok, err = config.mail.operator_read(owner_id, id)
+    local receipt = receipts and remuda.json.decode(row.envelope).read_receipt == true
+    local ok, err = config.mail.operator_read(owner_id, id, receipt)
     if not ok then error("cannot mark the operator message read: " .. tostring(err), 0) end
+    if receipt then pcall(remuda._butler_read_receipts.drain) end
     message.is_read = true
   end
   return message
@@ -408,10 +411,26 @@ function M.cli_send_to_user(text, subject)
   return "queued " .. item.id .. " for operator"
 end
 
+function M.cli_send_remote(member, node, text)
+  if config.principal.resolve(core_caller()).tag ~= "operator" then
+    error("remote operator mail requires a local operator caller", 0)
+  end
+  local cluster = remuda.cluster
+  if not M.enabled() and config.simple and cluster and cluster._ensure_owner_mailbox then
+    cluster._ensure_owner_mailbox()
+  end
+  local sender = M.enabled() and owner() or config.identity.mail_address("operator")
+  return remuda._butler_cluster_mail.send(sender, node, member, text)
+end
+
 function M.cli_inbox(id)
   local from = owner()
-  if not id then return config.mail.inbox(from.id, {}) end
-  local item = open(from.id, id)
+  if not id then
+    local result = config.mail.inbox(from.id, {reader_id=from.id, peer_receipts_only=true})
+    pcall(remuda._butler_read_receipts.drain)
+    return result
+  end
+  local item = open(from.id, id, true)
   local header = "[" .. item.message_id .. " from " .. item.from.host .. "/" .. item.from.session
     .. " · " .. item.created_at .. "] " .. item.subject
   if item.in_reply_to then
@@ -420,12 +439,25 @@ function M.cli_inbox(id)
   return header .. "\n" .. item.text
 end
 
+function M.cli_mail_status(id)
+  return remuda._butler_peer_outbox.report(id, owner().id)
+end
+
 function M.cli_reply(id, text)
   local from = owner()
   if not config.identity.is_ulid(id) then return nil end
   local row, err = config.mail.operator_message(from.id, id)
   if err then error("cannot read the operator inbox: " .. tostring(err), 0) end
-  if row then return "queued " .. reply(from, id, remuda.json.decode(row.envelope), body(text)) end
+  if not row then return nil end
+  local parent = remuda.json.decode(row.envelope)
+  local peer = parent.from.host:match("^cluster:(.+)$")
+  if parent.peer_thread == 2 and peer then
+    local target = remuda._butler_peer_outbox.target({node=peer, session=parent.from.session,
+      instance_id=parent.from.instance_id})
+    local sent = remuda._butler_peer_outbox.operator_reply(from, target, id, body(text))
+    return "queued " .. sent .. " for peer delivery"
+  end
+  return "queued " .. reply(from, id, parent, body(text))
 end
 
 remuda._butler_operator_mail = M.run
