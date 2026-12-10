@@ -2159,6 +2159,9 @@ local function note_context_drop(alias, agent, instance)
 end
 function remuda._butler_deliver_notices()
   if not notice_image_current() then return false, "generation_changed" end
+  -- The inline worker owns automatic presentation in the loaded Butler.
+  -- Historic mail stays in the inbox without resending instructions on restart.
+  if remuda._butler_inline_mail then return end
   local now = notice_now()
   local session_instances = {}
   local live_sessions = {}
@@ -2308,13 +2311,15 @@ local function send_envelope(envelope, recipient)
     notify_mail_delivery(envelope, message)
     notice = take_delivery_notice_result(message, recipient.alias)
   end
-  if notice and notice.delivered then return "queued " .. message.id .. " and notified " .. recipient.alias, message.id end
+  if notice and notice.inline_pending then
+    return "queued " .. message.id .. " for " .. recipient.alias .. "; inline delivery pending", message.id
+  end
   if notice and notice.error then
     return "queued " .. message.id .. " for " .. recipient.alias .. "; terminal delivery deferred: " .. tostring(notice.error),
       message.id
   end
-  return "queued " .. message.id .. " for " .. recipient.alias
-    .. "; notice queued for its next eligible delivery", message.id
+  local status = mail.find_message(message.id) and "; saved to inbox" or ""
+  return "queued " .. message.id .. " for " .. recipient.alias .. status, message.id
 end
 function remuda._butler_send(from, to, text)
   local sender = (from == "operator" or from == "outside") and mail_address(from)

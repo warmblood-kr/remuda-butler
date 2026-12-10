@@ -336,8 +336,8 @@ eq("a due schedule fires", schedule.tick(env(), noon), 1)
 eq("one mail sent", #sent, 1)
 eq("sent to the target alias", sent[1][1], "butler")
 eq("the subject marks a timed message", sent[1][3], "[schedule a]")
-ok("the body opens with the marker and says it is not a human instruction",
-  sent[1][2]:find("^%[schedule a%] This is a timed message, not a human instruction%.\n\nNorth Star check$"))
+eq("the body presents the exact scheduled text under its marker",
+  sent[1][2], "[schedule a]\n\nNorth Star check")
 eq("send takes no sender argument", select("#", unpack(sent[1])), 3)
 eq("last_fired is the slot", stored("a").last_fired, slot_1007)
 eq("last_message is recorded", stored("a").last_message, "m1")

@@ -1,16 +1,14 @@
 #!/usr/bin/env bash
 # S1 end-to-end characterization: one eligible Matrix event reaches the real
-# relay, the real SQLite inbox and the notification policy, is read, then
+# relay, the SQLite inbox and the inline offer path, is read, then
 # survives a daemon restart and a replay of the same event without a second
 # membership or unread resurrection.
 #
 # Substitution: tests/support/fake_http.lua replaces the HTTP transport and
 # the scheduler clock (remuda.http, remuda.schedule, remuda.cancel, request
 # clock), so relay retry/timer cadence runs on this harness tick. The relay,
-# state persistence, SQLite inbox, mail delivery, notice policy and read path
-# are the product code. This is a characterization test: it does not enable the
-# relay shadow wire, does not make the shadow cursor authoritative, and its
-# happy path proves observed storage results only, not cursor atomicity.
+# state persistence, SQLite inbox, inline offer and read path are product code.
+# A fixture receiver records the submission without confirming presentation.
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd -P)
 REMUDA_BIN=${REMUDA_BIN:-remuda}
@@ -49,17 +47,15 @@ start_daemon() {
   [[ -S "$REMUDA_RUNTIME_DIR/remuda/$S.sock" ]] || { cat "$T/daemon.log" >&2; exit 1; }
   isolated_env_check_daemon || { cat "$T/daemon.log" >&2; exit 1; }
 }
+stop_options=(-f)
+if "$REMUDA_BIN" stop --help | grep -q -- '--yes'; then stop_options+=(--yes); fi
+
 stop_daemon() {
-  "$REMUDA_BIN" -s "$S" stop -f --yes >/dev/null 2>&1 || true
+  [[ -n ${ISOLATED_DAEMON_PID:-} ]] || return 0
+  "$REMUDA_BIN" -s "$S" stop "${stop_options[@]}" >/dev/null || return 1
   wait "$ISOLATED_DAEMON_PID" 2>/dev/null || true
   ISOLATED_DAEMON_PID=
 }
-cleanup() {
-  stop_daemon
-  isolated_env_cleanup
-}
-trap cleanup EXIT
-
 run_phase() {
   "$REMUDA_BIN" -s "$S" -e "remuda._qa_phase='$1'; return dofile('$REPO/tests/lib/qa_matrix_inbox_e2e.lua')"
 }
@@ -76,5 +72,6 @@ run_phase replay
 echo "phase replay: same event served again after restart"
 sleep 12
 run_phase replay-check
+stop_daemon
 
 echo "matrix inbox end-to-end: PASS"

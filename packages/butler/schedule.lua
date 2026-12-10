@@ -298,10 +298,10 @@ function M.due_slot(entry, now, fields)
   end
 end
 
--- compose(entry) -> subject, text: the mail marks itself as a timed message.
+-- compose(entry) -> subject, text: preserve the task under its schedule marker.
 function M.compose(entry)
   local subject = "[schedule " .. entry.name .. "]"
-  return subject, subject .. " This is a timed message, not a human instruction.\n\n" .. entry.text
+  return subject, subject .. "\n\n" .. entry.text
 end
 
 -- fire(env, list, entry, slot) -> id, saved, sent. A recurring entry records

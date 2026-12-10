@@ -1,16 +1,12 @@
 -- S1 end-to-end characterization: one eligible Matrix event through the real
--- relay, real SQLite inbox, notification policy and read state, across a
--- restart and a replay. The substituted layer is the transport and its clock:
--- tests/support/fake_http.lua replaces remuda.http, remuda.schedule and
--- remuda.cancel, and pins the request clock, so relay retry/timer cadence runs
--- on the harness tick. This records what the current code does; it enables no
--- shadow wire, no cursor authority and no exactly-once claim.
+-- relay, SQLite inbox and inline delivery, across a restart and a replay.
+-- Fake HTTP drives relay sync. A fixture receiver records inline submissions
+-- without claiming that a terminal or agent displayed the body.
 local phase = assert(remuda._qa_phase, "remuda._qa_phase is required")
 local EVENT_ID, BODY = "$e2e1", "hello from the end-to-end harness"
 local SENDER, ROOM = "@alice:example.org", "!room:example.org"
 local SYNC = "https://matrix.invalid/_matrix/client/v3/sync"
 local DATA = assert(os.getenv("XDG_DATA_HOME"), "XDG_DATA_HOME is required")
-local qa = {}
 
 local function event()
   return { type = "m.room.message", event_id = EVENT_ID, sender = SENDER,
@@ -100,6 +96,18 @@ local function drive(replay)
   remuda._butler_argv = { "sh", "-c", "sleep 60" }
   local ok, err = pcall(remuda.exec, "butler")
   assert(ok, "butler did not load: " .. tostring(err))
+  local config = assert(remuda._butler_inline_mail_config)
+  local submissions = {}
+  remuda._qa_inline_submissions = submissions
+  config.receiver = {
+    offer = function(alias, agent, id, render, reserve)
+      local text, mode = render(2048)
+      if not reserve(text, mode) then return "definitely_not_written" end
+      submissions[#submissions + 1] = { alias = alias, recipient = agent.id,
+        id = id, text = text, mode = mode, unread = config.mail.is_unread(agent.id, id) }
+      return "submitted", mode
+    end,
+  }
 end
 
 if phase == "drive" or phase == "replay" then
@@ -137,9 +145,23 @@ if phase == "check" then
   assert(message.subject == "Matrix message from " .. SENDER,
     "subject mismatch: " .. tostring(message.subject))
   local notice = remuda._butler_bus.notices and remuda._butler_bus.notices.butler
-  assert(notice and notice.message_ids and notice.message_ids[ids[1]],
-    "the notification policy did not queue a notice for the mail id")
-  assert(notice.text:find(ids[1], 1, true), "the queued notice lacks the mail id")
+  assert(not notice, "a legacy notice was queued for inline mail")
+  local submissions = remuda._qa_inline_submissions
+  local config = remuda._butler_inline_mail_config
+  local agent = remuda._butler_bus.agents.butler
+  if config.principal.enforcing(agent) then
+    assert(#submissions == 1, "expected one inline submission, got " .. #submissions)
+    local sent = submissions[1]
+    assert(sent.alias == "butler" and sent.recipient == root and sent.id == ids[1],
+      "the inline submission targeted the wrong mailbox or message")
+    assert(sent.unread and sent.mode == "full", "expected the committed unread body")
+    local expected = BODY .. "\n\nmessage from " .. SENDER .. " (Matrix) at "
+      .. message.created_at .. " · reply to " .. ids[1]
+    assert(sent.text == expected, "inline body or attribution mismatch")
+  else
+    assert(os.getenv("REMUDA_REQUIRE_CONVERSATION") ~= "1", "core did not register a session instance")
+    assert(#submissions == 0, "an unbound session received an inline submission")
+  end
   local delivered = 0
   local diagnostics = remuda._butler_diagnostics
   for _, row in ipairs(diagnostics and diagnostics.snapshot({ subsystem = "matrix" }).events or {}) do
@@ -181,8 +203,7 @@ local object = assert(io.open(DATA .. "/remuda/butler/mail/objects/"
 local stored_body = object:read("*a")
 object:close()
 assert(stored_body == BODY, "the body changed across restart")
--- The replay runs in a fresh process, so any notice here would be new. A
--- tolerance of "count == 1" would hide exactly the duplicate under test.
+assert(#remuda._qa_inline_submissions == 0, "the replay submitted inline mail again")
 assert(remuda._butler_bus.notices == nil or remuda._butler_bus.notices.butler == nil,
   "the replay queued a notice")
 local delivered = 0

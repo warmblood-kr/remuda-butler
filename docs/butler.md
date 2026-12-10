@@ -389,8 +389,9 @@ stored creator identity, not the alias, decides which schedules a member may
 remove, so a reused alias does not inherit them.
 The operator-only gate on the terminal path is advisory within one user account,
 like the typed-line switches: a process running as the same user with Lua access
-can write the schedule store directly. A schedule's text is delivered as mail
-marked as a timed message, never as typed input.
+can write the schedule store directly. A scheduled delivery stores the task
+in the inbox and submits its text inline to an eligible session. The footer
+identifies Butler schedule as the sender.
 
 A timer checks every 30 seconds. Each due schedule is delivered as mail from
 the reserved sender `schedule`, with the subject `[schedule NAME]` and a first
@@ -1050,41 +1051,24 @@ policy remains OpenCode's own configuration. Each candidate waits up to
 per-candidate timeout. `remuda butler sessions` shows the selected kind and
 the reason each earlier candidate was skipped.
 
-An automatic mail notice is one ordinary atomic terminal send: the text and its
-Return go to the pane in a single write. Butler does not wait for an idle or
-empty composer, read the screen, predict a dialog, or retry a Return. An
-attached human (someone is driving that pane by hand) refuses it, and a pending
-delegated first task holds it until the task clears. An open picker or other
-dialog does not hold it, because automatic wakeups make no modal prediction.
-Every other write still passes the audited dialog gate; the notice-only path is
-the single exception and only for Butler-generated notice text. Because the write inserts at the cursor, a
-detached draft is concatenated with the notice and submitted (owner decision
-2026-11-03); Butler never clears the composer or sends Escape to restore it.
+Butler stores mail before offering its body to the exact live session. Regular
+mail, scheduled tasks, and mail from allowlisted Matrix humans use the same
+input path. A short message includes the original body, sender, timestamp and
+reply ID. Messages beyond 2 KiB of UTF-8 get an inline preview and the command
+to retrieve the full body. Older native Codex helpers can use a smaller
+preview or the instance-bound terminal path.
 
-A successful send means the write path accepted the text (submitted or
-unverified). It never means the agent read the mail: only reading the inbox
-marks it read, and the unread reminder and stuck report keep running. A refusal
-that provably wrote nothing (`a session input write is already in flight`, an
-attached human, a stalled earlier write whose Return never went, or a dead or
-replaced session) is retried after 20 seconds, one minute, five minutes and 15
-minutes, then one failure message names the message IDs and the exact resend
-command. An outcome that may have written bytes (a slow pane whose Return is
-still pending, an unconfirmed submission, a PTY write timeout, an I/O error, or
-an unknown error) is reported once with the IDs and is not resent in that
-running Butler; the mail stays unread. An in-memory tombstone keyed by the
-recipient's identity and the message id keeps that ID suppressed even after the
-mail is read, the reminder runs or the stuck record closes, so a later
-compaction re-show or a reload cannot resend it. A full daemon restart loses
-those in-memory records and may nudge still-unread mail again, so notice
-delivery is at-least-once, not exactly-once. The attached check reads the session list
-immediately before the write, but the core send word is name-addressed, so a
-human attaching or a name being reused in that instant is not excluded. The
-sent failure notice is recorded in mail so a daemon restart cannot send it
-again. Mail without a Butler sender identity, such as CLI or Matrix mail, is
-reported to the recipient's leader. If that leader is absent or has exited, the
-root Butler receives the failure mail. The root records its own notice failure
-without mailing itself. Notice retries stop when the mail is read or the
-recipient exits.
+A busy Codex thread accepts the message into its native input queue. The PTY
+route can also submit while an agent is working, even when its prompt cannot
+be recognised. It yields to an attached human who is actively typing or an
+identified approval, startup, or other dialog that currently owns input.
+
+A confirmed full presentation marks the message read. A queue receipt, a
+preview, or a terminal submission without independent confirmation leaves it
+unread. Use `remuda butler inbox` or `butler_inbox` to read pending mail. Butler
+does not send another automatic prompt after an accepted or uncertain write.
+Receipt-only messages and Matrix messages from outside the human allowlist
+stay in the inbox. Existing inbox entries remain readable after upgrading.
 
 The client session list leads each Butler session line with its status, read
 from the agent's own screen probes: `working`, `idle`, `needs you` (a trust,

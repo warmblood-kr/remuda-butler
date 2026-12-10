@@ -937,7 +937,16 @@ inline_agent.native.awaiting_publication, inline_agent.native.awaiting_since = t
 assert(offer(inline_agent) == "definitely_not_written" and pty_sends == 0)
 assert(inline_agent.native.mode == "native", "fresh binding can still publish")
 
-for _, reason in ipairs({"busy", "endpoint_unverified", "invalid_binding"}) do
+inline_agent = inline_fixture(not_written("busy"))
+unsafe.busy()
+assert(offer(inline_agent) == "submitted" and pty_sends == 1 and #spawns == 1,
+  "an older native helper's busy refusal still offers the body to the exact PTY")
+inline_agent = inline_fixture({outcome="queued"})
+unsafe.busy()
+assert(offer(inline_agent) == "queued" and pty_sends == 0 and #spawns == 1,
+  "an acknowledged native entry is neither read nor sent by a second route")
+
+for _, reason in ipairs({"endpoint_unverified", "invalid_binding"}) do
   inline_agent = inline_fixture(not_written(reason))
   assert(offer(inline_agent) == "definitely_not_written" and pty_sends == 0, reason)
 end
@@ -977,11 +986,22 @@ for _, unsafe_text in ipairs({"a\tb", "a\rb", "a\27b"}) do
   assert(offer(inline_agent, nil, function() return unsafe_text, "full" end) == "definitely_not_written"
     and pty_sends == 0)
 end
-for _, reason in ipairs({"attached", "recent human input", "input disabled", "busy", "draft", "unknown composer", "replacement session", "missing bound sender"}) do
+for _, reason in ipairs({"input disabled", "replacement session", "missing bound sender"}) do
   inline_agent = inline_fixture(nil)
   inline_agent.native = nil
   assert(offer(inline_agent, unsafe[reason]) == "definitely_not_written" and pty_sends == 0, reason)
 end
+for _, reason in ipairs({"attached", "recent human input", "busy", "draft", "unknown composer"}) do
+  inline_agent = inline_fixture(nil)
+  inline_agent.native = nil
+  assert(offer(inline_agent, unsafe[reason]) == "submitted" and pty_sends == 1, reason)
+end
+inline_agent = inline_fixture(nil)
+inline_agent.native = nil
+assert(offer(inline_agent, function()
+  unsafe.attached()
+  unsafe["recent human input"]()
+end) == "definitely_not_written" and pty_sends == 0, "explicit human activity owns the PTY")
 inline_agent = inline_fixture(nil)
 inline_agent.kind, inline_agent.native = "unknown", nil
 assert(offer(inline_agent) == "definitely_not_written" and pty_sends == 0)

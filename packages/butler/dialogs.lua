@@ -811,7 +811,8 @@ local function valid_notice(text, message_ids)
   return true
 end
 
-local function mail_terminal_send(alias, text, still_current, guarded)
+local function mail_terminal_send(alias, text, still_current, route)
+  local guarded = route ~= 'legacy_notice'
   if butler.dialogs ~= M or not M._installed then return false, 'dialogs_unavailable' end
   if type(alias) ~= 'string' or alias == '' or (still_current ~= nil and type(still_current) ~= 'function') then
     return false, 'invalid_notice'
@@ -848,8 +849,10 @@ local function mail_terminal_send(alias, text, still_current, guarded)
         return nil, 'session_replaced'
       end
       if row.unavailable or row.remote_input_disabled ~= false then return nil, 'session_not_live' end
-      if row.attached ~= false or type(row.human_idle) ~= 'number'
-          or row.human_idle < (remuda._butler_notice_human_idle or 10) then
+      local recent_input = type(row.human_idle) ~= 'number'
+        or row.human_idle < (remuda._butler_notice_human_idle or 10)
+      if (route == 'fallback_notice' and (row.attached ~= false or recent_input))
+          or (route == 'inline' and row.attached == true and recent_input) then
         return nil, 'human_attached'
       end
     end
@@ -868,13 +871,18 @@ local function mail_terminal_send(alias, text, still_current, guarded)
   -- Fail closed after a control gives up: an unresolved startup menu still on
   -- the pane would swallow the pointer. The progress screen ("Updating
   -- Codex...") is not a choice menu and keeps its existing timeout notice.
-  if agent.kind == 'codex' then
+  if route == 'inline' or agent.kind == 'codex' then
     local captured, screen = pcall(remuda.capture, name)
-    if not captured or type(screen) ~= 'string' then
+    if captured and type(screen) == 'string' then
+      if agent.kind == 'codex' and live_update_region(agent, screen) then
+        return false, 'startup_update_unresolved'
+      end
+      if route == 'inline' then
+        local classified, dialog = pcall(classify, name, agent, screen)
+        if classified and dialog then return false, 'butler dialog blocked' end
+      end
+    elseif route ~= 'inline' then
       return false, 'capture_unavailable'
-    end
-    if live_update_region(agent, screen) then
-      return false, 'startup_update_unresolved'
     end
   end
   local state = states[name] or {}
@@ -882,7 +890,7 @@ local function mail_terminal_send(alias, text, still_current, guarded)
   if not audit(name, agent, state, 'automatic-mail-wakeup', 'send', 'transport_only') then
     return false, 'audit_unavailable'
   end
-  if guarded then
+  if route == 'fallback_notice' then
     local ready, reason = guarded_composer_ready(name, agent)
     if not ready then return false, reason end
   end
@@ -944,7 +952,7 @@ function M.automatic_notice_send(name, text, message_ids, still_current)
       or (still_current ~= nil and type(still_current) ~= 'function') then
     return false, 'invalid_notice'
   end
-  return mail_terminal_send(name, text, still_current, false)
+  return mail_terminal_send(name, text, still_current, 'legacy_notice')
 end
 
 function M.fallback_notice_send(name, text, message_ids, still_current)
@@ -956,7 +964,7 @@ function M.fallback_notice_send(name, text, message_ids, still_current)
     local native = agent and agent.native
     return butler.send_policy.can_fallback(native) and native.row_id == row.row_id
       and still_current(row)
-  end, true)
+  end, 'fallback_notice')
 end
 
 local inline_input_taken = false
@@ -966,14 +974,14 @@ function M.take_inline_terminal(owner)
   -- The input policy holds this capability privately. Its durable reservation
   -- surrounds the final instance-bound write.
   return function(alias, text, still_current)
-    if type(text) ~= 'string' or text == '' or #text > 2208 then return 'definitely_not_written' end
+    if type(text) ~= 'string' or text == '' or #text > 2 * 1024 + 224 then return 'definitely_not_written' end
     -- Paste uses LF for line breaks. A bare CR or tab must never reach the
     -- terminal as a keystroke. The stored message retains the original bytes.
     text = text:gsub('\r\n', '\n')
     if text:find('[%z\1-\9\11-\31\127]') or text:find('\194[\128-\159]') then
       return 'definitely_not_written'
     end
-    local sent, reason = mail_terminal_send(alias, text, still_current, true)
+    local sent, reason = mail_terminal_send(alias, text, still_current, 'inline')
     if sent then return 'submitted' end
     return reason == 'input outcome is uncertain' and 'uncertain' or 'definitely_not_written'
   end

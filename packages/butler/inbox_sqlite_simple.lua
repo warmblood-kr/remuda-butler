@@ -545,7 +545,7 @@ function M.logical_message(db, id)
 end
 
 function M.operator_message(db, operator, id)
-  local rows, err = db:query([[SELECT message_id, envelope, body, is_read FROM readable_inbox
+  local rows, err = db:query([[SELECT message_id, envelope, body, delivery, note, is_read FROM readable_inbox
     WHERE recipient = ? AND message_id = ?]], {operator, id})
   if not rows then return nil, err end
   return rows[1]

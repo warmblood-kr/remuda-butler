@@ -67,10 +67,16 @@ local function file_component(value)
   end))
 end
 
-local function inline_instance(from, to)
-  if from.kind == "operator" and to.host == "local" and to.kind ~= "operator"
-      and type(to.instance_id) == "string" and to.instance_id ~= "" then
-    return to.instance_id
+local function inline_instance(recipient, to)
+  if to.host ~= "local" or to.kind == "operator"
+      or (to.id and to.id ~= "" and to.id ~= recipient) then return end
+  -- Peer group envelopes may omit display-address IDs. Delivery has already
+  -- resolved the local mailbox ID independently of that wire address.
+  local record = bus.identity_ids and bus.identity_ids[recipient]
+  local agent = bus.agents[record and record.alias or to.alias]
+  if agent and agent.id == recipient and type(agent.instance_id) == "string" and agent.instance_id ~= ""
+      and (to.instance_id == nil or to.instance_id == agent.instance_id) then
+    return agent.instance_id
   end
 end
 
@@ -672,8 +678,8 @@ local function queue(from, to, text, subject, in_reply_to, references, matrix, r
       local store, db = config.simple.store, config.simple.db
       local row = '{"message_id":' .. config.json_quote(id) .. '}'
       local input_target = stable and stable.input_target or to
-      local offer = not receipt_of and not matrix and input_target.id == recipient_id
-        and inline_instance(from, input_target) or nil
+      local offer = not receipt_of and input_target.id == recipient_id
+        and inline_instance(recipient_id, input_target) or nil
       if peer then
         wrote, err = store.deliver_peer(db, file_component(recipient_id),
           id, envelope_json(message, object), body, row, peer, offer)
@@ -821,7 +827,7 @@ local function deliver_forward(message)
       local envelope = envelope_file:read("*a")
       envelope_file:close()
       wrote, err = config.simple.store.deliver(config.simple.db, file_component(target.id),
-        id, envelope, object.content, row, note)
+        id, envelope, object.content, row, note, nil, inline_instance(target.id, target))
     else
       wrote, err = append(disk.inbox, row .. '\n')
     end
@@ -1138,7 +1144,7 @@ local function queue_logical(from, recipients, text, fields, request)
       local target = recipient.mailbox_id or recipient.address.id
       load_inbox(target)
       if recipient.copy then add_delivery(target, "sent", 1)
-      else add_delivery(target, recipient.role, 0, inline_instance(from, recipient.address)) end
+      else add_delivery(target, recipient.role, 0, inline_instance(target, recipient.address)) end
     end
   end
   local envelope = {id=id, mail_version=3, from=address(from), to=to, cc=cc, subject=fields.subject,

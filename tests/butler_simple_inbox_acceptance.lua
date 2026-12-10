@@ -41,14 +41,18 @@ local function operator_request_cases()
   local notify=remuda._butler_notify
   local config=remuda._butler_inline_mail_config
   local receiver=config.receiver
-  config.receiver={offer=function() return 'definitely_not_written' end}
+  local offers={}
+  config.receiver={offer=function(_,_,id)
+    offers[id]=(offers[id] or 0)+1
+    return 'definitely_not_written'
+  end}
   remuda._butler_notify=function(_,_,id) notices[id]=(notices[id] or 0)+1 end
   local send={kind='send',session=agent.session_name,instance_id=agent.instance_id,
     subject='Replay proof',text='Operator request',request_id='send-replay'}
   local id=run(send).message_id
   assert(run(send).message_id==id and not notices[id] and mail.inline_offer_pending(agent.id,id))
   drain_inline_offers()
-  assert(notices[id]==1, 'replay duplicated a message or notice')
+  assert(offers[id]==1 and not notices[id], 'replay duplicated a message or notice')
   send.text='Changed request'
   local ok,err=pcall(run,send)
   assert(not ok and tostring(err):find('different content',1,true), 'changed replay should be refused')
@@ -62,7 +66,7 @@ local function operator_request_cases()
   local continued=run(followup).message_id
   assert(run(followup).message_id==continued and not notices[continued])
   drain_inline_offers()
-  assert(notices[continued]==1,'follow-up replay duplicated a notice')
+  assert(offers[continued]==1 and not notices[continued],'follow-up replay duplicated a notice')
   local thread=run({kind='archive',thread_id=id})
   assert(#thread.messages==2 and thread.messages[2].in_reply_to==id
     and thread.messages[2].message_id==continued,'sent follow-up created a separate thread')
@@ -73,7 +77,7 @@ local function operator_request_cases()
   local response=run(reply).message_id
   assert(run(reply).message_id==response and not notices[response])
   drain_inline_offers()
-  assert(notices[response]==1, 'replayed reply duplicated a notice')
+  assert(offers[response]==1 and not notices[response], 'replayed reply duplicated a notice')
   local commands=remuda.json.array({{request=send,id=id},{request=followup,id=continued},{request=reply,id=response}})
   local file=assert(io.open(path,'wb'));file:write(remuda.json.encode(commands));file:close()
 
@@ -92,7 +96,7 @@ local function operator_request_cases()
   assert(recovered and #rows==2 and rows[1].message_id==recovered and rows[2].message_id==recovered,
     'successful retry should commit one message and two mailbox rows')
   drain_inline_offers()
-  assert(notices[recovered]==1,'successful retry should notify once')
+  assert(offers[recovered]==1 and not notices[recovered],'successful retry should notify once')
   config.receiver=receiver
   remuda._butler_notify=notify
 end
@@ -581,6 +585,63 @@ local function automatic_inline_cases()
     and not presentations[stale] and not notices[stale])
   mail.inbox(agent.id, {only=stale})
 
+  local function stored(body, from, matrix)
+    return assert(remuda._butler_inbox_delivery({from=from, to=agent.alias, text=body, matrix=matrix})).id
+  end
+  local body = 'Check the nightly release and report the result.'
+  local schedule = remuda.butler.schedule
+  local env = remuda._butler_schedule_env
+  assert(schedule.save(env.path, {{
+    name='inline-check', target=agent.alias, recipient_id=agent.id, spec='*/5 * * * *',
+    text=body, enabled=true, once=true, last_fired=0, created_by='operator',
+  }}))
+  remuda._butler_schedule_tick()
+  local schedule_id=assert(schedule.load(env.path))[1].last_message
+  assert(schedule_id and mail.inline_offer_pending(agent.id,schedule_id))
+  inline.tick()
+  remuda._butler_schedule_tick()
+  inline.tick()
+  assert(presentation_counts[schedule_id]==1 and not notices[schedule_id])
+  assert(presentations[schedule_id]:find(body,1,true)
+    and presentations[schedule_id]:find('message from Butler schedule at ',1,true)
+    and not presentations[schedule_id]:find('not a human instruction',1,true))
+  assert(not mail.is_unread(agent.id,schedule_id))
+
+  local member_id=remuda._butler_send(agent.alias,agent.alias,'Message from a registered member'):match('^queued (%S+)')
+  inline.tick()
+  assert(presentations[member_id]:find('message from Butler session '..agent.alias..' at ',1,true))
+  assert(not notices[member_id] and not mail.is_unread(agent.id,member_id))
+
+  local destination={host='local',id=agent.id,alias=agent.alias,session=agent.session_name}
+  local forward_source={host='local',id='forward-source',alias='aa',session='aa'}
+  local original=assert(mail.queue(sender,forward_source,'Original forwarded body'))
+  local forwarded=assert(mail.forward(forward_source,original.id,destination,'Please review this forward'))
+  inline.tick()
+  assert(presentations[forwarded.id]:find('Please review this forward',1,true)
+    and presentations[forwarded.id]:find('Original forwarded body',1,true)
+    and presentations[forwarded.id]:find('forwarded by Butler session aa',1,true)
+    and not notices[forwarded.id])
+
+  local matrix_sender={host='matrix',alias='@owner:example',session='@owner:example',kind='matrix'}
+  local trusted=stored('Review the Matrix topic',matrix_sender,{sender=matrix_sender.alias, room_id='!test:example', event_id='trusted', trusted=true,
+    allowlisted_human=true, from_agent=false})
+  inline.tick()
+  assert(presentations[trusted]:find('message from @owner:example (Matrix)',1,true) and not notices[trusted])
+  local guest=stored('External Matrix content',matrix_sender,{sender=matrix_sender.alias, room_id='!test:example', event_id='guest', trusted=false,
+    allowlisted_human=false, from_agent=false})
+  inline.tick()
+  assert(mail.is_unread(agent.id,guest) and not presentations[guest] and not notices[guest],
+    'untrusted Matrix text escaped the inbox')
+  mail.inbox(agent.id,{only=guest})
+
+  local receipt_id=mail.new_message_id()
+  local receipt=assert(mail.queue_receipt(sender,destination,'Scheduled task read receipt',
+    'Read receipt',schedule_id,receipt_id,os.date('!%Y-%m-%dT%H:%M:%SZ')))
+  assert(receipt.id==receipt_id and not mail.inline_offer_pending(agent.id,receipt_id))
+  inline.tick()
+  assert(mail.is_unread(agent.id,receipt_id) and not presentations[receipt_id] and not notices[receipt_id])
+  mail.inbox(agent.id,{only=receipt_id})
+
   local prefix = ('한'):rep(682)
   local short_body = prefix .. 'ab'
   local short = send(short_body)
@@ -600,20 +661,25 @@ local function automatic_inline_cases()
   assert(mail.inbox(agent.id,{only=legacy}):find(short_body,1,true))
   receiver_body_bytes = 2048
   ready = false
-  local busy = send('바쁜 세션의 인박스에 남습니다.')
-  assert(not presentations[busy] and notices[busy] == 1 and mail.is_unread(agent.id, busy))
+  local blocked = send('입력 전송이 차단되면 인박스에 남습니다.')
+  assert(not presentations[blocked] and not notices[blocked] and mail.is_unread(agent.id, blocked))
   ready = true
   inline.tick()
-  assert(not presentations[busy] and not mail.inline_offer_pending(agent.id, busy),
-    'a busy refusal must not resubmit the body when the session is ready')
+  assert(not presentations[blocked] and not mail.inline_offer_pending(agent.id, blocked),
+    'a pre-write refusal leaves the message in the inbox')
   ready, become_unready = true, true
   local changed = send('준비 확인 직후 입력 상태가 바뀝니다.')
-  assert(not presentations[changed] and notices[changed] == 1 and mail.is_unread(agent.id,changed),
+  assert(not presentations[changed] and not notices[changed] and mail.is_unread(agent.id,changed),
     'stale readiness reached the receiver')
-  assert(not remuda._butler_inline_mail.owns_notice(agent.alias, changed), 'pre-write refusal kept its reservation')
+  assert(not mail.inline_reserved(agent.id, changed), 'pre-write refusal kept its reservation')
   become_unready, outcome = false, 'definitely_not_written'
   local refused = send('확실한 쓰기 거절')
-  assert(notices[refused] == 1 and mail.is_unread(agent.id, refused))
+  assert(not notices[refused] and mail.is_unread(agent.id, refused))
+  outcome = 'queued'
+  local queued = send('Codex is busy and accepted the body into its native input queue')
+  inline.tick()
+  assert(presentation_counts[queued]==1 and mail.is_unread(agent.id,queued) and not notices[queued],
+    'a native queue receipt must preserve one delivery and unread state')
   outcome = 'submitted'
   local submitted = send('터미널로 제출한 본문')
   assert(presentations[submitted] and not notices[submitted] and mail.is_unread(agent.id, submitted),
@@ -634,9 +700,9 @@ local function automatic_inline_cases()
   assert(send(uncertain_text, uncertain_request) == uncertain and presentation_counts[uncertain] == 1,
     'repeating the send after a lost input response must not submit the text again')
   assert(not notices[uncertain] and mail.is_unread(agent.id, uncertain), 'uncertain delivery guessed a receipt or sent a second wakeup')
-  for _, id in ipairs({busy, changed, refused}) do mail.inbox(agent.id,{only=id}) end
+  for _, id in ipairs({blocked, changed, refused}) do mail.inbox(agent.id,{only=id}) end
   local file=assert(io.open(marker,'wb'))
-  file:write(remuda.json.encode({long,submitted,failed_confirmation,uncertain})); file:close()
+  file:write(remuda.json.encode({long,queued,submitted,failed_confirmation,uncertain})); file:close()
   config.receiver, remuda._butler_notify = original_receiver, original_notice
 end
 
