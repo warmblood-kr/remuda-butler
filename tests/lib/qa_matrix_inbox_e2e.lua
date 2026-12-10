@@ -147,14 +147,21 @@ if phase == "check" then
   local notice = remuda._butler_bus.notices and remuda._butler_bus.notices.butler
   assert(not notice, "a legacy notice was queued for inline mail")
   local submissions = remuda._qa_inline_submissions
-  assert(#submissions == 1, "expected one inline submission, got " .. #submissions)
-  local sent = submissions[1]
-  assert(sent.alias == "butler" and sent.recipient == root and sent.id == ids[1],
-    "the inline submission targeted the wrong mailbox or message")
-  assert(sent.unread and sent.mode == "full", "expected the committed unread body")
-  local expected = BODY .. "\n\nmessage from " .. SENDER .. " (Matrix) at "
-    .. message.created_at .. " · reply to " .. ids[1]
-  assert(sent.text == expected, "inline body or attribution mismatch")
+  local config = remuda._butler_inline_mail_config
+  local agent = remuda._butler_bus.agents.butler
+  if config.principal.enforcing(agent) then
+    assert(#submissions == 1, "expected one inline submission, got " .. #submissions)
+    local sent = submissions[1]
+    assert(sent.alias == "butler" and sent.recipient == root and sent.id == ids[1],
+      "the inline submission targeted the wrong mailbox or message")
+    assert(sent.unread and sent.mode == "full", "expected the committed unread body")
+    local expected = BODY .. "\n\nmessage from " .. SENDER .. " (Matrix) at "
+      .. message.created_at .. " · reply to " .. ids[1]
+    assert(sent.text == expected, "inline body or attribution mismatch")
+  else
+    assert(os.getenv("REMUDA_REQUIRE_CONVERSATION") ~= "1", "core did not register a session instance")
+    assert(#submissions == 0, "an unbound session received an inline submission")
+  end
   local delivered = 0
   local diagnostics = remuda._butler_diagnostics
   for _, row in ipairs(diagnostics and diagnostics.snapshot({ subsystem = "matrix" }).events or {}) do
