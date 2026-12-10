@@ -1058,11 +1058,15 @@ reply ID. Messages beyond 2 KiB of UTF-8 get an inline preview and the command
 to retrieve the full body. Older native Codex helpers can use a smaller
 preview or the instance-bound terminal path.
 
-A confirmed full presentation marks the message read. A preview, a terminal
-submission without independent confirmation, or a blocked or uncertain write
-leaves it unread. A busy or attached session retains the message in its inbox.
-Use `remuda butler inbox` or `butler_inbox` to read pending mail. Butler does not
-send a second automatic prompt when a submission might have succeeded.
+A busy Codex thread accepts the message into its native input queue. The PTY
+route can also submit while an agent is working, even when its prompt cannot
+be recognised. It yields to an attached human who is actively typing or an
+identified approval, startup, or other dialog that currently owns input.
+
+A confirmed full presentation marks the message read. A queue receipt, a
+preview, or a terminal submission without independent confirmation leaves it
+unread. Use `remuda butler inbox` or `butler_inbox` to read pending mail. Butler
+does not send another automatic prompt after an accepted or uncertain write.
 Receipt-only messages and Matrix messages from outside the human allowlist
 stay in the inbox. Existing inbox entries remain readable after upgrading.
 

@@ -661,12 +661,12 @@ local function automatic_inline_cases()
   assert(mail.inbox(agent.id,{only=legacy}):find(short_body,1,true))
   receiver_body_bytes = 2048
   ready = false
-  local busy = send('바쁜 세션의 인박스에 남습니다.')
-  assert(not presentations[busy] and not notices[busy] and mail.is_unread(agent.id, busy))
+  local blocked = send('입력 전송이 차단되면 인박스에 남습니다.')
+  assert(not presentations[blocked] and not notices[blocked] and mail.is_unread(agent.id, blocked))
   ready = true
   inline.tick()
-  assert(not presentations[busy] and not mail.inline_offer_pending(agent.id, busy),
-    'a busy refusal must not resubmit the body when the session is ready')
+  assert(not presentations[blocked] and not mail.inline_offer_pending(agent.id, blocked),
+    'a pre-write refusal leaves the message in the inbox')
   ready, become_unready = true, true
   local changed = send('준비 확인 직후 입력 상태가 바뀝니다.')
   assert(not presentations[changed] and not notices[changed] and mail.is_unread(agent.id,changed),
@@ -675,6 +675,11 @@ local function automatic_inline_cases()
   become_unready, outcome = false, 'definitely_not_written'
   local refused = send('확실한 쓰기 거절')
   assert(not notices[refused] and mail.is_unread(agent.id, refused))
+  outcome = 'queued'
+  local queued = send('Codex is busy and accepted the body into its native input queue')
+  inline.tick()
+  assert(presentation_counts[queued]==1 and mail.is_unread(agent.id,queued) and not notices[queued],
+    'a native queue receipt must preserve one delivery and unread state')
   outcome = 'submitted'
   local submitted = send('터미널로 제출한 본문')
   assert(presentations[submitted] and not notices[submitted] and mail.is_unread(agent.id, submitted),
@@ -695,9 +700,9 @@ local function automatic_inline_cases()
   assert(send(uncertain_text, uncertain_request) == uncertain and presentation_counts[uncertain] == 1,
     'repeating the send after a lost input response must not submit the text again')
   assert(not notices[uncertain] and mail.is_unread(agent.id, uncertain), 'uncertain delivery guessed a receipt or sent a second wakeup')
-  for _, id in ipairs({busy, changed, refused}) do mail.inbox(agent.id,{only=id}) end
+  for _, id in ipairs({blocked, changed, refused}) do mail.inbox(agent.id,{only=id}) end
   local file=assert(io.open(marker,'wb'))
-  file:write(remuda.json.encode({long,submitted,failed_confirmation,uncertain})); file:close()
+  file:write(remuda.json.encode({long,queued,submitted,failed_confirmation,uncertain})); file:close()
   config.receiver, remuda._butler_notify = original_receiver, original_notice
 end
 

@@ -160,8 +160,8 @@ function M.present(agent, job)
   if outcome == 'definitely_not_written' then
     return mail.release_inline(recipient, attempt) ~= 1 and 'uncertain' or nil
   end
-  if outcome == 'submitted' then
-    if mail.complete_inline_unread(recipient, attempt) == 1 then return 'submitted' end
+  if outcome == 'submitted' or outcome == 'queued' then
+    if mail.complete_inline_unread(recipient, attempt) == 1 then return outcome end
     return 'uncertain'
   end
   if outcome == 'presented' and config.bus.agents[alias] == agent

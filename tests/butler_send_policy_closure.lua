@@ -124,10 +124,10 @@ end) == "definitely_not_written" and calls == 0, "a capability change invalidate
 assert(offer(2048) == "presented" and calls == 1)
 
 assert(offer(2048, function()
-  row.attached = true
+  row.remote_input_disabled = true
   return "attempt"
 end) == "definitely_not_written" and calls == 1)
-row.attached = false
+row.remote_input_disabled = false
 
 assert(offer(2048, function()
   native.generation = "replacement"
@@ -193,5 +193,10 @@ assert(offer(2048, nil, true) == "submitted" and terminal_calls == 1 and calls =
 remuda._codex_inline_named_senders = true
 assert(offer(2048, nil, true) == "presented" and terminal_calls == 1 and calls == 5,
   "a compatible native helper receives the named sender inline")
+row.attached = true
+remuda.capture = function() error("the native queue must not inspect the pane") end
+codec.decode = function() return {outcome = "queued"} end
+assert(offer(2048, nil, true) == "queued" and terminal_calls == 1 and calls == 6,
+  "the native queue handles active and attached panes independently of the terminal")
 
 print("ok - policy admission is data-only and the bound journal seam gates the transport")

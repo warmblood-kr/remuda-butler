@@ -344,8 +344,8 @@ local function present_inline(fields, helper)
   if not result or result.timed_out then return "uncertain" end
   local ok, response = pcall(codec.decode, result.stdout or "")
   if not ok or not strict_response(response) then return "uncertain" end
-  if response.outcome == "presented" and result.code == 0
-      and response.reason == nil then return "presented" end
+  if (response.outcome == "presented" or response.outcome == "queued")
+      and result.code == 0 and response.reason == nil then return response.outcome end
   if response.outcome == "definitely_not_written" and response.reason and response.reason ~= "" then
     return "definitely_not_written", response.reason
   end

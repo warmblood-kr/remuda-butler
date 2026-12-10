@@ -428,17 +428,14 @@ local function inline_target(alias, agent, named_sender)
   return target
 end
 
-local function inline_ready(target)
+local function inline_session_current(target)
   if not inline_current(target) then return false end
   for _, row in ipairs(remuda.ls()) do
     if row.name == target.name and type(row.id) == "string" and row.id ~= ""
         and (target.row_id == nil or row.id == target.row_id)
         and (target.native == nil or row.id == target.native.row_id)
         and row.instance_id == target.instance and row.alive and not row.unavailable
-        and row.attached == false and not row.remote_input_disabled then
-      local screen = remuda.capture(target.name)
-      if type(screen) ~= "string" or remuda._butler_composer_decision(target.kind, target.session, screen) ~= "EMPTY"
-          or not inline_current(target) then return false end
+        and not row.remote_input_disabled and inline_current(target) then
       target.row_id = row.id
       return true
     end
@@ -467,7 +464,8 @@ local function handle_native_inline_refusal(target, reason, render)
     launch.disable(target.agent, detail)
     target.native = frozen_native(target.agent.native)
     target.helper = nil
-  elseif reason ~= "unsupported_platform" and reason ~= "version_unsupported" then
+  elseif reason ~= "unsupported_platform" and reason ~= "version_unsupported"
+      and reason ~= "busy" and reason ~= "thread_not_ready" then
     return "definitely_not_written"
   end
   -- The same reservation fences the fallback. A native preview is not the
@@ -477,11 +475,11 @@ end
 
 local function inline_offer(alias, agent, id, render, reserve, named_sender)
   local target = inline_target(alias, agent, named_sender)
-  if not target or not inline_ready(target) then return "definitely_not_written" end
+  if not target or not inline_session_current(target) then return "definitely_not_written" end
   local text, mode = render(target.body_bytes)
   local attempt = reserve(text, mode)
   if not attempt then return "definitely_not_written" end
-  local checked, ready = pcall(inline_ready, target)
+  local checked, ready = pcall(inline_session_current, target)
   if not checked or not ready then return "definitely_not_written" end
   if not target.helper then return inline_terminal(target, text, mode) end
   local binding = target.native
@@ -492,8 +490,8 @@ local function inline_offer(alias, agent, id, render, reserve, named_sender)
   if outcome == "definitely_not_written" then
     return handle_native_inline_refusal(target, reason, render)
   end
-  if outcome == "presented" and inline_current(target) then
-    -- Exact presentation proves the manifest has already published.
+  if (outcome == "presented" or outcome == "queued") and inline_current(target) then
+    -- The correlated native receipt confirms publication.
     target.agent.native.awaiting_publication, target.agent.native.awaiting_since = nil, nil
   end
   return outcome, mode
