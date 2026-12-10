@@ -966,7 +966,7 @@ function M.take_inline_terminal(owner)
   -- The input policy holds this capability privately. Its durable reservation
   -- surrounds the final instance-bound write.
   return function(alias, text, still_current)
-    if type(text) ~= 'string' or text == '' or #text > 2208 then return 'definitely_not_written' end
+    if type(text) ~= 'string' or text == '' or #text > 2 * 1024 + 224 then return 'definitely_not_written' end
     -- Paste uses LF for line breaks. A bare CR or tab must never reach the
     -- terminal as a keystroke. The stored message retains the original bytes.
     text = text:gsub('\r\n', '\n')

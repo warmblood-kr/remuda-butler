@@ -1,4 +1,4 @@
--- A committed operator message has one automatic offer to its selected
+-- A committed message has one automatic offer to its selected
 -- session. Registered harnesses can also pull unclaimed inbox messages.
 local config = assert(remuda._butler_inline_mail_config)
 local principal, mail = config.principal, config.mail
@@ -22,21 +22,60 @@ local function token()
   return (random:gsub('.', function(byte) return ('%02x'):format(byte:byte()) end))
 end
 
+local function sender_name(sender, matrix)
+  if type(sender) ~= 'table' then return end
+  if sender.host == 'matrix' then
+    if type(matrix) ~= 'table' or matrix.allowlisted_human ~= true
+        or matrix.trusted ~= true or matrix.from_agent ~= false then return end
+    sender = {alias=matrix.sender, host='Matrix'}
+  elseif sender.kind == 'operator'
+      or (sender.host == 'local' and sender.id == '' and sender.alias == 'operator') then
+    return 'user'
+  elseif sender.host == 'local' and sender.alias == 'schedule' then
+    return 'Butler schedule'
+  end
+  local name = sender.alias or sender.session
+  if type(name) ~= 'string' or name == '' then return end
+  if sender.host == 'local' then
+    if type(sender.id) ~= 'string' or sender.id == '' then return end
+    name = 'Butler session ' .. name
+  else
+    name = name .. ' (' .. tostring(sender.host) .. ')'
+  end
+  if not utf8.len(name) or name:find('[%c]') or name:find('\194[\128-\159]') then return end
+  if #name > 48 then return name:sub(1, utf8.offset(name, 0, 46) - 1) .. '…' end
+  return name
+end
+
 local function prompt_renderer(row, message)
+  if message.receipt_of then return end
+  local sender = sender_name(message.from, message.matrix)
+  local time, id = message.created_at, row.message_id
   local text = row.body
-  local sender = message and message.from
-  local time = message and message.created_at
-  if type(sender) ~= 'table' or sender.kind ~= 'operator' or message.receipt_of
-      or type(time) ~= 'string' or not time:match('^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%dZ$')
-      or type(text) ~= 'string' or text == '' or not utf8.len(text)
-      or text:find('[%z\1-\8\11\12\14-\31\127]') or text:find('\194[\128-\159]') then return end
-  local footer = '\n\nmessage from user at ' .. time .. ' · reply to ' .. row.message_id
+  local delivery = row.delivery and remuda.json.decode(row.delivery)
+  local resent = type(delivery) == 'table' and delivery.resent
+  if resent then
+    local forwarder = sender_name(resent.from)
+    if not forwarder or not sender then return end
+    if type(text) ~= 'string' then return end
+    text = 'Forwarded message from ' .. sender .. ':\n' .. text
+    if type(row.note) == 'string' and row.note ~= '' then text = row.note .. '\n\n' .. text end
+    time, sender = resent.date, 'forwarded by ' .. forwarder
+  end
+  if not sender or type(time) ~= 'string' or not time:match('^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%dZ$')
+      or type(id) ~= 'string' or #id > 32 or not id:match('^%w+$')
+      or type(text) ~= 'string' or text == '' then return end
+  text = text:gsub('\r\n', '\n')
+  if not utf8.len(text) or text:find('[%z\1-\9\11-\31\127]')
+      or text:find('\194[\128-\159]') then return end
+  local footer = '\n\nmessage from ' .. sender .. ' at ' .. time .. ' · reply to ' .. id
+  local named_sender = sender ~= 'user'
   return function(body_bytes)
     if #text <= body_bytes then return text .. footer, 'full' end
     -- utf8.offset(…, 0, …) backs up to the start of a code point at the cut.
     local cut = utf8.offset(text, 0, body_bytes + 1) - 1
-    return text:sub(1, cut) .. '…' .. footer .. '\nFull message: remuda butler inbox ' .. row.message_id, 'preview'
-  end
+    return text:sub(1, cut) .. '…' .. footer .. '\nFull message: remuda butler inbox ' .. id, 'preview'
+  end, named_sender
 end
 
 local function db_error(what, err)
@@ -76,7 +115,7 @@ function M.confirm(token_value, text)
   if err then db_error('read', err) end
   if not attempt or attempt.instance_id ~= instance then error('ready delivery attempt is not current', 0) end
   if attempt.digest == '' then error('a preview cannot mark mail read. Next: remuda butler inbox ' .. attempt.message_id, 0) end
-  if type(text) ~= 'string' or #text > BODY_BYTES + 160 or config.hash(text) ~= attempt.digest then
+  if type(text) ~= 'string' or #text > BODY_BYTES + 224 or config.hash(text) ~= attempt.digest then
     error('ready delivery confirmation must match the exact pulled text', 0)
   end
   if attempt.confirmed ~= 1 then
@@ -91,8 +130,8 @@ local function owns_reservation(recipient, id)
   return not ok or reserved ~= false
 end
 
--- A known pre-write refusal hands this ID back to ordinary notice delivery.
--- An uncertain result keeps the unread copy available for manual retrieval.
+-- A refusal keeps the durable copy unread. An uncertain result retains its
+-- attempt fence so the same message cannot be submitted twice.
 function M.present(agent, job)
   local alias = agent.alias
   local recipient, id, instance = job.recipient, job.message_id, job.instance_id
@@ -101,7 +140,7 @@ function M.present(agent, job)
   if not row or row.is_read ~= 0 then return false end
   local message = remuda.json.decode(row.envelope)
   if type(message) ~= 'table' then return false end
-  local render = prompt_renderer(row, message)
+  local render, named_sender = prompt_renderer(row, message)
   if not render then return false end
   local attempt, digest, saved
   local function reserve(text, mode)
@@ -114,7 +153,7 @@ function M.present(agent, job)
     if saved == nil then db_error('claim', err) end
     if saved == 1 then return attempt end
   end
-  local returned, outcome, mode = pcall(config.receiver.offer, alias, agent, id, render, reserve)
+  local returned, outcome, mode = pcall(config.receiver.offer, alias, agent, id, render, reserve, named_sender)
   if not returned then return attempt and 'uncertain' or false end
   if saved == 0 then return owns_reservation(recipient, id) and 'uncertain' or nil end
   if saved ~= 1 then return false end
@@ -149,12 +188,6 @@ local function run_offer(job)
   if current(agent, job) and M.present(agent, job) then return end
   local settled, err = mail.settle_inline_offer(job.recipient, job.message_id, job.instance_id)
   if settled == nil then db_error('settle', err) end
-  if not current(agent, job) or config.bus.agents[agent.alias] ~= agent
-      or not mail.is_unread(job.recipient, job.message_id) then return end
-  local row, read_error = mail.operator_message(job.recipient, job.message_id)
-  if read_error then db_error('read', read_error) end
-  local message = row and remuda.json.decode(row.envelope)
-  if type(message) == 'table' then config.notify(message, agent, job.message_id) end
 end
 
 function M.tick()
@@ -168,6 +201,8 @@ function M.tick()
 end
 
 function M.owns_notice(alias, id)
+  -- Do not replay a pre-cutover pointer from an old in-memory timer or journal.
+  if id ~= nil and mail.find_message(id) then return true end
   local agent = config.bus.agents[alias]
   if not agent then return false end
   local ok, pending = pcall(mail.inline_offer_pending, agent.id, id)

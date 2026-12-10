@@ -1,5 +1,5 @@
--- Common notification admission (phase 1: canonical mail/report/reply/forward/
--- schedule/reminder/seed/recovery/reshow all converge here through `_butler_notify`).
+-- Transport selection for Butler input. Canonical mail uses the inline receiver;
+-- the notice interface below retains its own journal and transport contract.
 --
 -- One OODA pass, executed by this module, not labelled:
 --   observe  fresh live agent + recorded native decision, never cached authority
@@ -404,7 +404,7 @@ local function native_inline_helper(kind)
   end
 end
 
-local function inline_target(alias, agent)
+local function inline_target(alias, agent, named_sender)
   local target = observe(alias)
   if target.agent ~= agent or not NATIVE_KINDS[target.kind]
       or type(target.instance) ~= "string" or target.instance == ""
@@ -414,7 +414,11 @@ local function inline_target(alias, agent)
       or type(binding.row_id) ~= "string" or binding.row_id == "") then return end
   local helper
   if target.mode == "native" then
-    helper = native_inline_helper(target.kind)
+    -- Older Codex helpers accept only the operator footer. Keep the original
+    -- author on the same guarded PTY route on those cores.
+    if not named_sender or remuda._codex_inline_named_senders == true then
+      helper = native_inline_helper(target.kind)
+    end
   elseif target.mode ~= "legacy" and not M.can_fallback(binding) then
     return
   end
@@ -444,7 +448,8 @@ end
 local function inline_terminal(target, text, mode)
   if not terminal_inline then return "definitely_not_written" end
   return terminal_inline(target.session, text, function(row)
-    return inline_current(target) and row.recipient_id == target.id
+    local tasks = notice_bus().pending_tasks
+    return not (tasks and tasks[target.session]) and inline_current(target) and row.recipient_id == target.id
       and row.instance == target.instance and row.row_id == target.row_id
   end), mode
 end
@@ -470,8 +475,8 @@ local function handle_native_inline_refusal(target, reason, render)
   return inline_terminal(target, render(INLINE_BODY_BYTES))
 end
 
-local function inline_offer(alias, agent, id, render, reserve)
-  local target = inline_target(alias, agent)
+local function inline_offer(alias, agent, id, render, reserve, named_sender)
+  local target = inline_target(alias, agent, named_sender)
   if not target or not inline_ready(target) then return "definitely_not_written" end
   local text, mode = render(target.body_bytes)
   local attempt = reserve(text, mode)

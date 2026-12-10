@@ -19,7 +19,7 @@ function M.verb(kind) return VERBS[kind] end
 local VERSION = 1
 local DEFAULT_TIMEOUT = 15
 local MAX_TEXT = 1024
-local MAX_INLINE_TEXT = 2 * 1024 + 160
+local MAX_INLINE_TEXT = 2 * 1024 + 224
 local MAX_REQUEST_ID = 128
 local MAX_ID = 128
 

@@ -655,17 +655,7 @@ local function take_delivery_notice_result(message, alias)
   delivery_notice_results[key] = nil
   return result
 end
-local function notify_mail_pointer(message, recipient, id, what)
-  local notice = remuda._butler_notice.mail_notice_text({
-    id = id, from = message.from, kind = message.kind,
-    in_reply_to = message.in_reply_to, matrix = message.matrix,
-  }, what, recipient.kind)
-  local ok, notified, err = pcall(remuda._butler_notify, recipient.alias, notice, id)
-  if ok then return notified, err end
-  _butler_session_trace("notice_delivery_error", recipient.alias .. " " .. tostring(notified))
-  return nil, notified
-end
-local function notify_mail_delivery(message, delivered, recipient_alias, what)
+local function notify_mail_delivery(message, delivered, recipient_alias)
   local result = {}
   local recipient_ref = recipient_alias or (type(message.to) == "table" and message.to.alias or message.to)
   local address = type(message.to) == "table" and message.to
@@ -673,21 +663,12 @@ local function notify_mail_delivery(message, delivered, recipient_alias, what)
     recipient_ref = address.id
   end
   local recipient_ok, _, recipient = pcall(mail_id, recipient_ref, false)
-  result.recipient_live = recipient_ok
   if recipient_ok then
     -- New mail means more work: a member that reported --done stays open (remuda#606).
     if remuda._butler_done then remuda._butler_done[recipient.alias] = nil end
-    local ok, pending = true, false
-    if type(message.from) == "table" and message.from.kind == "operator" then
-      ok, pending = pcall(mail.inline_offer_pending, recipient.id, delivered.id)
-    end
-    if not ok or pending == nil then
-      result.error = "inline_delivery_unconfirmed"
-    elseif pending then
-      result.delivered = false
-    else
-      result.delivered, result.error = notify_mail_pointer(message, recipient, delivered.id, what)
-    end
+    local ok, pending = pcall(mail.inline_offer_pending, recipient.id, delivered.id)
+    result.inline_pending = ok and pending == true
+    if not ok or pending == nil then result.error = "inline_delivery_unconfirmed" end
   end
   -- Only a positively typed Matrix sender skips the cache: a missing or
   -- malformed origin must not throw after the durable queue, and its already
@@ -773,8 +754,8 @@ remuda._butler_cluster_mail_config = {
       if owner.id == id then return owner end
     end
   end,
-  notify = function(message, recipient, kind)
-    notify_mail_delivery({ from = message.from, kind = kind }, message, recipient.id)
+  notify = function(message, recipient)
+    notify_mail_delivery({ from = message.from }, message, recipient.id)
     take_delivery_notice_result(message, recipient.alias)
   end,
 }
@@ -836,12 +817,9 @@ remuda._butler_read_receipts_config = {
   notify = function(message, recipient)
     local notice = { id = message.id, from = message.from, to = { recipient },
       kind = "read_receipt", receipt_of = message.receipt_of }
-    -- Resolve by the durable ULID. Passing the stored display alias here would
-    -- let a renamed/reused alias redirect the notice and clear the wrong
-    -- member's --done mark; notify_mail_delivery fails closed when the id is
-    -- no longer live under that alias.
-    notify_mail_delivery(notice, message, recipient.id,
-      "read receipt for " .. tostring(message.receipt_of))
+    -- Use the durable recipient ID so a reused display alias cannot clear
+    -- another member's completed state.
+    notify_mail_delivery(notice, message, recipient.id)
   end,
 }
 remuda.exec("butler/read_receipts")
@@ -1027,16 +1005,16 @@ local function sender_address(from)
   if from == "outside" then error("unknown caller: run from a Butler session", 0) end
   return mail_address(resolve(from))
 end
-local function notify_queued(message, alias, what)
+local function notify_queued(message, alias)
   local notice = take_delivery_notice_result(message, alias)
   if not notice then
-    notify_mail_delivery(message, message, alias, what)
+    notify_mail_delivery(message, message, alias)
     notice = take_delivery_notice_result(message, alias)
   end
-  if notice and notice.delivered then return "queued " .. message.id .. " and notified " .. alias end
-  if notice and not notice.recipient_live then return "queued " .. message.id .. " for " .. alias .. "; it is not live, so no notice" end
-  return "queued " .. message.id .. " for " .. alias .. "; notice deferred"
-    .. (notice and notice.error and (": " .. tostring(notice.error)) or " until its pane is free")
+  local status = notice and notice.inline_pending and "; inline delivery pending"
+    or (mail.find_message(message.id) and "; saved to inbox" or "")
+  return "queued " .. message.id .. " for " .. alias .. status
+    .. (notice and notice.error and (": " .. tostring(notice.error)) or "")
 end
 local function deliver_reply(message)
   if message.to.kind == "operator" then
@@ -1051,7 +1029,7 @@ function remuda._butler_reply(from, message_id, text)
   if not message then error(err, 0) end
   if message.matrix_reply then return "queued Matrix reply " .. message.id .. " for " .. message.source_mail_id end
   if message.peer_reply then return "queued " .. message.id .. " for peer delivery" end
-  return notify_queued(message, recipient.alias, "(reply) from " .. sender.alias)
+  return notify_queued(message, recipient.alias)
 end
 -- The Matrix room and event of a mail the caller holds, for `reply --attach`: the file goes
 -- into that mail's thread through `matrix upload --thread`, never through the text outbox.
@@ -1067,7 +1045,7 @@ function remuda._butler_forward(from, message_id, member, note)
     from == OPERATOR, deliver_message)
   if not message then error(err, 0) end
   return "forwarded " .. message_id .. " to " .. target.alias .. "; "
-    .. notify_queued(message, target.alias, "forwarded by " .. sender.alias)
+    .. notify_queued(message, target.alias)
 end
 function remuda._butler_inbox(name, reader)
   local id = mail_id(name, true)
@@ -1223,7 +1201,7 @@ remuda.exec("butler/input_queue_cli")
 remuda._butler_dialog_tick = function() remuda.butler.dialogs.tick() end
 remuda._butler_inline_mail_config = { principal = caller_principal, bus = bus, mail = mail,
   hash = remuda.butler.guard_approval.sha256, random = remuda.random_bytes,
-  receiver = remuda.butler.send_policy.inline_receiver, notify = notify_mail_pointer,
+  receiver = remuda.butler.send_policy.inline_receiver,
   trace = function(...) return _butler_session_trace(...) end }
 remuda.exec("butler/inline_mail")
 remuda.exec("butler/commands")

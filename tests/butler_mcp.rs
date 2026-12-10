@@ -3090,7 +3090,7 @@ fn lower_depth_delivery_channel_can_claim_butler_mail() {
     assert_eq!(
         got,
         format!(
-            "true|queued alternate-message and notified butler|queued alternate-message and notified butler|queued alternate-message and notified m1|forwarded {parent_id} to m1; queued alternate-message and notified m1"
+            "true|queued alternate-message for butler|queued alternate-message for butler|queued alternate-message for m1|forwarded {parent_id} to m1; queued alternate-message for m1"
         )
     );
 }
