@@ -310,13 +310,14 @@ local function status_settings(path, key, memory_dir)
   -- Guard hooks are installed per session while audit is on. PreToolUse keeps stdout
   -- only when deny is on; PermissionRequest keeps it only when approvals are on.
   local guard_policy = remuda.butler and remuda.butler.guard_policy
-  local guard_hooks = ""
+  local attention_prompt = '{"matcher":"AskUserQuestion|ExitPlanMode",' .. hook:sub(2)
+  local guard_hooks = '"PermissionRequest":[' .. attention_prompt .. '],'
   if guard_policy and guard_policy.enabled() then
     local keep_stdout = system.platform() == "windows" and " 2>$null; exit 0" or " 2>/dev/null; exit 0"
     local guard_command = "remuda -s " .. shell_quote(server) .. " --stdin butler guard"
     guard_hooks = guard_policy.hooks_json(guard_command .. quiet, json_quote,
       guard_policy.approvals_enabled() and (guard_command .. keep_stdout) or nil,
-      guard_policy.deny_enabled() and (guard_command .. keep_stdout) or nil) .. ","
+      guard_policy.deny_enabled() and (guard_command .. keep_stdout) or nil, attention_prompt) .. ","
   end
   -- Allow-only permission defaults for this launch. Measured (claude 2.1.300,
   -- Bash tool, -p default mode; docs/workdir-client-config-claude-evidence.txt):
@@ -339,7 +340,7 @@ local function status_settings(path, key, memory_dir)
   local text = '{' .. top_extra .. '"permissions":{"allow":[' .. table.concat(allow, ",") .. ']' .. permissions_extra
     .. '},"statusLine":{"type":"command","command":'
     .. json_quote("remuda -s " .. shell_quote(server) .. " --stdin butler statusline " .. shell_quote(path))
-    .. '},"hooks":{' .. guard_hooks .. '"UserPromptSubmit":[' .. hook .. '],"Stop":[' .. hook .. '],"Notification":[' .. hook .. ']}}'
+    .. '},"hooks":{' .. guard_hooks .. '"UserPromptSubmit":[' .. hook .. '],"Stop":[' .. hook .. '],"Notification":[' .. hook .. '],"PostToolUse":[' .. hook .. '],"PostToolUseFailure":[' .. hook .. ']}}'
   -- Checked private atomic write (0600) into the exclusive directory. Failure
   -- is reported to the caller with no path, so no launch can name a missing
   -- or partial file.

@@ -488,6 +488,25 @@ function M.operator_page(db, operator, peer, cursor, limit, thread, backward)
   return db:query(sql .. (backward and ' ORDER BY seq DESC LIMIT ?' or ' ORDER BY seq LIMIT ?'), params)
 end
 
+-- Project committed incoming replies for the authorized operator. Alert lists
+-- neither read bodies nor change unread state. The first page is recent history.
+function M.operator_reply_events(db, operator, operator_id, after, limit)
+  local statement = [[SELECT seq, message_id, is_read, ]] .. THREAD_VIEW .. [[ AS thread_id,
+    json_extract(envelope, '$.created_at') AS created_at,
+    substr(json_extract(envelope, '$.subject'), 1, 120) AS subject
+    FROM readable_inbox WHERE recipient = ?1
+      AND json_extract(envelope, '$.in_reply_to') IS NOT NULL
+      AND json_extract(envelope, '$.receipt_of') IS NULL
+      AND json_extract(envelope, '$.from.kind') IS NOT 'operator'
+      AND json_extract(envelope, '$.from.id') IS NOT ?2]]
+  if after == nil then
+    return db:query(statement .. ' ORDER BY seq DESC LIMIT ?3',
+      {operator, operator_id, limit})
+  end
+  return db:query(statement .. ' AND seq > ?3 ORDER BY seq LIMIT ?4',
+    {operator, operator_id, after, limit})
+end
+
 -- Update only this operator's unread rows in the viewed thread. The upper
 -- sequence is the newest message in the page, so later arrivals stay unread.
 function M.mark_thread_read(db, operator, thread, through_seq)

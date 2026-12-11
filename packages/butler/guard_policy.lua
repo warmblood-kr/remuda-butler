@@ -1388,7 +1388,7 @@ end
 -- Hook entries merged into the per-session settings file while the switch is on.
 -- prompt_command keeps stdout for PermissionRequest decisions; pre_command keeps it
 -- for PreToolUse denials. Both are optional so the settings bytes stay unchanged.
-function M.hooks_json(command, json_quote, prompt_command, pre_command)
+function M.hooks_json(command, json_quote, prompt_command, pre_command, attention_prompt)
   local entry = '{"matcher":"*","hooks":[{"type":"command","command":' .. json_quote(command) .. "}]}"
   if pre_command then
     entry = '{"matcher":"*","hooks":[{"type":"command","command":' .. json_quote(pre_command) .. "}]}"
@@ -1398,6 +1398,7 @@ function M.hooks_json(command, json_quote, prompt_command, pre_command)
     prompt = '{"matcher":"*","hooks":[{"type":"command","command":' .. json_quote(prompt_command)
       .. ',"timeout":330}]}'
   end
+  if attention_prompt then prompt = prompt .. "," .. attention_prompt end
   return '"PreToolUse":[' .. entry .. '],"PermissionRequest":[' .. prompt .. "]"
 end
 

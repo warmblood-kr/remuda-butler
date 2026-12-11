@@ -8,10 +8,13 @@ local payloads = {
   ['{"e":"idle"}'] = { hook_event_name = "Notification", notification_type = "idle_prompt" },
   ['{"e":"old"}'] = { hook_event_name = "Notification", message = "Claude needs your permission" },
   ['{"e":"auth"}'] = { hook_event_name = "Notification", notification_type = "auth_success" },
+  ['{"e":"ask"}'] = { hook_event_name = "PermissionRequest", tool_name = "AskUserQuestion" },
+  ['{"e":"answer"}'] = { hook_event_name = "PostToolUse", tool_name = "AskUserQuestion" },
+  ['{"e":"plan"}'] = { hook_event_name = "PermissionRequest", tool_name = "ExitPlanMode" },
   ['{"e":"other"}'] = { hook_event_name = "PreToolUse" },
   ['[1]'] = { 1 },
 }
-local written = {}
+local written, alerts = {}, {}
 _G.remuda = {
   fail = function(message, code) return { error = message, code = code } end,
   json = { decode = function(text)
@@ -23,6 +26,7 @@ _G.remuda = {
     return true
   end },
   butler = {},
+  _workspace_attention = function(kind) alerts[#alerts + 1] = kind end,
   _butler_caller_principal = { resolve = function(caller)
     if caller and caller.kind == "unknown" then return { tag = "unidentified" } end
     return { tag = "member", alias = "member-1", kind = "claude", status_path = caller and caller.registered or "/tmp/x.status" }
@@ -99,3 +103,20 @@ check(state_of("idle\n"), nil, "reader needs a time")
 os.remove(base .. ".state")
 check(remuda._butler_telemetry_adapters.claude.read({ status_path = base }).hook_state, nil, "no file")
 print("ok")
+
+
+alerts = {}
+fire('{"e":"perm"}')
+fire('{"e":"elicit"}')
+fire('{"e":"idle"}')
+fire('{"e":"old"}')
+fire('{"e":"auth"}')
+fire('{"e":"submit"}')
+fire('{"e":"stop"}')
+fire('{"e":"ask"}')
+fire('{"e":"answer"}')
+fire('{"e":"plan"}')
+check(table.concat(alerts, ","), "permission,question,clear,clear,clear,question,clear-question,permission", "explicit attention and resume events only")
+alerts = {}
+fire('{"e":"perm"}', "/tmp/../unregistered.status")
+check(#alerts, 0, "wrong status path cannot publish an alert")

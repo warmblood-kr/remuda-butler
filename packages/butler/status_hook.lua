@@ -14,6 +14,27 @@ local STATUS_HOOK_CLI_SPEC = {
 
 local NOTIFICATION = { permission_prompt = "needs you", elicitation_dialog = "needs you", idle_prompt = "idle" }
 local EVENTS = { UserPromptSubmit = "working", Stop = "idle" }
+local ATTENTION = {
+  permission_prompt = "permission",
+  elicitation_dialog = "question",
+  elicitation_url_dialog = "question",
+  agent_needs_input = "question",
+  idle_prompt = "clear",
+}
+
+local function publish_attention(hook)
+  if type(remuda._workspace_attention) ~= "function" then return end
+  local event = hook.hook_event_name
+  local signal = event == "Notification" and ATTENTION[hook.notification_type]
+    or EVENTS[event] and "clear"
+  if event == "PermissionRequest" then
+    if hook.tool_name == "AskUserQuestion" then signal = "question" end
+    if hook.tool_name == "ExitPlanMode" then signal = "permission" end
+  elseif event == "PostToolUse" or event == "PostToolUseFailure" then
+    signal = hook.tool_name == "AskUserQuestion" and "clear-question" or "clear-permission"
+  end
+  if signal then pcall(remuda._workspace_attention, signal) end
+end
 
 -- One fixed word for a decoded hook payload, or nil to ignore it. A
 -- Notification without a type (older Claude Code) counts as needs-you.
@@ -42,6 +63,7 @@ function M.run(args, caller)
   local plain = absolute and not ("/" .. path:gsub("\\", "/") .. "/"):find("/%.%.?/")
   if plain and path == principal.status_path and path:match("%.status$") and type(input) == "string" then
     local decoded_ok, decoded = pcall(remuda.json.decode, input)
+    if decoded_ok and type(decoded) == "table" then publish_attention(decoded) end
     local word = decoded_ok and M.word(decoded)
     if word then
       pcall(remuda.fs.write_atomic, path .. ".state", word .. " " .. string.format("%d", os.time()) .. "\n",
