@@ -507,6 +507,14 @@ function M.operator_reply_events(db, operator, operator_id, after, limit)
     {operator, operator_id, after, limit})
 end
 
+-- Reconcile only messages that this browser already has in its notification list.
+function M.operator_resolved_replies(db, operator, watched_ids)
+  return db:query([[SELECT watched.value AS message_id FROM json_each(?2) AS watched
+    WHERE NOT EXISTS (SELECT 1 FROM readable_inbox
+      WHERE recipient = ?1 AND message_id = watched.value AND is_read = 0)]],
+    {operator, watched_ids})
+end
+
 -- Update only this operator's unread rows in the viewed thread. The upper
 -- sequence is the newest message in the page, so later arrivals stay unread.
 function M.mark_thread_read(db, operator, thread, through_seq)

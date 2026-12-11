@@ -19,7 +19,6 @@ local ATTENTION = {
   elicitation_dialog = "question",
   elicitation_url_dialog = "question",
   agent_needs_input = "question",
-  idle_prompt = "clear",
 }
 
 local function publish_attention(hook)
@@ -28,8 +27,7 @@ local function publish_attention(hook)
   local signal = event == "Notification" and ATTENTION[hook.notification_type]
     or EVENTS[event] and "clear"
   if event == "PermissionRequest" then
-    if hook.tool_name == "AskUserQuestion" then signal = "question" end
-    if hook.tool_name == "ExitPlanMode" then signal = "permission" end
+    signal = hook.tool_name == "AskUserQuestion" and "question" or "permission"
   elseif event == "PostToolUse" or event == "PostToolUseFailure" then
     signal = hook.tool_name == "AskUserQuestion" and "clear-question" or "clear-permission"
   end

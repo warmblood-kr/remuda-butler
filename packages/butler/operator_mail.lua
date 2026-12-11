@@ -331,7 +331,18 @@ local function reply_events(from, request)
     end
     seq = row.seq
   end
-  return {events = events, after_seq = seq}
+  local resolved = remuda.json.array({})
+  if request.watched ~= nil then
+    if type(request.watched) ~= "table" or #request.watched > 128 then
+      error("expected at most 128 watched chat replies", 0)
+    end
+    local watched = {}
+    for _, id in ipairs(request.watched) do watched[#watched + 1] = message_id(id) end
+    local records, why = config.mail.operator_resolved_replies(from.id, watched)
+    if not records then error("cannot reconcile chat reply events: " .. tostring(why), 0) end
+    for _, row in ipairs(records) do resolved[#resolved + 1] = row.message_id end
+  end
+  return {events = events, after_seq = seq, resolved = resolved}
 end
 
 local function dispatch(request, from)

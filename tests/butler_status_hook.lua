@@ -10,6 +10,7 @@ local payloads = {
   ['{"e":"auth"}'] = { hook_event_name = "Notification", notification_type = "auth_success" },
   ['{"e":"ask"}'] = { hook_event_name = "PermissionRequest", tool_name = "AskUserQuestion" },
   ['{"e":"answer"}'] = { hook_event_name = "PostToolUse", tool_name = "AskUserQuestion" },
+  ['{"e":"toolpermission"}'] = { hook_event_name = "PermissionRequest", tool_name = "Bash" },
   ['{"e":"plan"}'] = { hook_event_name = "PermissionRequest", tool_name = "ExitPlanMode" },
   ['{"e":"other"}'] = { hook_event_name = "PreToolUse" },
   ['[1]'] = { 1 },
@@ -102,9 +103,6 @@ check(state_of("rm -rf 5\n"), nil, "reader rejects unknown words")
 check(state_of("idle\n"), nil, "reader needs a time")
 os.remove(base .. ".state")
 check(remuda._butler_telemetry_adapters.claude.read({ status_path = base }).hook_state, nil, "no file")
-print("ok")
-
-
 alerts = {}
 fire('{"e":"perm"}')
 fire('{"e":"elicit"}')
@@ -116,7 +114,10 @@ fire('{"e":"stop"}')
 fire('{"e":"ask"}')
 fire('{"e":"answer"}')
 fire('{"e":"plan"}')
-check(table.concat(alerts, ","), "permission,question,clear,clear,clear,question,clear-question,permission", "explicit attention and resume events only")
+fire('{"e":"toolpermission"}')
+check(table.concat(alerts, ","), "permission,question,clear,clear,question,clear-question,permission,permission", "explicit attention and resume events only")
 alerts = {}
 fire('{"e":"perm"}', "/tmp/../unregistered.status")
 check(#alerts, 0, "wrong status path cannot publish an alert")
+
+print("ok")

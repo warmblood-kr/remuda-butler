@@ -1063,6 +1063,12 @@ local function operator_reply_events(name, after, limit)
   return simple.store.operator_reply_events(simple.db, file_component(name), name, after, limit)
 end
 
+local function operator_resolved_replies(name, watched)
+  local simple = assert(config.simple)
+  return simple.store.operator_resolved_replies(simple.db, file_component(name),
+    remuda.json.encode(remuda.json.array(watched)))
+end
+
 local function operator_topics(name, threads)
   local simple = assert(config.simple)
   return simple.store.operator_topics(simple.db, file_component(name),
@@ -1301,6 +1307,7 @@ remuda._butler_mail = { mailbox = mailbox, queue = queue, reply = reply, forward
   reply_context = reply_context,
   operator_page = operator_page, operator_topics = operator_topics, operator_message = operator_message,
   operator_reply_events = operator_reply_events,
+  operator_resolved_replies = operator_resolved_replies,
   operator_read = operator_read, operator_read_thread = operator_read_thread,
   inline_candidates = inline_candidates, reserve_inline = reserve_inline,
   inline_offers = inline_offers, inline_offer_pending = inline_offer_pending,
