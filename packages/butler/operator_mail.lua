@@ -317,6 +317,34 @@ local function history(from, request)
   return response
 end
 
+local function reply_events(from, request)
+  local after = cursor(request.after_seq)
+  local rows, err = config.mail.operator_reply_events(from.id, after, PAGE_SIZE)
+  if not rows then error("cannot list chat reply events: " .. tostring(err), 0) end
+  local events = remuda.json.array({})
+  local seq = after or 0
+  for i = 1, #rows do
+    local row = rows[after and i or (#rows + 1 - i)]
+    if row.is_read == 0 then
+      events[#events + 1] = {message_id = row.message_id, thread_id = row.thread_id,
+        created_at = row.created_at, subject = row.subject}
+    end
+    seq = row.seq
+  end
+  local resolved = remuda.json.array({})
+  if request.watched ~= nil then
+    if type(request.watched) ~= "table" or #request.watched > 128 then
+      error("expected at most 128 watched chat replies", 0)
+    end
+    local watched = {}
+    for _, id in ipairs(request.watched) do watched[#watched + 1] = message_id(id) end
+    local records, why = config.mail.operator_resolved_replies(from.id, watched)
+    if not records then error("cannot reconcile chat reply events: " .. tostring(why), 0) end
+    for _, row in ipairs(records) do resolved[#resolved + 1] = row.message_id end
+  end
+  return {events = events, after_seq = seq, resolved = resolved}
+end
+
 local function dispatch(request, from)
   if type(request) ~= "table" then error("expected an operator mail request", 0) end
   if request.kind == "list" then
@@ -327,6 +355,8 @@ local function dispatch(request, from)
     return page(from, member, request, thread)
   elseif request.kind == "history" then
     return history(from, request)
+  elseif request.kind == "reply_events" then
+    return reply_events(from, request)
   elseif request.kind == "open" then
     return open(from.id, request.message_id)
   elseif request.kind == "send" then
