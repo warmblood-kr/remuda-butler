@@ -234,6 +234,12 @@ local function selected_target(request)
   return request.node and remuda._butler_peer_outbox.target(request) or selected_member(request).id
 end
 
+-- The composer addresses a thread even when the current page omits its group envelope.
+local function reply_anchor(row)
+  if not row.reply_anchor_id then return nil end
+  return projection({message_id=row.reply_anchor_id, envelope=row.reply_anchor_envelope, body='', is_read=1})
+end
+
 local function topic_map(owner_id, messages)
   local threads, seen, topics = {}, {}, {}
   for _, message in ipairs(messages) do
@@ -252,6 +258,8 @@ local function topic_map(owner_id, messages)
       root = row.message_id and projection(row) or nil,
       first_visible = row.first_visible_id and projection({message_id=row.first_visible_id,
         envelope=row.first_visible_envelope, body=row.first_visible_body, is_read=row.first_visible_read}) or nil,
+      reply_anchor = row.reply_anchor_id ~= row.message_id and row.reply_anchor_id ~= row.first_visible_id
+        and reply_anchor(row) or nil,
       reply_count = row.reply_count,
       unread_count = row.unread_count,
       last_reply_at = row.last_reply_at,
@@ -296,6 +304,15 @@ local function history(from, request)
   local projected = project_rows(rows, count)
   local topics = not thread and topic_map(from.id, projected) or nil
   local mark_read = thread and not target and not before
+  if thread and not target and not after and not before and count > 0 then
+    local summaries, err = config.mail.operator_topics(from.id, {thread})
+    if not summaries then error("cannot read the conversation topic: " .. tostring(err), 0) end
+    local row = summaries[1]
+    local anchor = row and reply_anchor(row)
+    if anchor then
+      topics = {[thread] = {thread_id=thread, reply_count=row.reply_count, reply_anchor=anchor}}
+    end
+  end
   -- Leave room for the JSON field and a signed 64-bit SQLite count.
   local limit = HISTORY_PAGE_BYTES - (mark_read and (#',"thread_unread_count":' + 20) or 0)
   local response = history_page(rows, projected, count, backward, topics)

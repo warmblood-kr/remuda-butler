@@ -543,8 +543,18 @@ function M.operator_topics(db, operator, thread_ids, operator_id)
       FROM messages
       WHERE thread_id IN (SELECT thread_id FROM requested) AND message_id <> thread_id
       GROUP BY thread_id
+    ),
+    group_replies AS (
+      SELECT thread_id, message_id, envelope, row_number() OVER (
+        PARTITION BY thread_id ORDER BY (message_id = thread_id) DESC,
+          COALESCE(json_array_length(envelope, '$.to'), 0) +
+          COALESCE(json_array_length(envelope, '$.cc'), 0) DESC, seq
+      ) AS priority
+      FROM messages
+      WHERE thread_id IN (SELECT thread_id FROM requested) AND json_extract(envelope, '$.mail_version') = 3
     )
     SELECT requested.thread_id, root.message_id, root.envelope, root.body, root.is_read,
+      group_reply.message_id AS reply_anchor_id, group_reply.envelope AS reply_anchor_envelope,
       first_visible.message_id AS first_visible_id, first_visible.envelope AS first_visible_envelope,
       first_visible.body AS first_visible_body, first_visible.is_read AS first_visible_read,
       COALESCE(replies.reply_count, 0) - CASE
@@ -558,6 +568,7 @@ function M.operator_topics(db, operator, thread_ids, operator_id)
     LEFT JOIN readable_inbox AS root ON root.recipient = ?2 AND root.message_id = requested.thread_id
       AND ]] .. thread_view_sql('root.envelope', 'root.message_id') .. [[ = requested.thread_id
     LEFT JOIN replies ON replies.thread_id = requested.thread_id
+    LEFT JOIN group_replies AS group_reply ON group_reply.thread_id = requested.thread_id AND group_reply.priority = 1
     LEFT JOIN readable_inbox AS first_visible
       ON first_visible.recipient = ?2 AND first_visible.seq = replies.first_reply_seq
         AND root.message_id IS NULL AND json_extract(first_visible.envelope, '$.thread_scope') IS NOT NULL
