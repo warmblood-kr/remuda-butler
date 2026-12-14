@@ -79,7 +79,19 @@ local function operator_request_cases()
   assert(not replied and tostring(reply_error):find('simulated reply failure',1,true),tostring(reply_error))
   assert(mail.is_unread(agent.id,id),'rejected reply marked the original read')
   assert(db:exec('DROP TRIGGER stop_agent_reply',{}))
-  local answer=remuda._butler_reply('butler',id,'Agent reply'):match('^queued (%S+)')
+  local reply_prefix='Agent reply\n'
+  local reply_body=reply_prefix..('한'):rep(240)..' end'
+  local answer=remuda._butler_reply('butler',id,reply_body):match('^queued (%S+)')
+  local alerts=run({kind='reply_events'})
+  assert(#alerts.events==1, 'only an unread incoming reply should be listed')
+  local alert=alerts.events[1]
+  assert(alert.message_id==answer and alert.thread_id==id and alert.sender=='butler')
+  assert(alert.preview==reply_prefix..('한'):rep(240-#reply_prefix)..'…', 'preview must be bounded UTF-8')
+  assert(alert.text==nil and alert.body==nil and #run({kind='reply_events'}).events==1,
+    'polling should expose only the preview and leave the reply unread')
+  assert(run({kind='open',message_id=answer}).text==reply_body)
+  local resolved=run({kind='reply_events',after_seq=alerts.after_seq,watched={answer}})
+  assert(#resolved.events==0 and resolved.resolved[1]==answer, 'opening should resolve the same alert')
   assert(not mail.is_unread(agent.id,id),'queued reply left the original unread')
   assert(mail.is_unread(agent.id,continued),'reply marked a different message read')
   local reply={kind='reply',session=agent.session_name,instance_id=agent.instance_id,

@@ -344,7 +344,7 @@ local function reply_events(from, request)
     local row = rows[after and i or (#rows + 1 - i)]
     if row.is_read == 0 then
       events[#events + 1] = {message_id = row.message_id, thread_id = row.thread_id,
-        created_at = row.created_at, subject = row.subject}
+        created_at = row.created_at, subject = row.subject, sender = row.sender, preview = row.preview}
     end
     seq = row.seq
   end

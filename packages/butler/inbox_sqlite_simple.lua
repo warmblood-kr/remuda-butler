@@ -488,12 +488,16 @@ function M.operator_page(db, operator, peer, cursor, limit, thread, backward)
   return db:query(sql .. (backward and ' ORDER BY seq DESC LIMIT ?' or ' ORDER BY seq LIMIT ?'), params)
 end
 
--- Project committed incoming replies for the authorized operator. Alert lists
--- neither read bodies nor change unread state. The first page is recent history.
+-- Project committed incoming replies for the authorized operator without
+-- changing unread state. The first page is recent history.
 function M.operator_reply_events(db, operator, operator_id, after, limit)
   local statement = [[SELECT seq, message_id, is_read, ]] .. THREAD_VIEW .. [[ AS thread_id,
     json_extract(envelope, '$.created_at') AS created_at,
-    substr(json_extract(envelope, '$.subject'), 1, 120) AS subject
+    substr(json_extract(envelope, '$.subject'), 1, 120) AS subject,
+    substr(COALESCE(NULLIF(json_extract(envelope, '$.from.alias'), ''),
+      json_extract(envelope, '$.from.session')), 1, 80) AS sender,
+    CASE WHEN is_read = 0 THEN substr(body, 1, 240)
+      || CASE WHEN substr(body, 241, 1) <> '' THEN '…' ELSE '' END END AS preview
     FROM readable_inbox WHERE recipient = ?1
       AND json_extract(envelope, '$.in_reply_to') IS NOT NULL
       AND json_extract(envelope, '$.receipt_of') IS NULL
