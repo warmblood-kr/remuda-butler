@@ -339,8 +339,8 @@ local function thread_admission_cases(run, group_root, a, b, c)
     return {role='to',session=agent.session_name,instance_id=agent.instance_id}
   end
   local function check_admission(root, added, current, key, after)
-    local command={kind='thread_admit',message_id=root,text='Please join @'..added.session_name,
-      recipients={to(added)},request_id=key}
+    local command={kind='thread_send',message_id=root,text='Please join @'..added.session_name,
+      recipients={to(added),to(current)},request_id=key}
     local id=run(command).message_id
     assert(run(command).message_id==id, 'admission replay did not return the original delivery')
     assert(not mail.operator_message(added.id,root), 'admission exposed private history')
@@ -351,15 +351,23 @@ local function thread_admission_cases(run, group_root, a, b, c)
     local later=run({kind='reply_all',message_id=id,text='Follow up with current participants'}).message_id
     assert(mail.operator_message(current.id,later) and mail.operator_message(added.id,later))
     assert(run({kind='open',message_id=later}).thread_id==root)
-    local already_member=run({kind='thread_admit',message_id=id,recipients={to(added)},
-      text='Reply to a session the old page did not yet know'}).message_id
-    assert(mail.operator_message(added.id,already_member) and not mail.operator_message(current.id,already_member),
-      'stale membership must not broaden a selective reply')
+    local selected=run({kind='thread_send',message_id=id,recipients={to(added)},
+      text='Reply to an explicitly addressed session'}).message_id
+    assert(mail.operator_message(added.id,selected) and not mail.operator_message(current.id,selected),
+      'explicit addressing broadened to all participants')
     if after then after(id) end
   end
   local outgoing=run({kind='send',session=a.session_name,instance_id=a.instance_id,
     text='Earlier direct operator message'}).message_id
   check_admission(outgoing,b,a,'operator-direct-admission',function(id)
+    local cc=to(c)
+    cc.role='cc'
+    local copied=run({kind='thread_send',message_id=id,recipients={to(b),cc},text='Copy one message'}).message_id
+    assert(mail.operator_message(b.id,copied) and mail.operator_message(c.id,copied)
+      and not mail.operator_message(a.id,copied),'explicit To/Cc did not share exactly one delivery ID')
+    local following=run({kind='reply_all',message_id=copied,text='Back to members'}).message_id
+    assert(mail.operator_message(a.id,following) and mail.operator_message(b.id,following)
+      and not mail.operator_message(c.id,following),'Cc changed membership')
     local roster=run({kind='thread_roster',message_id=id})
     assert(roster.can_manage and #roster.members==3)
     run({kind='thread_remove',message_id=id,recipient=to(b),revision=roster.revision})

@@ -283,12 +283,12 @@ local function chosen(specs, self)
   return list
 end
 
-local function stage(scope, revision, state, actor, parent, specs, text, record, id, remote, allow_admission, include_current)
+local function stage(scope, revision, state, actor, parent, specs, text, record, id, remote, explicit_addressing, include_current)
   local self, receipts = peer.cluster_nodes(), cache_delivery_receipts()
   local _, root = split(scope)
   state = normalized_state(state, receipts)
   local addresses, updated = model.plan(state, actor, chosen(specs, self), id, self,
-    accepted(receipts), allow_admission, include_current)
+    accepted(receipts), explicit_addressing, include_current)
   local recipients = {}
   for _, choice in ipairs(addresses) do
     local pin = choice.address
@@ -306,14 +306,12 @@ local function stage(scope, revision, state, actor, parent, specs, text, record,
 end
 
 function M.send(from, request, parent, specs, activate)
-  local scope, root
   local admit = request.kind == "thread_admit"
-  if not activate then
-    scope = M.scope_for(from, parent)
-    if not scope then return end
-  end
+  local scope = not admit and M.scope_for(from, parent) or nil
+  if not scope and not activate then return end
+  local root
   local self = peer.cluster_nodes()
-  if activate then
+  if not scope then
     scope, root = root_of(from, parent, self, true)
     if not root or (not direct_correspondent(root, from) and
         (root.from.host ~= "local" or root.from.id ~= from.id)) then
@@ -347,7 +345,6 @@ function M.send(from, request, parent, specs, activate)
     local direct = direct_correspondent(root, from)
     local initial, nodes
     if direct then
-      if not admit then error("admit participants before sending to a managed direct thread", 0) end
       local correspondent = peer.wire_address(direct, self)
       if correspondent.node == self then
         correspondent = peer.wire_address(peer.target_address(correspondent), self)
@@ -456,10 +453,10 @@ local function receive_reply(wire, source, self, root)
   if wire.selected then
     local ok, selection = pcall(chosen, wire.selected, self)
     if not ok or not pcall(model.plan, normalized_state(state, receipts), actor, selection,
-        wire.id, self, accepted(receipts)) then return "rejected" end
+        wire.id, self, accepted(receipts), true) then return "rejected" end
   end
   stage(wire.scope, revision, state, actor, parent, wire.selected, text, nil, wire.id,
-    {source=source, metadata=metadata})
+    {source=source, metadata=metadata}, true)
   return "accepted"
 end
 
