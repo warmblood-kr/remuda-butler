@@ -377,6 +377,22 @@ local function thread_admission_cases(run, group_root, a, b, c)
   local session_root=assert(mail.queue(member(to(a)),operator,'Earlier direct session message')).id
   check_admission(session_root,c,a,'session-direct-admission')
   check_admission(group_root,c,a,'existing-group-admission')
+
+  local origin, self='SHA256:remote-operator','SHA256:local'
+  local remote_owner={host='cluster:'..origin,id=operator.id,kind='operator',session='operator',alias='operator'}
+  local original=mail.new_message_id()
+  assert(mail.queue_peer(remote_owner,member(to(a)),
+    {id=original,text='Direct root at this node',created_at='2026-12-14T01:23:45Z'},nil,
+    {source=origin,metadata='test direct delivery',recipient_id=a.id}))
+  local wire={from={node=origin,kind='session'},recipients={{node=self,kind='session',
+    session=b.session_name,instance_id=b.instance_id}},thread_scope=origin..'/'..original}
+  local managed=remuda._butler_managed_threads
+  assert(managed.replica(wire.thread_scope,origin,original,wire,self)==original,
+    'a member reply must keep the view of an existing direct root on this node')
+  assert(not mail.operator_message(b.id,original),'sharing a view exposed the root to a new recipient')
+  local other='SHA256:another-operator'
+  assert(managed.replica(other..'/'..original,other,original,wire,self)==other..'/'..original,
+    'another authority cannot claim this direct view')
   cluster.nodes=nodes
 end
 
