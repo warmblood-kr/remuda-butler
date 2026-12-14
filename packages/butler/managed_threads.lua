@@ -81,24 +81,19 @@ function M.scope_for(actor, parent)
   end
 end
 
--- V4 delivery is authenticated to the authority. A prior direct copy
--- can keep its old view only if the original exact recipient can read it.
-local function witnessed_direct(wire, self, root)
-  if not wire or wire.from.node == self or wire.from.kind ~= "operator"
-      or wire.thread_scope ~= wire.from.node .. "/" .. root then return false end
-  local operator = peer.local_address(wire.from, self)
-  for _, pin in ipairs(wire.recipients) do
-    if pin.node == self and pin.kind == "session" then
-      local ok, actor = pcall(peer.target_address, pin)
-      if ok then
-        local existing = held(actor, root)
-        local other = direct_correspondent(existing, operator)
-        if existing and existing.id == root and other and other.host == "local"
-            and other.id == actor.id and other.instance_id == actor.instance_id then return true end
-      end
-    end
-  end
-  return false
+-- The authenticated authority may relay a reply by another participant.
+-- Use a locally held direct root to preserve the existing view, even if its
+-- correspondent was omitted from the delivery that first created the replica.
+local function witnessed_direct(origin, root, self)
+  local receipt = read(mail.peer_delivery(origin, root))
+  if not receipt then return false end
+  local existing = held({id=receipt.recipient_id}, root)
+  if not existing or existing.id ~= root then return false end
+  local operator = existing.from
+  if operator.kind ~= "operator" or operator.host ~= "cluster:" .. origin then return false end
+  local other = direct_correspondent(existing, operator)
+  if not other or other.host ~= "local" or other.id ~= receipt.recipient_id then return false end
+  return pcall(peer.target_address, peer.wire_address(other, self))
 end
 
 function M.replica(scope, origin, root, wire, self)
@@ -116,7 +111,7 @@ function M.replica(scope, origin, root, wire, self)
       if pin.status == "accepted" then witnessed = true; break end
     end
   end
-  local view = (witnessed or witnessed_direct(wire, self, root)) and root or scope
+  local view = (witnessed or (wire and witnessed_direct(origin, root, self))) and root or scope
   return view, change(scope, revision, {replica=true, view=view, generation=prior and prior.generation})
 end
 
