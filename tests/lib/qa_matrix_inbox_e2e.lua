@@ -156,7 +156,7 @@ if phase == "check" then
       "the inline submission targeted the wrong mailbox or message")
     assert(sent.unread and sent.mode == "full", "expected the committed unread body")
     local expected = BODY .. "\n\nmessage from " .. SENDER .. " (Matrix) at "
-      .. message.created_at .. " · reply to " .. ids[1]
+      .. message.created_at .. " · reply via remuda butler reply " .. ids[1]
     assert(sent.text == expected, "inline body or attribution mismatch")
   else
     assert(os.getenv("REMUDA_REQUIRE_CONVERSATION") ~= "1", "core did not register a session instance")

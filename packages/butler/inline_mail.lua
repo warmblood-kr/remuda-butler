@@ -68,9 +68,10 @@ local function prompt_renderer(row, message)
   text = text:gsub('\r\n', '\n')
   if not utf8.len(text) or text:find('[%z\1-\9\11-\31\127]')
       or text:find('\194[\128-\159]') then return end
-  local footer = '\n\nmessage from ' .. sender .. ' at ' .. time .. ' · reply to ' .. id
   local named_sender = sender ~= 'user'
-  return function(body_bytes)
+  return function(body_bytes, reply_command)
+    local reply = reply_command == false and ' · reply to ' or ' · reply via remuda butler reply '
+    local footer = '\n\nmessage from ' .. sender .. ' at ' .. time .. reply .. id
     if #text <= body_bytes then return text .. footer, 'full' end
     -- utf8.offset(…, 0, …) backs up to the start of a code point at the cut.
     local cut = utf8.offset(text, 0, body_bytes + 1) - 1
@@ -125,6 +126,12 @@ function M.confirm(token_value, text)
   return {status='confirmed', message_id=attempt.message_id}
 end
 
+local function trace_offer(job, stage, detail)
+  local reason = type(detail) == "string" and detail:match("^[a-z0-9_]+$") and detail or "-"
+  config.trace("inline_offer_" .. stage, "message=" .. job.message_id
+    .. " instance=" .. job.instance_id .. " reason=" .. reason)
+end
+
 local function owns_reservation(recipient, id)
   local ok, reserved = pcall(mail.inline_reserved, recipient, id)
   return not ok or reserved ~= false
@@ -137,11 +144,11 @@ function M.present(agent, job)
   local recipient, id, instance = job.recipient, job.message_id, job.instance_id
   local row, read_error = mail.operator_message(recipient, id)
   if read_error then db_error('read', read_error) end
-  if not row or row.is_read ~= 0 then return false end
+  if not row or row.is_read ~= 0 then return false, 'already_read_or_missing' end
   local message = remuda.json.decode(row.envelope)
-  if type(message) ~= 'table' then return false end
+  if type(message) ~= 'table' then return false, 'invalid_envelope' end
   local render, named_sender = prompt_renderer(row, message)
-  if not render then return false end
+  if not render then return false, 'input_not_renderable' end
   local attempt, digest, saved
   local function reserve(text, mode)
     if attempt or config.bus.agents[alias] ~= agent or agent.id ~= recipient
@@ -153,12 +160,12 @@ function M.present(agent, job)
     if saved == nil then db_error('claim', err) end
     if saved == 1 then return attempt end
   end
-  local returned, outcome, mode = pcall(config.receiver.offer, alias, agent, id, render, reserve, named_sender)
-  if not returned then return attempt and 'uncertain' or false end
-  if saved == 0 then return owns_reservation(recipient, id) and 'uncertain' or nil end
-  if saved ~= 1 then return false end
+  local returned, outcome, mode, detail = pcall(config.receiver.offer, alias, agent, id, render, reserve, named_sender)
+  if not returned then return attempt and 'uncertain' or false, 'transport_error' end
+  if saved == 0 then return owns_reservation(recipient, id) and 'uncertain' or nil, 'offer_not_claimed' end
+  if saved ~= 1 then return false, detail or 'offer_not_claimed' end
   if outcome == 'definitely_not_written' then
-    return mail.release_inline(recipient, attempt) ~= 1 and 'uncertain' or nil
+    return mail.release_inline(recipient, attempt) ~= 1 and 'uncertain' or nil, detail or 'not_written'
   end
   if outcome == 'submitted' or outcome == 'queued' then
     if mail.complete_inline_unread(recipient, attempt) == 1 then return outcome end
@@ -174,7 +181,7 @@ function M.present(agent, job)
           and mail.confirm_inline(recipient, attempt, record) then return 'presented' end
     end
   end
-  return 'uncertain'
+  return 'uncertain', detail
 end
 
 local function current(agent, job)
@@ -185,9 +192,17 @@ end
 local function run_offer(job)
   local identity = config.bus.identity_ids[job.recipient]
   local agent = identity and config.bus.agents[identity.alias]
-  if current(agent, job) and M.present(agent, job) then return end
+  trace_offer(job, "started")
+  local result, reason
+  if current(agent, job) then
+    result, reason = M.present(agent, job)
+  else
+    reason = "session_unavailable"
+  end
+  if result then trace_offer(job, result, reason); return end
   local settled, err = mail.settle_inline_offer(job.recipient, job.message_id, job.instance_id)
   if settled == nil then db_error('settle', err) end
+  trace_offer(job, 'left_in_inbox', reason)
 end
 
 function M.tick()
@@ -197,7 +212,16 @@ function M.tick()
     return
   end
   local job = jobs[1]
-  if job and not pcall(run_offer, job) then config.trace('inline_offer_error', job.message_id) end
+  if job and not pcall(run_offer, job) then trace_offer(job, 'error', 'offer_failed') end
+end
+
+function M.tick_health()
+  local tick = config.receiver.tick_health
+  if tick and not pcall(tick) then config.trace("inline_health_error", "tick_failed") end
+end
+
+function M.probe_result(line)
+  if config.receiver.probe_result then config.receiver.probe_result(line) end
 end
 
 function M.owns_notice(alias, id)

@@ -80,6 +80,12 @@ local function inline_instance(recipient, to)
   end
 end
 
+local function trace_inline_storage(id, mailbox_key, instance)
+  if type(_butler_session_trace) ~= "function" then return end
+  _butler_session_trace("inline_mail_saved", "message=" .. id .. " mailbox=" .. mailbox_key
+    .. " instance=" .. (instance or "-") .. " offer=" .. (instance and "staged" or "inbox_only"))
+end
+
 local function simple_rows(name)
   local simple = config.simple
   local rows, err = simple.store.rows(simple.db, file_component(name))
@@ -673,12 +679,12 @@ local function queue(from, to, text, subject, in_reply_to, references, matrix, r
         if not wrote then diagnostic("error", "envelope_write", id); return queue_fail("cannot write Butler mail envelope: " .. tostring(err), "envelope_write") end
       end
     end
-    local wrote, err
+    local wrote, err, offer
     if config.simple then
       local store, db = config.simple.store, config.simple.db
       local row = '{"message_id":' .. config.json_quote(id) .. '}'
       local input_target = stable and stable.input_target or to
-      local offer = not receipt_of and input_target.id == recipient_id
+      offer = not receipt_of and input_target.id == recipient_id
         and inline_instance(recipient_id, input_target) or nil
       if peer then
         wrote, err = store.deliver_peer(db, file_component(recipient_id),
@@ -695,6 +701,9 @@ local function queue(from, to, text, subject, in_reply_to, references, matrix, r
     end
     if not wrote then diagnostic("error", "inbox_append", id); return queue_fail("cannot deliver Butler mail: " .. tostring(err), "inbox_append") end
     if not config.simple then index_delivery(recipient_id, id) end
+    if not receipt_of and to.kind ~= "operator" then
+      trace_inline_storage(id, file_component(recipient_id), offer)
+    end
   end
   if not already then
     bus.objects[object_id], bus.messages[id] = object, message
@@ -818,7 +827,7 @@ local function deliver_forward(message)
     local row = '{"message_id":' .. config.json_quote(id) .. ',"resent":{"from":'
       .. address_json(caller) .. ',"to":' .. address_json(target) .. ',"date":'
       .. config.json_quote(resent.date) .. note_json .. '}}'
-    local wrote, err
+    local wrote, err, offer
     if config.simple then
       local original = assert(find_message(id))
       local object = assert(bus.objects[original.body.object_id])
@@ -826,13 +835,15 @@ local function deliver_forward(message)
       if not envelope_file then return nil, "cannot read forward envelope" end
       local envelope = envelope_file:read("*a")
       envelope_file:close()
+      offer = inline_instance(target.id, target)
       wrote, err = config.simple.store.deliver(config.simple.db, file_component(target.id),
-        id, envelope, object.content, row, note, nil, inline_instance(target.id, target))
+        id, envelope, object.content, row, note, nil, offer)
     else
       wrote, err = append(disk.inbox, row .. '\n')
     end
     if not wrote then return nil, "cannot deliver the forward: " .. tostring(err) end
     if not config.simple then index_delivery(target.id, id) end
+    if target.kind ~= "operator" then trace_inline_storage(id, file_component(target.id), offer) end
   end
   bus.mail_resent[target.id] = bus.mail_resent[target.id] or {}
   bus.mail_resent[target.id][id] = resent
@@ -927,6 +938,58 @@ local function supports_read_receipt(message)
   return not remote_group
 end
 
+local function persist_reads(name, shown, receipt, peer_receipts_only)
+  if #shown == 0 then return true end
+  local read = load_read(name)
+  local disk = paths(name)
+  if disk then
+    local wrote, err
+    if config.simple then
+      wrote, err = config.simple.db:exec("BEGIN IMMEDIATE", {})
+      if wrote then
+        for _, id in ipairs(shown) do
+          -- The receipt's stable identity is a normal Butler ULID, generated
+          -- here and committed with the intent. A rolled-back read discards it
+          -- with the intent; a committed read reuses it forever.
+          local message = bus.messages[id]
+          local agent_receipt = receipt and supports_read_receipt(message)
+            and (not peer_receipts_only or message.peer_thread == 2)
+          local receipt_id = agent_receipt and message_id() or nil
+          wrote, err = config.simple.store.mark_read(config.simple.db, file_component(name), id, agent_receipt, receipt_id)
+          if not wrote then break end
+        end
+        if wrote then wrote, err = config.simple.db:exec("COMMIT", {}) end
+        if not wrote then config.simple.db:exec("ROLLBACK", {}) end
+      end
+    else
+      wrote, err = append(disk.read, table.concat(shown, "\n") .. "\n")
+    end
+    if not wrote then
+      diagnostic("error", "read_state_write", shown[1])
+      return nil, err
+    end
+    if not config.simple then index_reads(name, shown) end
+  end
+  for _, id in ipairs(shown) do read[id] = true end
+  return true
+end
+
+-- Reply uses the mailbox already authenticated by the send path. Record only
+-- the parent and let the normal receipt worker handle any resulting intent.
+local function read_replied_message(name, id)
+  if not delivered(name, id) then return true end
+  load_inbox(name)
+  for offset, unread_id in ipairs(mailbox(name)) do
+    if unread_id == id then
+      local saved, err = persist_reads(name, {id}, true)
+      if not saved then return nil, err end
+      table.remove(mailbox(name), offset)
+      break
+    end
+  end
+  return true
+end
+
 local function inbox(name, opts)
   load_inbox(name)
   retry_unreadable(name)
@@ -958,7 +1021,7 @@ local function inbox(name, opts)
   if opts ~= nil then
     receipt = type(opts.reader_id) == "string" and opts.reader_id ~= "" and opts.reader_id == name
   end
-  local out, read, shown = {}, load_read(name), {}
+  local out, shown = {}, {}
   for _, id in ipairs(messages) do
     local message = bus.messages[id]
     local object = message and bus.objects[message.body.object_id]
@@ -993,34 +1056,8 @@ local function inbox(name, opts)
   for _, id in ipairs(unreadable) do
     out[#out + 1] = "message " .. id .. ": envelope unreadable, left unread"
   end
-  local disk = paths(name)
-  if disk and #shown > 0 then
-    local wrote, err
-    if config.simple then
-      wrote, err = config.simple.db:exec("BEGIN IMMEDIATE", {})
-      if wrote then
-        for _, id in ipairs(shown) do
-          -- The receipt's stable identity is a normal Butler ULID, generated
-          -- here and committed with the intent. A rolled-back read discards it
-          -- with the intent; a committed read reuses it forever.
-          local message = bus.messages[id]
-          local agent_receipt = receipt and supports_read_receipt(message)
-            and (not (opts and opts.peer_receipts_only) or message.peer_thread == 2)
-          local receipt_id = agent_receipt and message_id() or nil
-          wrote, err = config.simple.store.mark_read(config.simple.db, file_component(name), id, agent_receipt, receipt_id)
-          if not wrote then break end
-        end
-        if wrote then wrote, err = config.simple.db:exec("COMMIT", {}) end
-        if not wrote then config.simple.db:exec("ROLLBACK", {}) end
-      end
-    else
-      wrote, err = append(disk.read, table.concat(shown, "\n") .. "\n")
-    end
-    if not wrote then diagnostic("error", "read_state_write", shown[1]); return "mail read-state was not saved: " .. tostring(err) end
-    if not config.simple then index_reads(name, shown) end
-  end
-  -- Preserve the in-memory unread state when saving the read log fails.
-  for _, id in ipairs(shown) do read[id] = true end
+  local saved, err = persist_reads(name, shown, receipt, opts and opts.peer_receipts_only)
+  if not saved then return "mail read-state was not saved: " .. tostring(err) end
   if only then
     -- The single-message read removes only the message it showed; the rest of
     -- the mailbox stays unread.
@@ -1172,6 +1209,9 @@ local function queue_logical(from, recipients, text, fields, request)
   local wrote, why = simple.store.deliver_logical(simple.db, file_component(from.id),
     id, json, text, delivered_to, request, fields)
   if not wrote then return nil, why end
+  for _, delivery in ipairs(delivered_to) do
+    if delivery.read == 0 then trace_inline_storage(id, delivery.recipient, delivery.inline_instance) end
+  end
   bus.messages[id], bus.objects[object.id] = envelope, object
   if local_sent then mark_delivered(from.id, id) end
   for _, recipient in ipairs(recipients) do
@@ -1304,7 +1344,7 @@ local function confirm_inline(name, token, attempt)
 end
 
 remuda._butler_mail = { mailbox = mailbox, queue = queue, reply = reply, forward = forward, forward_delivery = deliver_forward, inbox = inbox, unread = unread, append = append,
-  reply_context = reply_context,
+  reply_context = reply_context, read_replied_message = read_replied_message,
   operator_page = operator_page, operator_topics = operator_topics, operator_message = operator_message,
   operator_reply_events = operator_reply_events,
   operator_resolved_replies = operator_resolved_replies,

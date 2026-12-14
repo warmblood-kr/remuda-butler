@@ -24,6 +24,7 @@ local function operator_request_cases()
     end
     local archive=run({kind='archive',thread_id=commands[1].id})
     assert(#archive.messages==4,'archived thread should contain request, follow-up, and both replies')
+    assert(not mail.is_unread(agent.id,commands[1].id),'the replied-to message became unread after restart')
     for _,item in ipairs(archive.messages) do assert(item.thread_id==commands[1].id) end
     assert(#run({kind='archive',member_id='01ARZ3NDEKTSV4RRFFQ69G5FAA'}).messages==0,
       'an unrelated archive filter must not show this thread')
@@ -71,7 +72,16 @@ local function operator_request_cases()
   assert(#thread.messages==2 and thread.messages[2].in_reply_to==id
     and thread.messages[2].message_id==continued,'sent follow-up created a separate thread')
   assert(mail.is_unread(agent.id,continued),'the selected session did not receive the follow-up')
+  assert(mail.is_unread(agent.id,id),'the original message should start unread')
+  assert(db:exec([[CREATE TEMP TRIGGER stop_agent_reply BEFORE INSERT ON simple_inbox
+    WHEN NEW.body='Agent reply' BEGIN SELECT RAISE(ABORT,'simulated reply failure'); END]],{}))
+  local replied,reply_error=pcall(remuda._butler_reply,'butler',id,'Agent reply')
+  assert(not replied and tostring(reply_error):find('simulated reply failure',1,true),tostring(reply_error))
+  assert(mail.is_unread(agent.id,id),'rejected reply marked the original read')
+  assert(db:exec('DROP TRIGGER stop_agent_reply',{}))
   local answer=remuda._butler_reply('butler',id,'Agent reply'):match('^queued (%S+)')
+  assert(not mail.is_unread(agent.id,id),'queued reply left the original unread')
+  assert(mail.is_unread(agent.id,continued),'reply marked a different message read')
   local reply={kind='reply',session=agent.session_name,instance_id=agent.instance_id,
     message_id=answer,text='Operator reply',request_id='reply-replay'}
   local response=run(reply).message_id
@@ -714,7 +724,7 @@ local function automatic_inline_cases()
   local prefix = ('한'):rep(682)
   local short_body = prefix .. 'ab'
   local short = send(short_body)
-  assert(presentations[short] and presentations[short]:find('reply to '..short,1,true), 'operator Send did not present the original message')
+  assert(presentations[short] and presentations[short]:find('reply via remuda butler reply '..short,1,true), 'operator Send did not present the original message')
   assert(presentations[short]:sub(1,#short_body)==short_body, '2 KiB full body was truncated')
   assert(not mail.is_unread(agent.id, short), 'full confirmed presentation remains unread')
   assert(not notices[short], 'inline delivery also sent a pointer')
@@ -809,7 +819,7 @@ local function inline_mail_cases()
     local id=send(body)
     local pulled=inline.pull()
     assert(pulled.status=='full' and pulled.message_id==id and mail.is_unread(agent.id,id))
-    assert(pulled.text:sub(1,#body)==body and pulled.text:find(' · reply to '..id,1,true))
+    assert(pulled.text:sub(1,#body)==body and pulled.text:find(' · reply via remuda butler reply '..id,1,true))
     assert(inline.pull().status=='empty','the same input was reserved twice')
     reject(function() inline.confirm(pulled.attempt_id,body) end,'exact pulled text')
     assert(db:exec([[CREATE TEMP TRIGGER stop_inline BEFORE UPDATE OF confirmed

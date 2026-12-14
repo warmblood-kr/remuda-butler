@@ -1006,4 +1006,92 @@ inline_agent = inline_fixture(nil)
 inline_agent.kind, inline_agent.native = "unknown", nil
 assert(offer(inline_agent) == "definitely_not_written" and pty_sends == 0)
 
+-- Health is read-only, correlated to the live incarnation, and the offer
+-- uses one route after a probe proves that the previous route is unavailable.
+inline_agent = inline_fixture({outcome="presented"})
+remuda._codex_inline_probe_version = 1
+local probes, killed = {}, {}
+setmetatable(remuda.process, {__call = function(_, spec)
+  assert(spec.argv[2] == "_codex_inline" and spec.argv[3] == "--probe")
+  assert(spec.stdin == nil and spec.on_line == "butler-inline-probe")
+  local request = codec.decode(spec.env.REMUDA_INLINE_PROBE)
+  assert(request.text == nil and request.session == inline_agent.native.row_id)
+  probes[#probes + 1] = request
+  return #probes
+end})
+remuda.kill = function(id) killed[#killed + 1] = id end
+local function health_reply(index, outcome, reason)
+  receiver.probe_result(literal({id=probes[index].id, outcome=outcome, reason=reason}))
+end
+
+receiver.tick_health()
+receiver.tick_health()
+assert(#probes == 1 and #spawns == 0 and pty_sends == 0)
+health_reply(1, "unavailable", "dead_socket")
+assert(offer(inline_agent) == "submitted" and #spawns == 0 and pty_sends == 1)
+now = now + 11
+receiver.tick_health()
+assert(#probes == 2)
+health_reply(1, "unavailable", "dead_socket")
+health_reply(2, "available")
+assert(offer(inline_agent) == "presented" and #spawns == 1 and pty_sends == 1)
+assert(trace[#trace].event == "inline_transport" and trace[#trace].detail:find("message=n1 route=native outcome=presented", 1, true))
+
+now = now + 31
+receiver.tick_health()
+assert(#probes == 3)
+local process_meta = getmetatable(remuda.process)
+respond({outcome="queued"})
+setmetatable(remuda.process, process_meta)
+assert(offer(inline_agent) == "queued") -- Newer actual evidence supersedes the pending probe.
+health_reply(3, "unavailable", "dead_socket")
+assert(offer(inline_agent) == "queued" and #spawns == 3 and pty_sends == 1)
+
+now = now + 31
+receiver.tick_health()
+assert(#probes == 4)
+now = now + 5
+receiver.tick_health()
+assert(killed[1] == 4)
+health_reply(4, "unavailable", "dead_socket")
+assert(offer(inline_agent) == "queued" and #spawns == 4 and pty_sends == 1)
+
+-- A second adapter reaches the same offer and health policy without a
+-- Codex-specific branch in the scheduler.
+inline_agent = inline_fixture(nil)
+inline_agent.kind, inline_agent.native.kind = "opencode", "opencode"
+remuda._inline_agent_helper, remuda._opencode_inline_version = "/fixture/remuda", 1
+remuda.process.run = function(spec)
+  assert(spec.argv[2] == "_agent_notice" and spec.argv[3] == "--inline")
+  assert(codec.decode(spec.stdin).text == body)
+  spawns[#spawns + 1] = spec
+  return {code=0, stdout=literal({outcome="queued"})}
+end
+setmetatable(remuda.process, {__call = function(_, spec)
+  assert(spec.argv[2] == "_agent_notice" and spec.argv[3] == "--probe")
+  local request = codec.decode(spec.env.REMUDA_INLINE_PROBE)
+  assert(not request.text and not spec.stdin and request.session == inline_agent.native.row_id)
+  probes[#probes + 1] = request
+  return #probes
+end})
+now = now + 5
+receiver.tick_health()
+local opencode_probe = #probes
+health_reply(opencode_probe, "unavailable", "server_gone")
+assert(offer(inline_agent) == "submitted" and #spawns == 0 and pty_sends == 1)
+now = now + 11
+receiver.tick_health()
+assert(#probes == opencode_probe + 1)
+health_reply(opencode_probe + 1, "available")
+assert(offer(inline_agent) == "queued" and #spawns == 1 and pty_sends == 1)
+
+inline_agent = inline_fixture(nil)
+inline_agent.kind, inline_agent.native.kind = "claude", "claude"
+assert(offer(inline_agent) == "submitted" and #spawns == 0 and pty_sends == 1,
+  "a notice-only channel retains guarded direct terminal input")
+inline_agent = inline_fixture(nil)
+inline_agent.kind, inline_agent.native = "monocle", nil
+assert(offer(inline_agent) == "submitted" and #spawns == 0 and pty_sends == 1,
+  "a registered PTY-only agent uses the same guarded writer")
+
 print("ok - native notices and inline bodies share guarded terminal delivery")
