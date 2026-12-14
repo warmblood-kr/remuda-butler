@@ -26,6 +26,7 @@ remuda.butler.send_policy = M
 local bound_owner, bound_make_seam
 
 local NATIVE_KINDS = { opencode = true, codex = true, claude = true }
+local INLINE_PTY_KINDS = { opencode = true, codex = true, claude = true, monocle = true }
 local DEAD_BUILD_REASONS = { invalid_binding = true, invalid_nonce = true,
   invalid_session = true, invalid_instance = true }
 
@@ -33,7 +34,8 @@ local MISSING_PUBLICATION = "native_dead: binding_missing_after_startup"
 local RECOVERY_CHECK_SECONDS = 2
 local ENDPOINT_RETRY_SECONDS = 15
 local ENDPOINT_UNAVAILABLE = { dead_socket = true, socket_dead = true, socket_missing = true,
-  socket_path_missing = true, endpoint_gone = true }
+  socket_path_missing = true, endpoint_gone = true,
+  server_gone = true, wrapper_gone = true }
 local recovery_checks = setmetatable({}, { __mode = "k" })
 
 function M.can_fallback(native)
@@ -195,7 +197,7 @@ end
 -- native_dispatch's one-shot handoff. No caller-supplied runner, verb or
 -- options reach it, and the public install door is gone after this module is
 -- initialized.
-local make_channel, present_inline, start_inline_probe
+local make_channel, inline_channel
 local function channel_for(kind)
   if not make_channel then return nil, "native_transport_unavailable" end
   return make_channel(kind)
@@ -377,14 +379,6 @@ end
 -- The inbox owns the original content and durable reservation. One offer
 -- selects and rechecks the route and renders the content for each adapter.
 local INLINE_BODY_BYTES = 2 * 1024
-local LEGACY_INLINE_BODY_BYTES = 512
-
-local function inline_body_limit()
-  local advertised = remuda._codex_inline_body_bytes
-  return type(advertised) == "number" and advertised >= INLINE_BODY_BYTES
-    and INLINE_BODY_BYTES or LEGACY_INLINE_BODY_BYTES
-end
-
 local terminal_inline
 local health = setmetatable({}, {__mode = "k"})
 local pending_probe, probe_sequence
@@ -402,13 +396,8 @@ local function trace_transport(target, id, route, outcome, reason)
     .. " outcome=" .. outcome .. " instance=" .. target.instance .. " reason=" .. safe_reason)
 end
 
-local function probe_supported()
-  return start_inline_probe and remuda._codex_inline_probe_version == 1
-end
-
-local function health_allows_pty(native, reason)
-  return ENDPOINT_UNAVAILABLE[reason] or reason == "version_unsupported"
-    or reason == "thread_not_loaded" or reason == "preflight_transport"
+local function health_allows_pty(channel, native, reason)
+  return ENDPOINT_UNAVAILABLE[reason] or (channel.prewrite_loss and channel.prewrite_loss[reason])
     or (reason == "binding_missing" and not M.native_starting(native, clock_now()))
 end
 
@@ -421,8 +410,7 @@ local function inline_current(target)
   local agent = target.agent
   return remuda.butler.send_policy == M and current(target)
     and agent.kind == target.kind and agent.session_name == target.name
-    and (target.helper == nil or (remuda._codex_inline_version == 1
-      and remuda._codex_inline_helper == target.helper and inline_body_limit() == target.body_bytes))
+    and (target.channel == nil or target.channel.current())
 end
 
 local function record_health(target, status, reason)
@@ -437,41 +425,29 @@ local function record_health(target, status, reason)
   end
 end
 
-local function native_inline_helper(kind)
-  local helper = remuda._codex_inline_helper
-  if kind == "codex" and present_inline and remuda._codex_inline_version == 1
-      and type(helper) == "string" and helper:sub(1, 1) == "/" then
-    return helper
-  end
-end
-
 local function inline_target(alias, agent, named_sender)
-  local observer = probe_supported() and agent.kind == "codex" and stored_native or nil
-  local target = observe(alias, observer)
-  if target.agent ~= agent or not NATIVE_KINDS[target.kind]
+  local channel = inline_channel and inline_channel(agent.kind)
+  local target = observe(alias, channel and channel.probe and stored_native or nil)
+  if target.agent ~= agent or not INLINE_PTY_KINDS[target.kind]
       or type(target.instance) ~= "string" or target.instance == ""
       or type(agent.session_name) ~= "string" or agent.session_name == "" then return end
   local binding = target.native
   if binding and (binding.kind ~= target.kind or binding.instance ~= target.instance
       or type(binding.row_id) ~= "string" or binding.row_id == "") then return end
-  local helper
-  if target.mode == "native" then
-    -- Older Codex helpers accept only the operator footer. Keep the original
-    -- author on the same guarded PTY route on those cores.
-    if not named_sender or remuda._codex_inline_named_senders == true then
-      helper = native_inline_helper(target.kind)
-    end
-  elseif target.mode ~= "legacy" and not M.can_fallback(binding) then
+  if target.mode ~= "native" and target.mode ~= "legacy" and not M.can_fallback(binding) then
     return
   end
-  local checked = binding and health[binding]
-  if helper and checked and same_binding(checked.binding, binding)
-      and checked.status == "unavailable" and health_allows_pty(binding, checked.reason) then
-    target.pty_reason, helper = checked.reason, nil
+  if target.mode ~= "native" or (named_sender and channel and not channel.named_senders) then
+    channel = nil
   end
-  if not helper and not terminal_inline then return end
-  target.native, target.name, target.helper = frozen_native(binding), agent.session_name, helper
-  target.body_bytes = helper and inline_body_limit() or INLINE_BODY_BYTES
+  local checked = binding and health[binding]
+  if channel and checked and same_binding(checked.binding, binding)
+      and checked.status == "unavailable" and health_allows_pty(channel, binding, checked.reason) then
+    target.pty_reason, channel = checked.reason, nil
+  end
+  if not channel and not terminal_inline then return end
+  target.native, target.name, target.channel = frozen_native(binding), agent.session_name, channel
+  target.body_bytes = channel and channel.body_bytes or INLINE_BODY_BYTES
   return target
 end
 
@@ -490,17 +466,18 @@ local function inline_session_current(target)
 end
 
 local function probe_target(alias, agent)
+  local channel = inline_channel and inline_channel(agent.kind)
+  if not channel or not channel.probe then return end
   local native = stored_native(alias, agent)
   if (not native or (native.mode ~= "native" and not M.can_fallback(native)))
-      or agent.kind ~= "codex"
       or native.kind ~= agent.kind or native.instance ~= agent.instance_id
       or type(native.row_id) ~= "string" or native.row_id == ""
       or type(agent.instance_id) ~= "string" or agent.instance_id == ""
       or type(agent.session_name) ~= "string" or agent.session_name == "" then return end
   local target = observe(alias, stored_native)
   target.native, target.name = frozen_native(native), agent.session_name
-  target.helper, target.body_bytes = native_inline_helper(target.kind), inline_body_limit()
-  if target.helper then return target end
+  target.channel = channel
+  return target
 end
 
 local function probe_result(line)
@@ -524,7 +501,7 @@ local function probe_result(line)
 end
 
 local function tick_health()
-  if not probe_supported() then return end
+  if not inline_channel then return end
   local now = clock_now()
   if pending_probe then
     if now - pending_probe.started < PROBE_TIMEOUT then return end
@@ -557,9 +534,9 @@ local function tick_health()
   local native = next_target.native
   probe_sequence = (probe_sequence or 0) + 1
   local id = "probe_" .. probe_sequence
-  local started, process = pcall(start_inline_probe, {
+  local started, process = pcall(next_target.channel.probe, {
     id=id, binding=native.path, nonce=native.nonce, session=native.session_token or native.row_id,
-  }, next_target.helper)
+  })
   if not started or type(process) ~= "number" then
     record_health(next_target, "unknown", "probe_launch_failed")
     return
@@ -593,10 +570,10 @@ local function handle_native_inline_refusal(target, id, reason, render)
     local detail = reason == "binding_missing" and MISSING_PUBLICATION or "native_dead: " .. reason
     launch.disable(target.agent, detail)
     target.native = frozen_native(target.agent.native)
-    target.helper = nil
+    target.channel = nil
   elseif reason ~= "unsupported_platform" and reason ~= "version_unsupported"
       and reason ~= "busy" and reason ~= "thread_not_ready"
-      and not health_allows_pty(target.native, reason) then
+      and not health_allows_pty(target.channel, target.native, reason) then
     return "definitely_not_written", nil, reason
   end
   -- The same reservation fences the fallback. A native preview is not the
@@ -609,30 +586,30 @@ local function inline_offer(alias, agent, id, render, reserve, named_sender)
   if not target or not inline_session_current(target) then
     return "definitely_not_written", nil, target and "session_unavailable" or "no_route"
   end
-  local text, mode = render(target.body_bytes)
+  local text, mode = render(target.body_bytes, not target.channel or target.channel.reply_command)
   local attempt = reserve(text, mode)
   if not attempt then return "definitely_not_written", nil, "reservation_unavailable" end
   local checked, ready = pcall(inline_session_current, target)
   if not checked or not ready then return "definitely_not_written", nil, "session_changed" end
-  if not target.helper then
+  if not target.channel then
     if target.pty_reason then trace_transport(target, id, "native", "unavailable", target.pty_reason) end
     return inline_terminal(target, id, text, mode)
   end
   local binding = target.native
-  local outcome, reason = present_inline({
+  local outcome, reason = target.channel.send({
     binding = binding.path, nonce = binding.nonce, session = binding.session_token or binding.row_id,
     instance = target.instance, request_id = "msg_" .. attempt, text = text, message_ids = { id },
-  }, target.helper)
+  })
   trace_transport(target, id, "native", outcome, reason)
   if outcome == "definitely_not_written" then
-    if probe_supported() and inline_current(target) and health_allows_pty(binding, reason) then
+    if target.channel.probe and inline_current(target) and health_allows_pty(target.channel, binding, reason) then
       record_health(target, "unavailable", reason)
     end
     return handle_native_inline_refusal(target, id, reason, render)
   end
   if (outcome == "presented" or outcome == "queued") and inline_current(target) then
     target.agent.native.awaiting_publication, target.agent.native.awaiting_since = nil, nil
-    if probe_supported() then record_health(target, "available") end
+    if target.channel.probe then record_health(target, "available") end
   end
   return outcome, mode, reason
 end
@@ -644,7 +621,7 @@ M.inline_receiver = { offer = inline_offer, tick_health = tick_health, probe_res
 do
   local transport = remuda.butler.native_dispatch
   if transport and type(transport.install) == "function" then
-    make_channel, present_inline, start_inline_probe = transport.install(M)
+    make_channel, inline_channel = transport.install(M)
   end
 end
 

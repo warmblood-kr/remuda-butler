@@ -68,9 +68,10 @@ local function prompt_renderer(row, message)
   text = text:gsub('\r\n', '\n')
   if not utf8.len(text) or text:find('[%z\1-\9\11-\31\127]')
       or text:find('\194[\128-\159]') then return end
-  local footer = '\n\nmessage from ' .. sender .. ' at ' .. time .. ' · reply to ' .. id
   local named_sender = sender ~= 'user'
-  return function(body_bytes)
+  return function(body_bytes, reply_command)
+    local reply = reply_command == false and ' · reply to ' or ' · reply via remuda butler reply '
+    local footer = '\n\nmessage from ' .. sender .. ' at ' .. time .. reply .. id
     if #text <= body_bytes then return text .. footer, 'full' end
     -- utf8.offset(…, 0, …) backs up to the start of a code point at the cut.
     local cut = utf8.offset(text, 0, body_bytes + 1) - 1

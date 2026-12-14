@@ -297,8 +297,8 @@ local function encode_request(request, options)
   return nil, { outcome = "uncertain", reason = why }
 end
 
-local function run_helper(runner, text, options, verb)
-  local argv = { options.remuda or "remuda", verb }
+local function run_helper(runner, text, options, verb, argument)
+  local argv = { options.remuda or "remuda", verb, argument }
   local ok, result = pcall(runner, { argv = argv, stdin = text,
     timeout = options.timeout or DEFAULT_TIMEOUT })
   if not ok or type(result) ~= "table" then
@@ -332,7 +332,7 @@ local function inline_text(text, ids)
   return #ids == 1 and type(text) == "string" and #text > 0 and #text <= MAX_INLINE_TEXT
 end
 
-local function present_inline(fields, helper)
+local function present_inline(fields, helper, verb, argument)
   local request = build_request(fields, inline_text)
   if not request then return "definitely_not_written" end
   local options = { json = remuda.json, remuda = helper, timeout = 4 }
@@ -340,7 +340,7 @@ local function present_inline(fields, helper)
   local runner = runner_of(options)
   local encoded = M.encode(request, options)
   if not codec or type(runner) ~= "function" or not encoded then return "uncertain" end
-  local result = run_helper(runner, encoded, options, "_codex_inline")
+  local result = run_helper(runner, encoded, options, verb, argument)
   if not result then return "uncertain", "runner_failed" end
   if result.timed_out then return "uncertain", "helper_timeout" end
   local ok, response = pcall(codec.decode, result.stdout or "")
@@ -353,7 +353,7 @@ local function present_inline(fields, helper)
   return "uncertain", response.reason or "helper_unconfirmed"
 end
 
-local function start_inline_probe(fields, helper)
+local function start_inline_probe(fields, helper, verb)
   if not valid_binding(fields.binding) or not valid_nonce(fields.nonce)
       or not valid_id(fields.session) or not valid_id(fields.id) then return end
   local codec = codec_of({json = remuda.json})
@@ -362,10 +362,59 @@ local function start_inline_probe(fields, helper)
     id = fields.id, binding = fields.binding, nonce = fields.nonce, session = fields.session,
   })
   return remuda.process{
-    argv = {helper, "_codex_inline", "--probe"},
-    env = {REMUDA_CODEX_INLINE_PROBE = encoded},
+    argv = {helper, verb, "--probe"},
+    env = {REMUDA_INLINE_PROBE = encoded},
     on_line = "butler-inline-probe",
   }
+end
+
+-- Each inline adapter owns its helper contract. A notice-only transport
+-- continues to use the guarded PTY for inline mail.
+local CODEX_PREWRITE_LOSS = {
+  version_unsupported = true, thread_not_loaded = true, preflight_transport = true,
+}
+
+local function codex_profile()
+  local helper, advertised = remuda._codex_inline_helper, remuda._codex_inline_body_bytes
+  if remuda._codex_inline_version ~= 1 or not valid_binding(helper) then return end
+  local body_bytes = type(advertised) == "number" and advertised >= 2048 and 2048 or 512
+  local reply_command = remuda._codex_inline_reply_command == true
+  local supports_probe = remuda._codex_inline_probe_version == 1
+  return {
+    helper = helper, verb = "_codex_inline", body_bytes = body_bytes,
+    named_senders = remuda._codex_inline_named_senders == true,
+    reply_command = reply_command, supports_probe = supports_probe,
+    prewrite_loss = CODEX_PREWRITE_LOSS,
+  }
+end
+
+local function opencode_profile()
+  local helper = remuda._inline_agent_helper
+  if remuda._opencode_inline_version ~= 1 or not valid_binding(helper) then return end
+  return {
+    helper = helper, verb = "_agent_notice", argument = "--inline", body_bytes = 2048,
+    named_senders = true, reply_command = true, supports_probe = true,
+  }
+end
+
+local INLINE_ADAPTERS = { codex = codex_profile, opencode = opencode_profile }
+local function inline_channel(kind)
+  local profile = INLINE_ADAPTERS[kind]
+  local bound = profile and profile()
+  if not bound then return end
+  bound.send = function(fields) return present_inline(fields, bound.helper, bound.verb, bound.argument) end
+  if bound.supports_probe then
+    bound.probe = function(fields) return start_inline_probe(fields, bound.helper, bound.verb) end
+  end
+  bound.current = function()
+    local current = profile()
+    if not current then return false end
+    for key, value in pairs(current) do
+      if bound[key] ~= value then return false end
+    end
+    return true
+  end
+  return bound
 end
 
 -- The transport dependencies are bound here, never supplied by a producer:
@@ -417,7 +466,7 @@ function M.install(policy)
   end
   installed = true
   M.install = nil
-  return channel_for, present_inline, start_inline_probe
+  return channel_for, inline_channel
 end
 
 -- Compatibility refusal for older direct callers. It deliberately ignores
