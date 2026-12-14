@@ -341,15 +341,31 @@ local function present_inline(fields, helper)
   local encoded = M.encode(request, options)
   if not codec or type(runner) ~= "function" or not encoded then return "uncertain" end
   local result = run_helper(runner, encoded, options, "_codex_inline")
-  if not result or result.timed_out then return "uncertain" end
+  if not result then return "uncertain", "runner_failed" end
+  if result.timed_out then return "uncertain", "helper_timeout" end
   local ok, response = pcall(codec.decode, result.stdout or "")
-  if not ok or not strict_response(response) then return "uncertain" end
+  if not ok or not strict_response(response) then return "uncertain", "invalid_helper_response" end
   if (response.outcome == "presented" or response.outcome == "queued")
       and result.code == 0 and response.reason == nil then return response.outcome end
   if response.outcome == "definitely_not_written" and response.reason and response.reason ~= "" then
     return "definitely_not_written", response.reason
   end
-  return "uncertain"
+  return "uncertain", response.reason or "helper_unconfirmed"
+end
+
+local function start_inline_probe(fields, helper)
+  if not valid_binding(fields.binding) or not valid_nonce(fields.nonce)
+      or not valid_id(fields.session) or not valid_id(fields.id) then return end
+  local codec = codec_of({json = remuda.json})
+  if not codec then return end
+  local encoded = codec.encode({
+    id = fields.id, binding = fields.binding, nonce = fields.nonce, session = fields.session,
+  })
+  return remuda.process{
+    argv = {helper, "_codex_inline", "--probe"},
+    env = {REMUDA_CODEX_INLINE_PROBE = encoded},
+    on_line = "butler-inline-probe",
+  }
 end
 
 -- The transport dependencies are bound here, never supplied by a producer:
@@ -401,7 +417,7 @@ function M.install(policy)
   end
   installed = true
   M.install = nil
-  return channel_for, present_inline
+  return channel_for, present_inline, start_inline_probe
 end
 
 -- Compatibility refusal for older direct callers. It deliberately ignores

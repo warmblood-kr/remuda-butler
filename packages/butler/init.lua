@@ -831,6 +831,9 @@ return {
         if not ok then return { __butler_delivery_hook_error = tostring(result) } end
         return result
       end },
+    { event = "butler-inline-probe", id = "health", run = function(_, line)
+      if booted and host._butler_inline_mail then host._butler_inline_mail.probe_result(line) end
+    end },
     { event = "session_exited", id = "identity", depth = -50,
       run = function(_, name, info)
         if host._butler_session_exited then return host._butler_session_exited(name, info) end
@@ -853,7 +856,10 @@ return {
     end },
     { name = "butler-notices", every = 1, run = function()
       if booted then
-        if host._butler_inline_mail then host._butler_inline_mail.tick() end
+        if host._butler_inline_mail then
+          host._butler_inline_mail.tick()
+          host._butler_inline_mail.tick_health()
+        end
         if host._butler_deliver_notices then host._butler_deliver_notices() end
       end
     end },

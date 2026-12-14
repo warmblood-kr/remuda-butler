@@ -80,6 +80,12 @@ local function inline_instance(recipient, to)
   end
 end
 
+local function trace_inline_storage(id, mailbox_key, instance)
+  if type(_butler_session_trace) ~= "function" then return end
+  _butler_session_trace("inline_mail_saved", "message=" .. id .. " mailbox=" .. mailbox_key
+    .. " instance=" .. (instance or "-") .. " offer=" .. (instance and "staged" or "inbox_only"))
+end
+
 local function simple_rows(name)
   local simple = config.simple
   local rows, err = simple.store.rows(simple.db, file_component(name))
@@ -673,12 +679,12 @@ local function queue(from, to, text, subject, in_reply_to, references, matrix, r
         if not wrote then diagnostic("error", "envelope_write", id); return queue_fail("cannot write Butler mail envelope: " .. tostring(err), "envelope_write") end
       end
     end
-    local wrote, err
+    local wrote, err, offer
     if config.simple then
       local store, db = config.simple.store, config.simple.db
       local row = '{"message_id":' .. config.json_quote(id) .. '}'
       local input_target = stable and stable.input_target or to
-      local offer = not receipt_of and input_target.id == recipient_id
+      offer = not receipt_of and input_target.id == recipient_id
         and inline_instance(recipient_id, input_target) or nil
       if peer then
         wrote, err = store.deliver_peer(db, file_component(recipient_id),
@@ -695,6 +701,9 @@ local function queue(from, to, text, subject, in_reply_to, references, matrix, r
     end
     if not wrote then diagnostic("error", "inbox_append", id); return queue_fail("cannot deliver Butler mail: " .. tostring(err), "inbox_append") end
     if not config.simple then index_delivery(recipient_id, id) end
+    if not receipt_of and to.kind ~= "operator" then
+      trace_inline_storage(id, file_component(recipient_id), offer)
+    end
   end
   if not already then
     bus.objects[object_id], bus.messages[id] = object, message
@@ -818,7 +827,7 @@ local function deliver_forward(message)
     local row = '{"message_id":' .. config.json_quote(id) .. ',"resent":{"from":'
       .. address_json(caller) .. ',"to":' .. address_json(target) .. ',"date":'
       .. config.json_quote(resent.date) .. note_json .. '}}'
-    local wrote, err
+    local wrote, err, offer
     if config.simple then
       local original = assert(find_message(id))
       local object = assert(bus.objects[original.body.object_id])
@@ -826,13 +835,15 @@ local function deliver_forward(message)
       if not envelope_file then return nil, "cannot read forward envelope" end
       local envelope = envelope_file:read("*a")
       envelope_file:close()
+      offer = inline_instance(target.id, target)
       wrote, err = config.simple.store.deliver(config.simple.db, file_component(target.id),
-        id, envelope, object.content, row, note, nil, inline_instance(target.id, target))
+        id, envelope, object.content, row, note, nil, offer)
     else
       wrote, err = append(disk.inbox, row .. '\n')
     end
     if not wrote then return nil, "cannot deliver the forward: " .. tostring(err) end
     if not config.simple then index_delivery(target.id, id) end
+    if target.kind ~= "operator" then trace_inline_storage(id, file_component(target.id), offer) end
   end
   bus.mail_resent[target.id] = bus.mail_resent[target.id] or {}
   bus.mail_resent[target.id][id] = resent
@@ -1172,6 +1183,9 @@ local function queue_logical(from, recipients, text, fields, request)
   local wrote, why = simple.store.deliver_logical(simple.db, file_component(from.id),
     id, json, text, delivered_to, request, fields)
   if not wrote then return nil, why end
+  for _, delivery in ipairs(delivered_to) do
+    if delivery.read == 0 then trace_inline_storage(id, delivery.recipient, delivery.inline_instance) end
+  end
   bus.messages[id], bus.objects[object.id] = envelope, object
   if local_sent then mark_delivered(from.id, id) end
   for _, recipient in ipairs(recipients) do

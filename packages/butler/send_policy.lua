@@ -137,12 +137,16 @@ function M.native_available(session)
   return native ~= nil and native.mode == "native"
 end
 
-local function observe(session)
+local function stored_native(_, agent)
+  if type(agent.native) == "table" then return agent.native end
+end
+
+local function observe(session, native_observer)
   local agent = live_agent(session)
   if type(agent) ~= "table" then
     return { session = session, mode = "unavailable", reason = "session_unknown" }
   end
-  local native = observe_native(session, agent)
+  local native = (native_observer or observe_native)(session, agent)
   local mode = agent.native == nil and "legacy" or "unavailable"
   if native then
     if native.mode == "native" then mode = "native"
@@ -191,7 +195,7 @@ end
 -- native_dispatch's one-shot handoff. No caller-supplied runner, verb or
 -- options reach it, and the public install door is gone after this module is
 -- initialized.
-local make_channel, present_inline
+local make_channel, present_inline, start_inline_probe
 local function channel_for(kind)
   if not make_channel then return nil, "native_transport_unavailable" end
   return make_channel(kind)
@@ -382,6 +386,31 @@ local function inline_body_limit()
 end
 
 local terminal_inline
+local health = setmetatable({}, {__mode = "k"})
+local pending_probe, probe_sequence
+local HEALTHY_INTERVAL, DEGRADED_INTERVAL = 30, 10
+local PROBE_TIMEOUT = 4
+
+local function clock_now()
+  return (remuda._butler_notice_clock or os.time)()
+end
+
+local function trace_transport(target, id, route, outcome, reason)
+  if type(_butler_session_trace) ~= "function" then return end
+  local safe_reason = type(reason) == "string" and reason:match("^[a-z0-9_]+$") and reason or "-"
+  _butler_session_trace("inline_transport", "message=" .. id .. " route=" .. route
+    .. " outcome=" .. outcome .. " instance=" .. target.instance .. " reason=" .. safe_reason)
+end
+
+local function probe_supported()
+  return start_inline_probe and remuda._codex_inline_probe_version == 1
+end
+
+local function health_allows_pty(native, reason)
+  return ENDPOINT_UNAVAILABLE[reason] or reason == "version_unsupported"
+    or reason == "thread_not_loaded" or reason == "preflight_transport"
+    or (reason == "binding_missing" and not M.native_starting(native, clock_now()))
+end
 
 function M.bind_inline_terminal(dialogs)
   if terminal_inline or type(dialogs.take_inline_terminal) ~= "function" then return end
@@ -396,6 +425,18 @@ local function inline_current(target)
       and remuda._codex_inline_helper == target.helper and inline_body_limit() == target.body_bytes))
 end
 
+local function record_health(target, status, reason)
+  if not inline_current(target) then return end
+  local native = target.agent.native
+  local now, previous = clock_now(), health[native]
+  health[native] = {status=status, reason=reason, checked=now, binding=frozen_native(native)}
+  if (not previous or previous.status ~= status or previous.reason ~= reason)
+      and type(_butler_session_trace) == "function" then
+    _butler_session_trace("inline_native_health", "session=" .. target.name:gsub("[%c]", "_")
+      .. " instance=" .. target.instance .. " status=" .. status .. " reason=" .. (reason or "-"))
+  end
+end
+
 local function native_inline_helper(kind)
   local helper = remuda._codex_inline_helper
   if kind == "codex" and present_inline and remuda._codex_inline_version == 1
@@ -405,7 +446,8 @@ local function native_inline_helper(kind)
 end
 
 local function inline_target(alias, agent, named_sender)
-  local target = observe(alias)
+  local observer = probe_supported() and agent.kind == "codex" and stored_native or nil
+  local target = observe(alias, observer)
   if target.agent ~= agent or not NATIVE_KINDS[target.kind]
       or type(target.instance) ~= "string" or target.instance == ""
       or type(agent.session_name) ~= "string" or agent.session_name == "" then return end
@@ -421,6 +463,11 @@ local function inline_target(alias, agent, named_sender)
     end
   elseif target.mode ~= "legacy" and not M.can_fallback(binding) then
     return
+  end
+  local checked = binding and health[binding]
+  if helper and checked and same_binding(checked.binding, binding)
+      and checked.status == "unavailable" and health_allows_pty(binding, checked.reason) then
+    target.pty_reason, helper = checked.reason, nil
   end
   if not helper and not terminal_inline then return end
   target.native, target.name, target.helper = frozen_native(binding), agent.session_name, helper
@@ -442,69 +489,162 @@ local function inline_session_current(target)
   end
 end
 
-local function inline_terminal(target, text, mode)
-  if not terminal_inline then return "definitely_not_written" end
-  return terminal_inline(target.session, text, function(row)
-    local tasks = notice_bus().pending_tasks
-    return not (tasks and tasks[target.session]) and inline_current(target) and row.recipient_id == target.id
-      and row.instance == target.instance and row.row_id == target.row_id
-  end), mode
+local function probe_target(alias, agent)
+  local native = stored_native(alias, agent)
+  if (not native or (native.mode ~= "native" and not M.can_fallback(native)))
+      or agent.kind ~= "codex"
+      or native.kind ~= agent.kind or native.instance ~= agent.instance_id
+      or type(native.row_id) ~= "string" or native.row_id == ""
+      or type(agent.instance_id) ~= "string" or agent.instance_id == ""
+      or type(agent.session_name) ~= "string" or agent.session_name == "" then return end
+  local target = observe(alias, stored_native)
+  target.native, target.name = frozen_native(native), agent.session_name
+  target.helper, target.body_bytes = native_inline_helper(target.kind), inline_body_limit()
+  if target.helper then return target end
 end
 
-local function handle_native_inline_refusal(target, reason, render)
-  if reason == "binding_missing" or ENDPOINT_UNAVAILABLE[reason] then
-    if reason == "binding_missing" then
-      local clock = remuda._butler_notice_clock or os.time
-      if M.native_starting(target.native, clock()) then return "definitely_not_written" end
+local function probe_result(line)
+  local pending = pending_probe
+  if not pending or type(line) ~= "string" or #line > 512 then return end
+  local ok, reply = pcall(remuda.json.decode, line)
+  if not ok or type(reply) ~= "table" or reply.id ~= pending.id then return end
+  local status, reason = reply.outcome, reply.reason
+  if not ((status == "available" and reason == nil) or (status == "unavailable"
+      and type(reason) == "string" and #reason <= 64 and reason:match("^[a-z0-9_]+$"))) then return end
+  pending_probe = nil
+  local target = pending.target
+  if not inline_session_current(target) or health[target.agent.native] ~= pending.prior then return end
+  local native = target.agent.native
+  if status == "available" then
+    native.mode, native.reason = "native", nil
+    target.native = frozen_native(native)
+    native.awaiting_publication, native.awaiting_since = nil, nil
+  end
+  record_health(target, status, reason)
+end
+
+local function tick_health()
+  if not probe_supported() then return end
+  local now = clock_now()
+  if pending_probe then
+    if now - pending_probe.started < PROBE_TIMEOUT then return end
+    local timed_out = pending_probe
+    pending_probe = nil
+    pcall(remuda.kill, timed_out.process)
+    if inline_current(timed_out.target) and health[timed_out.target.agent.native] == timed_out.prior then
+      record_health(timed_out.target, "unknown", "probe_timeout")
     end
-    if not inline_current(target) then return "definitely_not_written" end
+  end
+
+  local next_target, oldest
+  for alias, agent in pairs(notice_bus().agents or {}) do
+    local target = probe_target(alias, agent)
+    if target then
+      local checked = health[agent.native]
+      local current_check = checked and same_binding(checked.binding, agent.native)
+      local checked_at = current_check and checked.checked or -math.huge
+      local interval = current_check and checked.status == "available" and HEALTHY_INTERVAL or DEGRADED_INTERVAL
+      if now - checked_at >= interval and (not oldest or checked_at < oldest) then
+        next_target, oldest = target, checked_at
+      end
+    end
+  end
+  if not next_target then return end
+  if not inline_session_current(next_target) then
+    record_health(next_target, "unknown", "session_unavailable")
+    return
+  end
+  local native = next_target.native
+  probe_sequence = (probe_sequence or 0) + 1
+  local id = "probe_" .. probe_sequence
+  local started, process = pcall(start_inline_probe, {
+    id=id, binding=native.path, nonce=native.nonce, session=native.session_token or native.row_id,
+  }, next_target.helper)
+  if not started or type(process) ~= "number" then
+    record_health(next_target, "unknown", "probe_launch_failed")
+    return
+  end
+  pending_probe = {id=id, process=process, target=next_target, started=now, prior=health[next_target.agent.native]}
+end
+
+local function inline_terminal(target, id, text, mode)
+  local outcome, reason = "definitely_not_written", "pty_unavailable"
+  if terminal_inline then
+    outcome, reason = terminal_inline(target.session, text, function(row)
+      local tasks = notice_bus().pending_tasks
+      return not (tasks and tasks[target.session]) and inline_current(target) and row.recipient_id == target.id
+        and row.instance == target.instance and row.row_id == target.row_id
+    end)
+  end
+  trace_transport(target, id, "pty", outcome, reason)
+  return outcome, mode, reason
+end
+
+local function handle_native_inline_refusal(target, id, reason, render)
+  if reason == "binding_missing" or ENDPOINT_UNAVAILABLE[reason] then
+    if reason == "binding_missing" and M.native_starting(target.native, clock_now()) then
+      return "definitely_not_written", nil, "binding_starting"
+    end
+    if not inline_current(target) then return "definitely_not_written", nil, "session_changed" end
     local launch = remuda.butler.native_launch
-    if not launch or type(launch.disable) ~= "function" then return "definitely_not_written" end
+    if not launch or type(launch.disable) ~= "function" then
+      return "definitely_not_written", nil, reason
+    end
     local detail = reason == "binding_missing" and MISSING_PUBLICATION or "native_dead: " .. reason
     launch.disable(target.agent, detail)
     target.native = frozen_native(target.agent.native)
     target.helper = nil
   elseif reason ~= "unsupported_platform" and reason ~= "version_unsupported"
-      and reason ~= "busy" and reason ~= "thread_not_ready" then
-    return "definitely_not_written"
+      and reason ~= "busy" and reason ~= "thread_not_ready"
+      and not health_allows_pty(target.native, reason) then
+    return "definitely_not_written", nil, reason
   end
   -- The same reservation fences the fallback. A native preview is not the
   -- terminal representation, and a terminal submission cannot mark mail read.
-  return inline_terminal(target, render(INLINE_BODY_BYTES))
+  return inline_terminal(target, id, render(INLINE_BODY_BYTES))
 end
 
 local function inline_offer(alias, agent, id, render, reserve, named_sender)
   local target = inline_target(alias, agent, named_sender)
-  if not target or not inline_session_current(target) then return "definitely_not_written" end
+  if not target or not inline_session_current(target) then
+    return "definitely_not_written", nil, target and "session_unavailable" or "no_route"
+  end
   local text, mode = render(target.body_bytes)
   local attempt = reserve(text, mode)
-  if not attempt then return "definitely_not_written" end
+  if not attempt then return "definitely_not_written", nil, "reservation_unavailable" end
   local checked, ready = pcall(inline_session_current, target)
-  if not checked or not ready then return "definitely_not_written" end
-  if not target.helper then return inline_terminal(target, text, mode) end
+  if not checked or not ready then return "definitely_not_written", nil, "session_changed" end
+  if not target.helper then
+    if target.pty_reason then trace_transport(target, id, "native", "unavailable", target.pty_reason) end
+    return inline_terminal(target, id, text, mode)
+  end
   local binding = target.native
   local outcome, reason = present_inline({
     binding = binding.path, nonce = binding.nonce, session = binding.session_token or binding.row_id,
     instance = target.instance, request_id = "msg_" .. attempt, text = text, message_ids = { id },
   }, target.helper)
+  trace_transport(target, id, "native", outcome, reason)
   if outcome == "definitely_not_written" then
-    return handle_native_inline_refusal(target, reason, render)
+    if probe_supported() and inline_current(target) and health_allows_pty(binding, reason) then
+      record_health(target, "unavailable", reason)
+    end
+    return handle_native_inline_refusal(target, id, reason, render)
   end
   if (outcome == "presented" or outcome == "queued") and inline_current(target) then
-    -- The correlated native receipt confirms publication.
     target.agent.native.awaiting_publication, target.agent.native.awaiting_since = nil, nil
+    if probe_supported() then record_health(target, "available") end
   end
-  return outcome, mode
+  return outcome, mode, reason
 end
 
-M.inline_receiver = { offer = inline_offer }
+M.inline_receiver = { offer = inline_offer, tick_health = tick_health, probe_result = probe_result }
 
 -- Consume the transport factory now, before the finished admission surface is
 -- observable: a caller can never take the factory later and bypass the journal.
 do
   local transport = remuda.butler.native_dispatch
   if transport and type(transport.install) == "function" then
-    make_channel, present_inline = transport.install(M)
+    make_channel, present_inline, start_inline_probe = transport.install(M)
   end
 end
 
