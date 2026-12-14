@@ -237,11 +237,18 @@ function M.run(sender, request)
   local owner = operator.configured_owner()
   if sender.id ~= owner.id then error("group mail requires an operator inbox", 0) end
   local managed = remuda._butler_managed_threads
-  if request.kind == "thread_roster" or request.kind == "thread_send" or request.kind == "thread_remove" then
+  if request.kind == "thread_roster" or request.kind == "thread_send"
+      or request.kind == "thread_admit" or request.kind == "thread_remove" then
     if not managed then error("Butler managed threads are unavailable", 0) end
     if request.kind == "thread_roster" then return managed.roster(owner, request.message_id) end
     if request.kind == "thread_remove" then return managed.remove(owner, request) end
     local original = held_message(owner, request.message_id)
+    if request.kind == "thread_admit" then
+      pinned_recipients(request.recipients)
+      for _, spec in ipairs(request.recipients) do
+        if spec.role ~= "to" then error("thread admission requires To recipients", 0) end
+      end
+    end
     return managed.send(owner, request, original, request.recipients, true)
   end
   if request.kind == "reply_all" then return reply_all(owner, request) end

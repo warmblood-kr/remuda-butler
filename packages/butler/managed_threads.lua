@@ -41,9 +41,27 @@ local function split(scope)
   return origin, root
 end
 
-local function root_of(actor, parent, self)
+-- A direct conversation can be adopted only from its actual participants.
+-- The initiating operator owns the new head and the old envelopes stay intact.
+local function direct_correspondent(root, operator)
+  if not root or root.mail_version or root.receipt_of or root.matrix or root.in_reply_to
+      or #(root.references or {}) ~= 0 or not root.to or #root.to ~= 1 then return end
+  local function same(address)
+    return address.host == operator.host and address.id == operator.id and address.kind == "operator"
+  end
+  local other
+  if same(root.from) then other = root.to[1]
+  elseif same(root.to[1]) then other = root.from end
+  if other and other.kind ~= "operator" and type(other.instance_id) == "string"
+      and other.instance_id ~= "" then return other end
+end
+
+local function root_of(actor, parent, self, admit)
   local root_id = (parent.references or {})[1] or parent.id
   local root = held(actor, root_id)
+  if root and root.id == root_id and admit and direct_correspondent(root, actor) then
+    return self .. "/" .. root_id, root
+  end
   if not group.is_root(root, root_id) then return end
   local origin = peer.wire_address(root.from, self).node
   return origin .. "/" .. root_id, root
@@ -63,7 +81,27 @@ function M.scope_for(actor, parent)
   end
 end
 
-function M.replica(scope, origin, root)
+-- V4 delivery is authenticated to the authority. A prior direct copy
+-- can keep its old view only if the original exact recipient can read it.
+local function witnessed_direct(wire, self, root)
+  if not wire or wire.from.node == self or wire.from.kind ~= "operator"
+      or wire.thread_scope ~= wire.from.node .. "/" .. root then return false end
+  local operator = peer.local_address(wire.from, self)
+  for _, pin in ipairs(wire.recipients) do
+    if pin.node == self and pin.kind == "session" then
+      local ok, actor = pcall(peer.target_address, pin)
+      if ok then
+        local existing = held(actor, root)
+        local other = direct_correspondent(existing, operator)
+        if existing and existing.id == root and other and other.host == "local"
+            and other.id == actor.id and other.instance_id == actor.instance_id then return true end
+      end
+    end
+  end
+  return false
+end
+
+function M.replica(scope, origin, root, wire, self)
   local revision, prior = head(scope)
   if prior then
     if not prior.replica then error("cannot replace the local thread authority", 0) end
@@ -78,7 +116,7 @@ function M.replica(scope, origin, root)
       if pin.status == "accepted" then witnessed = true; break end
     end
   end
-  local view = witnessed and root or scope
+  local view = (witnessed or witnessed_direct(wire, self, root)) and root or scope
   return view, change(scope, revision, {replica=true, view=view, generation=prior and prior.generation})
 end
 
@@ -223,12 +261,16 @@ end
 function M.roster(from, id)
   local parent = parent_or_refuse(from, id)
   local self = peer.cluster_nodes()
-  local scope, root = root_of(from, parent, self)
-  if not scope or not root or root.from.host ~= "local" or root.from.id ~= from.id then
+  local scope, root = root_of(from, parent, self, true)
+  local direct = direct_correspondent(root, from)
+  if not scope or not root or (not direct and
+      (root.from.host ~= "local" or root.from.id ~= from.id)) then
     error("this thread has no manageable root at this mailbox", 0)
   end
   local revision, state = head(scope)
-  return roster(state or seed(root, self), revision, peer.wire_address(from, self), cache_delivery_receipts())
+  local actor = peer.wire_address(from, self)
+  if not state and direct then error("this direct thread has no managed participants", 0) end
+  return roster(state or seed(root, self), revision, actor, cache_delivery_receipts())
 end
 
 local function chosen(specs, self)
@@ -241,12 +283,12 @@ local function chosen(specs, self)
   return list
 end
 
-local function stage(scope, revision, state, actor, parent, specs, text, record, id, remote, allow_admission)
+local function stage(scope, revision, state, actor, parent, specs, text, record, id, remote, allow_admission, include_current)
   local self, receipts = peer.cluster_nodes(), cache_delivery_receipts()
   local _, root = split(scope)
   state = normalized_state(state, receipts)
   local addresses, updated = model.plan(state, actor, chosen(specs, self), id, self,
-    accepted(receipts), allow_admission)
+    accepted(receipts), allow_admission, include_current)
   local recipients = {}
   for _, choice in ipairs(addresses) do
     local pin = choice.address
@@ -265,14 +307,16 @@ end
 
 function M.send(from, request, parent, specs, activate)
   local scope, root
+  local admit = request.kind == "thread_admit"
   if not activate then
     scope = M.scope_for(from, parent)
     if not scope then return end
   end
   local self = peer.cluster_nodes()
   if activate then
-    scope, root = root_of(from, parent, self)
-    if not root or root.from.host ~= "local" or root.from.id ~= from.id then
+    scope, root = root_of(from, parent, self, true)
+    if not root or (not direct_correspondent(root, from) and
+        (root.from.host ~= "local" or root.from.id ~= from.id)) then
       error("this thread has no manageable root at this mailbox", 0)
     end
   end
@@ -300,7 +344,18 @@ function M.send(from, request, parent, specs, activate)
     if state and request.request_id and state.request_id == request.request_id then
       error("thread participant change requires supported peers", 0)
     end
-    local initial, nodes = seed(root, self)
+    local direct = direct_correspondent(root, from)
+    local initial, nodes
+    if direct then
+      if not admit then error("admit participants before sending to a managed direct thread", 0) end
+      local correspondent = peer.wire_address(direct, self)
+      if correspondent.node == self then
+        correspondent = peer.wire_address(peer.target_address(correspondent), self)
+      end
+      initial, nodes = model.new(actor, {correspondent}), {}
+    else
+      initial, nodes = seed(root, self)
+    end
     if #nodes == 0 then state = initial
     else
       initial.request_id = request.request_id
@@ -310,17 +365,19 @@ function M.send(from, request, parent, specs, activate)
   elseif state.phase then
     error("thread participation is being prepared; try again shortly", 0)
   end
-  return stage(scope, revision, state, actor, parent, specs, text, record, mail.new_message_id(), nil, activate)
+  return stage(scope, revision, state, actor, parent, specs, text, record, mail.new_message_id(), nil, activate, admit)
 end
 
 function M.remove(from, request)
   local parent = parent_or_refuse(from, request.message_id)
   local self = peer.cluster_nodes()
-  local scope, root = root_of(from, parent, self)
-  if not root or root.from.host ~= "local" or root.from.id ~= from.id then
+  local scope, root = root_of(from, parent, self, true)
+  local direct = direct_correspondent(root, from)
+  if not root or (not direct and (root.from.host ~= "local" or root.from.id ~= from.id)) then
     error("this thread has no manageable root at this mailbox", 0)
   end
   local revision, state = head(scope)
+  if direct and not state then error("this direct thread has no managed participants", 0) end
   if revision ~= request.revision then error("thread participants changed; open the list again", 0) end
   local actor = peer.wire_address(from, self)
   local next_state = model.remove(state or seed(root, self), actor, {

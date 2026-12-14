@@ -330,6 +330,44 @@ local function group_reply_many_cases(run, root, first, second, outsider)
   return selected,id
 end
 
+local function thread_admission_cases(run, group_root, a, b, c)
+  local cluster, nodes = remuda.cluster, remuda.cluster.nodes
+  cluster.nodes = function() return {{fingerprint='SHA256:local',self=true}} end
+  local operator=remuda._butler_group_mail_config.operator.configured_owner()
+  local member=remuda._butler_group_mail_config.operator.selected_member
+  local function to(agent)
+    return {role='to',session=agent.session_name,instance_id=agent.instance_id}
+  end
+  local function check_admission(root, added, current, key, after)
+    local command={kind='thread_admit',message_id=root,text='Please join @'..added.session_name,
+      recipients={to(added)},request_id=key}
+    local id=run(command).message_id
+    assert(run(command).message_id==id, 'admission replay did not return the original delivery')
+    assert(not mail.operator_message(added.id,root), 'admission exposed private history')
+    assert(mail.operator_message(added.id,id), 'new session did not receive the invitation')
+    assert(mail.operator_message(current.id,id), 'active session did not receive the shared reply')
+    local shown=run({kind='open',message_id=id})
+    assert(shown.thread_id==root and shown.in_reply_to==root and shown.text==command.text)
+    local later=run({kind='reply_all',message_id=id,text='Follow up with current participants'}).message_id
+    assert(mail.operator_message(current.id,later) and mail.operator_message(added.id,later))
+    assert(run({kind='open',message_id=later}).thread_id==root)
+    if after then after(id) end
+  end
+  local outgoing=run({kind='send',session=a.session_name,instance_id=a.instance_id,
+    text='Earlier direct operator message'}).message_id
+  check_admission(outgoing,b,a,'operator-direct-admission',function(id)
+    local roster=run({kind='thread_roster',message_id=id})
+    assert(roster.can_manage and #roster.members==3)
+    run({kind='thread_remove',message_id=id,recipient=to(b),revision=roster.revision})
+    local next=run({kind='reply_all',message_id=id,text='After removal'}).message_id
+    assert(mail.operator_message(a.id,next) and not mail.operator_message(b.id,next))
+  end)
+  local session_root=assert(mail.queue(member(to(a)),operator,'Earlier direct session message')).id
+  check_admission(session_root,c,a,'session-direct-admission')
+  check_admission(group_root,c,a,'existing-group-admission')
+  cluster.nodes=nodes
+end
+
 local function group_mail_cases()
   local run=remuda._butler_operator_mail
   local marker=os.getenv('XDG_DATA_HOME')..'/group-mail.json'
@@ -420,6 +458,9 @@ local function group_mail_cases()
   local f=assert(io.open(marker,'wb'))
   f:write(remuda.json.encode({root=root,cc=b.id,forward=forwarded,selected=selected,selected_id=selected_id}))
   f:close()
+  local separate=run({kind='send_many',request_id='group-admission-root',recipients=recipients,
+    text='A separate group to expand'}).message_id
+  thread_admission_cases(run,separate,a,b,c)
 end
 
 local function peer_group_topic_cases()

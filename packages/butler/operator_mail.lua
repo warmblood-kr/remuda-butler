@@ -423,7 +423,7 @@ local function paired_inbox(request, mailbox_id)
   if type(request) == "table" and (request.kind == "send" or request.kind == "reply"
       or request.kind == "send_many" or request.kind == "reply_all" or request.kind == "reply_many"
       or request.kind == "forward"
-      or request.kind == "thread_send" or request.kind == "thread_remove")
+      or request.kind == "thread_send" or request.kind == "thread_admit" or request.kind == "thread_remove")
       and request.request_id == nil then
     error("paired inbox writes require a request ID", 0)
   end

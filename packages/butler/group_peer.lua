@@ -242,7 +242,7 @@ function M.receive(wire, source)
   end
   local view, replica
   if wire.version == 4 then
-    view, replica = remuda._butler_managed_threads.replica(wire.thread_scope, source, wire.thread_id)
+    view, replica = remuda._butler_managed_threads.replica(wire.thread_scope, source, wire.thread_id, wire, self)
   end
   local recipients, notices, ack = {}, {}, {message_id=wire.id, recipients=remuda.json.array({})}
   local accepted = false
