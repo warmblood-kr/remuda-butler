@@ -1127,6 +1127,32 @@ local function thread_view_cases()
   assert(store.operator_message(db,owner,root).is_read==0,'thread read changed the legacy view')
   assert(not pcall(run,{kind='open',message_id=scope_a}),'thread identity must not be accepted as a message ID')
   assert(not pcall(run,{kind='history',thread_id='SHA256:malformed/'..root}),'malformed thread identity went through')
+
+  local group_root=mail.new_message_id()
+  local other={host='local',id='other',alias='other',session='other',instance_id='other-instance'}
+  local function save_reply_context(id,version,recipients,mailbox)
+    local envelope={id=id,mail_version=version,from=sender,subject='Reply context',
+      to=remuda.json.array(recipients),cc=remuda.json.array({}),created_at='2026-12-07T02:00:00Z'}
+    if id~=group_root then
+      envelope.in_reply_to=group_root
+      envelope.references=remuda.json.array({group_root})
+    end
+    assert(store.deliver_logical(db,mailbox,id,remuda.json.encode(envelope),'message body',
+      {{recipient=mailbox,read=0,metadata='{}'}},nil,{}))
+  end
+  save_reply_context(group_root,nil,{operator},owner)
+  local group_reply=mail.new_message_id()
+  save_reply_context(group_reply,3,{operator,sender,other},owner)
+  save_reply_context(mail.new_message_id(),3,{operator,sender,other,recipient},'unrelated-mailbox')
+  for _=1,10 do save_reply_context(mail.new_message_id(),nil,{operator},owner) end
+  local reply_history=run({kind='history',thread_id=group_root})
+  assert(#reply_history.messages==10 and reply_history.previous_before_seq,
+    'the initial page must omit the message that carries the group audience')
+  for _,message in ipairs(reply_history.messages) do assert(not message.recipients) end
+  local anchor=assert(reply_history.topics and reply_history.topics[1] and reply_history.topics[1].reply_anchor,
+    'thread history must expose the authorized group reply context even outside the message page')
+  assert(anchor.message_id==group_reply and #anchor.recipients==3 and anchor.text=='',
+    'reply context must contain the existing audience without duplicating the message body')
 end
 
 local function thread_transition_storage_cases()
