@@ -24,6 +24,7 @@ local function operator_request_cases()
     end
     local archive=run({kind='archive',thread_id=commands[1].id})
     assert(#archive.messages==4,'archived thread should contain request, follow-up, and both replies')
+    assert(not mail.is_unread(agent.id,commands[1].id),'the replied-to message became unread after restart')
     for _,item in ipairs(archive.messages) do assert(item.thread_id==commands[1].id) end
     assert(#run({kind='archive',member_id='01ARZ3NDEKTSV4RRFFQ69G5FAA'}).messages==0,
       'an unrelated archive filter must not show this thread')
@@ -71,7 +72,16 @@ local function operator_request_cases()
   assert(#thread.messages==2 and thread.messages[2].in_reply_to==id
     and thread.messages[2].message_id==continued,'sent follow-up created a separate thread')
   assert(mail.is_unread(agent.id,continued),'the selected session did not receive the follow-up')
+  assert(mail.is_unread(agent.id,id),'the original message should start unread')
+  assert(db:exec([[CREATE TEMP TRIGGER stop_agent_reply BEFORE INSERT ON simple_inbox
+    WHEN NEW.body='Agent reply' BEGIN SELECT RAISE(ABORT,'simulated reply failure'); END]],{}))
+  local replied,reply_error=pcall(remuda._butler_reply,'butler',id,'Agent reply')
+  assert(not replied and tostring(reply_error):find('simulated reply failure',1,true),tostring(reply_error))
+  assert(mail.is_unread(agent.id,id),'rejected reply marked the original read')
+  assert(db:exec('DROP TRIGGER stop_agent_reply',{}))
   local answer=remuda._butler_reply('butler',id,'Agent reply'):match('^queued (%S+)')
+  assert(not mail.is_unread(agent.id,id),'queued reply left the original unread')
+  assert(mail.is_unread(agent.id,continued),'reply marked a different message read')
   local reply={kind='reply',session=agent.session_name,instance_id=agent.instance_id,
     message_id=answer,text='Operator reply',request_id='reply-replay'}
   local response=run(reply).message_id
