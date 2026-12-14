@@ -55,7 +55,7 @@ function M.may_reply(head, actor, accepted)
   return member ~= nil and (not member.pending or accepted(member.pending, member.address, actor.id))
 end
 
-function M.plan(head, actor, selection, message_id, local_node, accepted, allow_admission)
+function M.plan(head, actor, selection, message_id, local_node, accepted, allow_admission, include_current)
   if not M.may_reply(head, actor, accepted) then
     error("the sender is not a current thread participant", 0)
   end
@@ -93,6 +93,14 @@ function M.plan(head, actor, selection, message_id, local_node, accepted, allow_
       include(known and known.address or address, role)
     end
   end
+  -- The popup may have opened from an older envelope. Broaden delivery
+  -- only if this operation actually admits someone at the authority.
+  if include_current and next_head then
+    for _, address in ipairs(M.active(head, accepted)) do
+      if not seen[key(address)] then include(address, "to") end
+    end
+  end
+  if #recipients > 64 then error("select at most 64 thread recipients", 0) end
   if #recipients == 0 then error("no other thread recipients are available", 0) end
   return recipients, next_head
 end
