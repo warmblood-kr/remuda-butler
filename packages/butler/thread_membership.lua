@@ -55,7 +55,7 @@ function M.may_reply(head, actor, accepted)
   return member ~= nil and (not member.pending or accepted(member.pending, member.address, actor.id))
 end
 
-function M.plan(head, actor, selection, message_id, local_node, accepted, allow_admission, include_current)
+function M.plan(head, actor, selection, message_id, local_node, accepted, explicit_addressing, include_current)
   if not M.may_reply(head, actor, accepted) then
     error("the sender is not a current thread participant", 0)
   end
@@ -78,8 +78,8 @@ function M.plan(head, actor, selection, message_id, local_node, accepted, allow_
         if matches(member.address, address) then known = member; break end
       end
       if role ~= "to" and role ~= "cc" then error("invalid thread recipient role", 0) end
-      if not known and (not allow_admission or not M.owner(head, actor)) then
-        error("only the thread owner can add a recipient outside the current participants", 0)
+      if not known and not explicit_addressing then
+        error("the selected session is not a current thread participant", 0)
       end
       if role == "to" and not known and not matches(address, actor) then
         if not next_head then next_head = {owner=head.owner, members=copy_members(head)} end
