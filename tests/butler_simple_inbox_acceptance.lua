@@ -351,6 +351,10 @@ local function thread_admission_cases(run, group_root, a, b, c)
     local later=run({kind='reply_all',message_id=id,text='Follow up with current participants'}).message_id
     assert(mail.operator_message(current.id,later) and mail.operator_message(added.id,later))
     assert(run({kind='open',message_id=later}).thread_id==root)
+    local already_member=run({kind='thread_admit',message_id=id,recipients={to(added)},
+      text='Reply to a session the old page did not yet know'}).message_id
+    assert(mail.operator_message(added.id,already_member) and not mail.operator_message(current.id,already_member),
+      'stale membership must not broaden a selective reply')
     if after then after(id) end
   end
   local outgoing=run({kind='send',session=a.session_name,instance_id=a.instance_id,

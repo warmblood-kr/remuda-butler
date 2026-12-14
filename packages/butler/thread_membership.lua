@@ -93,7 +93,9 @@ function M.plan(head, actor, selection, message_id, local_node, accepted, allow_
       include(known and known.address or address, role)
     end
   end
-  if include_current then
+  -- The popup may have opened from an older envelope. Broaden delivery
+  -- only if this operation actually admits someone at the authority.
+  if include_current and next_head then
     for _, address in ipairs(M.active(head, accepted)) do
       if not seen[key(address)] then include(address, "to") end
     end
