@@ -1,4 +1,5 @@
 name = "butler"
+version = "0.1.0"
 entry = "packages/butler/init.lua"
 lifecycle = "remuda-module-v1"
 api = "remuda-lua-v1"
