@@ -139,6 +139,20 @@ remuda mod install warmblood-kr/remuda-butler
 remuda butler --agent codex
 ```
 
+Artifact-aware Remuda installs the stable Butler package by default. To switch
+an existing installation to a release channel, use
+`remuda mod upgrade butler --channel stable --reload` or
+`remuda mod upgrade butler --channel nightly --reload`. Subsequent upgrades
+reuse the recorded channel. Existing unpinned installs of the official
+repository migrate to nightly on their next upgrade, following the same
+main-branch cadence. An explicit `--ref` still installs and tracks Git.
+
+[Butler releases](https://github.com/warmblood-kr/remuda-butler/releases)
+publish the same Lua runtime package for all platforms, with its SHA-256
+checksum. When releasing a stable version, update `extension.toml` on main
+before tagging that commit as `butler-vX.Y.Z`.
+
+
 `remuda mod update butler` updates the installed extension on disk. To apply
 an update to the running daemon immediately, use
 `remuda mod update butler --reload`. After editing the installed Butler files
