@@ -1024,8 +1024,9 @@ local function deliver_reply(message)
 end
 function remuda._butler_reply(from, message_id, text)
   local sender = sender_address(from)
+  local group = remuda._butler_group_mail
   local message, err, recipient = mail.reply(sender, message_id, text, from == OPERATOR, deliver_reply,
-    remuda._butler_peer_outbox.reply)
+    remuda._butler_peer_outbox.reply, from ~= OPERATOR and group and group.reply_author)
   if not message then error(err, 0) end
   local read_status = ""
   if from ~= OPERATOR then
@@ -1036,6 +1037,7 @@ function remuda._butler_reply(from, message_id, text)
     return "queued Matrix reply " .. message.id .. " for " .. message.source_mail_id .. read_status
   end
   if message.peer_reply then return "queued " .. message.id .. " for peer delivery" .. read_status end
+  if message.group_reply then return "queued " .. message.id .. " as a thread reply" .. read_status end
   return notify_queued(message, recipient.alias) .. read_status
 end
 -- The Matrix room and event of a mail the caller holds, for `reply --attach`: the file goes

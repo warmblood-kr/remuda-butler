@@ -766,12 +766,15 @@ local function reply_context(parent)
   return references, subject
 end
 
-local function reply(caller, parent_id, text, as_operator, deliver, deliver_peer)
+local function reply(caller, parent_id, text, as_operator, deliver, deliver_peer, deliver_group)
   caller = address(caller)
   local allowed, why = may_resend(caller, parent_id, as_operator)
   if not allowed then return nil, why end
   local parent = find_message(parent_id)
   if not parent then return nil, "message " .. parent_id .. " cannot be read" end
+  if parent.mail_version == 3 and deliver_group then
+    return deliver_group(caller, parent, text), nil, parent.from
+  end
   local matrix_parent = parent.matrix and parent.matrix.event_id and parent.matrix.room_id
   local to = matrix_parent and { host = "matrix", id = parent_id,
     alias = parent.matrix.sender or "Matrix", session = parent.matrix.sender or "Matrix" }

@@ -278,11 +278,15 @@ local function chosen(specs, self)
   return list
 end
 
-local function stage(scope, revision, state, actor, parent, specs, text, record, id, remote, explicit_addressing, include_current)
+local function author_selection(parent, self)
+  return {{address=peer.wire_address(parent.from, self), role="to"}}
+end
+
+local function stage(scope, revision, state, actor, parent, selection, text, record, id, remote, explicit_addressing, include_current)
   local self, receipts = peer.cluster_nodes(), cache_delivery_receipts()
   local _, root = split(scope)
   state = normalized_state(state, receipts)
-  local addresses, updated = model.plan(state, actor, chosen(specs, self), id, self,
+  local addresses, updated = model.plan(state, actor, selection, id, self,
     accepted(receipts), explicit_addressing, include_current)
   local recipients = {}
   for _, choice in ipairs(addresses) do
@@ -302,6 +306,7 @@ end
 
 function M.send(from, request, parent, specs, activate)
   local admit = request.kind == "thread_admit"
+  local author_only = request.kind == "reply_author"
   local scope = not admit and M.scope_for(from, parent) or nil
   if not scope and not activate then return end
   local root
@@ -322,8 +327,10 @@ function M.send(from, request, parent, specs, activate)
   local actor = peer.wire_address(from, self)
   local revision, state = head(scope)
   if origin ~= self then
-    local job = actions.command(origin, "reply", {scope=scope, from=actor, parent=parent.id, text=text,
-      selected=specs})
+    -- A separate operation makes an older authority reject a private reply
+    -- instead of interpreting it as a reply to all participants.
+    local job = actions.command(origin, author_only and "reply_author" or "reply",
+      {scope=scope, from=actor, parent=parent.id, text=text, selected=specs})
     local request_key
     if record then
       local hash = assert(remuda.butler.guard_approval.sha256)
@@ -357,7 +364,8 @@ function M.send(from, request, parent, specs, activate)
   elseif state.phase then
     error("thread participation is being prepared; try again shortly", 0)
   end
-  return stage(scope, revision, state, actor, parent, specs, text, record, mail.new_message_id(), nil, activate, admit)
+  local selection = author_only and author_selection(parent, self) or chosen(specs, self)
+  return stage(scope, revision, state, actor, parent, selection, text, record, mail.new_message_id(), nil, activate, admit)
 end
 
 function M.remove(from, request)
@@ -412,9 +420,12 @@ end
 local function receive_reply(wire, source, self, root)
   local actor = wire.from
   if not peer.address_valid(actor) or not actor.id or actor.node ~= source then return "rejected" end
+  local author_only = wire.operation == "reply_author"
+  if author_only and wire.selected ~= nil then return "rejected" end
   local text = group.text_body(wire.text)
   local metadata = remuda.json.encode(remuda.json.array({wire.scope, wire.parent,
-    actor.node, actor.kind, actor.session, actor.instance_id or "", actor.id, wire.selected or ""}))
+    actor.node, actor.kind, actor.session, actor.instance_id or "", actor.id, wire.selected or "",
+    author_only and wire.operation or nil}))
   local prior = read(store.thread_command_receipt(db, source, wire.id))
   if prior then
     if prior.metadata == metadata and prior.body == text then return "accepted" end
@@ -439,19 +450,24 @@ local function receive_reply(wire, source, self, root)
   -- A v3 private reply between peers may be absent from the authority.
   -- The current recipient can still reply to the witnessed root without
   -- sharing that older private message with this node.
-  if not row and wire.selected == nil then row = read(store.logical_message(db, root)) end
+  if not row and not author_only and wire.selected == nil then row = read(store.logical_message(db, root)) end
   local parent = row and remuda.json.decode(row.envelope)
   if not parent or parent.mail_version ~= 3 or
       (parent.thread_scope ~= wire.scope and not
         (((parent.references or {})[1] or parent.id) == root and not parent.thread_scope)) or
       not visible_to(parent, actor, self) then return "rejected" end
-  if wire.selected then
-    local ok, selection = pcall(chosen, wire.selected, self)
-    if not ok or not pcall(model.plan, normalized_state(state, receipts), actor, selection,
-        wire.id, self, accepted(receipts), true) then return "rejected" end
+  local selection
+  if author_only then
+    selection = author_selection(parent, self)
+  elseif wire.selected then
+    local ok
+    ok, selection = pcall(chosen, wire.selected, self)
+    if not ok then return "rejected" end
   end
-  stage(wire.scope, revision, state, actor, parent, wire.selected, text, nil, wire.id,
-    {source=source, metadata=metadata}, true)
+  if selection and not pcall(model.plan, normalized_state(state, receipts), actor, selection,
+      wire.id, self, accepted(receipts), not author_only) then return "rejected" end
+  stage(wire.scope, revision, state, actor, parent, selection, text, nil, wire.id,
+    {source=source, metadata=metadata}, not author_only)
   return "accepted"
 end
 
@@ -479,7 +495,7 @@ function M.receive(wire, source)
         status = "accepted"
       elseif aborting or (wire.generation == generation and not prior.aborted) then status = "accepted" end
     end
-  elseif wire.operation == "reply" and origin == self then
+  elseif (wire.operation == "reply" or wire.operation == "reply_author") and origin == self then
     status = receive_reply(wire, source, self, root)
   end
   return {message_id=wire.id, status=status}

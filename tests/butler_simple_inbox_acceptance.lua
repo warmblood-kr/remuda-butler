@@ -581,6 +581,17 @@ local function peer_group_topic_cases()
   assert(outcomes[source][author.session..'\0'..author.instance_id]=='rejected',
     'old Butler refusal should be durable and separate from delivery')
   assert(not next(outcomes[owner_node]),'transport uncertainty should remain queued')
+
+  local nodes=remuda.cluster.nodes
+  remuda.cluster.nodes=stand_in.cluster.nodes
+  local private=assert(remuda._butler_reply(agent.alias,root.id,'Only the original operator'):match('^queued (%S+)'))
+  remuda.cluster.nodes=nodes
+  local pending=assert(db:query('SELECT node, payload FROM peer_group_outbox WHERE message_id=?',{private}))
+  assert(#pending==1 and pending[1].node==owner_node,'plain reply must only target the author node')
+  local reply=remuda.json.decode(pending[1].payload)
+  assert(reply.thread_id==root.id and reply.in_reply_to==root.id)
+  assert(#reply.recipients==1 and reply.recipients[1].id==owner.id and reply.recipients[1].kind=='operator')
+  assert(not mail.is_unread(agent.id,root.id),'a durably queued reply should mark the parent read')
 end
 
 local function automatic_inline_cases()

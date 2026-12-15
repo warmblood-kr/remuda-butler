@@ -1086,11 +1086,11 @@ local REPLY_CLI_SPEC = {
   name = "remuda butler",
   verbs = {
     reply = {
-      about = "Reply to a Butler message. Example: remuda butler reply 01M... 'acknowledged'",
+      about = "Reply to the sender in the same thread. Example: remuda butler reply 01M... 'acknowledged'",
       options = {
         { long = "file", value = "PATH", help = "Read reply text from a file" },
         { long = "attach", value = "PATH", help = "Attach a file to the Matrix thread" },
-        { long = "all", help = "Reply to the local group's sender, To and CC recipients" },
+        { long = "all", help = "Reply to all participants in the group thread" },
       },
       args = { { name = "MESSAGE_ID", help = "Message to reply to" },
         { name = "BODY", help = "Reply text or attachment caption", multiple = true, required = false } },

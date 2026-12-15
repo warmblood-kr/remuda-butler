@@ -120,6 +120,19 @@ local function stage_reply(sender, original, recipients, text, record)
     in_reply_to=original.id, references=reply_references(original)}, record, "reply_all")
 end
 
+function M.reply_author(sender, original, text)
+  operator.pin_local_reply_sender(sender)
+  if not sender.instance_id then error("group replies require the registered session's exact instance", 0) end
+  local managed = remuda._butler_managed_threads
+  local sent = managed and managed.send(sender, {kind="reply_author", text=text}, original)
+  if not sent then
+    local recipients = {}
+    add(resolve_prior(original.from), "to", sender, recipients, {})
+    sent = stage_reply(sender, original, recipients, text_body(text))
+  end
+  return {id=sent.message_id, group_reply=true}
+end
+
 local function prior_recipients(original, sender)
   local recipients, seen, includes_sender = {}, {}, false
   local function include(address, role)
