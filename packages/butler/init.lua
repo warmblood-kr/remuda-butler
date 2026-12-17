@@ -812,6 +812,7 @@ return {
     end
     if host._butler_topic_setup then host._butler_topic_setup.stop() end
     if host._butler_inbox_async then host._butler_inbox_async.stop() end
+    if host._butler_inline_mail then host._butler_inline_mail.stop() end
     if dialogs then dialogs.stop() end
     local controls = host.butler and host.butler.startup_controls
     if controls and type(controls.stop_all) == "function" then pcall(controls.stop_all) end
@@ -875,6 +876,9 @@ return {
         end
         if host._butler_deliver_notices then host._butler_deliver_notices() end
       end
+    end },
+    { name = "butler-inline-input", every = 0.1, run = function()
+      if booted and host._butler_inline_mail then host._butler_inline_mail.poll() end
     end },
     { name = "butler-dialogs", every = 1, run = function()
       if booted and host._butler_dialog_tick then host._butler_dialog_tick() end

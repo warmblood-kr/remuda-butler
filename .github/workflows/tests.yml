@@ -165,7 +165,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: warmblood-kr/remuda
-          ref: d0c850985a81644fda5fb164e9f04afc1276a312
+          ref: 05e67a019fdcc718f5ebdb556a0e002367765366
           path: remuda-liveness-core
       - uses: actions/cache@v4
         with:
@@ -178,13 +178,15 @@ jobs:
         working-directory: remuda-liveness-core
         run: |
           git rev-parse HEAD
-          cargo build --locked -p remuda-node --bin remuda --bin remuda-daemon
-      - name: Check SQLite liveness over actual member MCP
+          cargo build --locked -p remuda-node --bin remuda --bin remuda-daemon --bin remuda-session-host
+      - name: Check SQLite and PTY liveness over actual member MCP
         env:
           REMUDA_BIN: ${{ github.workspace }}/remuda-liveness-core/target/debug/remuda
         run: |
           sudo apt-get update && sudo apt-get install --yes sqlite3
           bash tests/butler_inbox_contention.sh async
+          bash tests/butler_inbox_contention.sh pty
+          REMUDA_EXPERIMENTAL_SESSION_HOST=0 bash tests/lua_tests.sh tests/lua/butler_topic_setup_isolation_test.lua
 
   contract-deep:
     name: butler-contract-deep

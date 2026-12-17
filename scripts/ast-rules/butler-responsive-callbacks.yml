@@ -4,6 +4,7 @@ severity: error
 message: This callback runs on the shared Lua thread. Use a worker or cached read for I/O.
 files:
   - packages/butler/inbox_async.lua
+  - packages/butler/inline_mail.lua
   - packages/butler/status_command.lua
   - packages/butler/topic_setup.lua
 rule:

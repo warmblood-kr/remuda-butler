@@ -225,10 +225,9 @@ local function finish(status, message)
   if not ok then
     status, message = "FAIL", tostring(message or "") .. "\n" .. tostring(err)
   end
+  -- The shell owns controller shutdown after this result is saved. Waiting
+  -- inside this controller for its own stop would stall its Lua loop.
   save_result(status, message, ok and 0 or 1)
-  remuda_api.after(0.01, function()
-    process.run { argv = { exe, "-s", controller_server, "stop", "-f" }, timeout = 5 }
-  end)
 end
 
 local function begin_child()
@@ -304,7 +303,4 @@ local ok, err = xpcall(run, function(e) return tostring(e) end)
 if not ok then
   local success, stopped, stop_error = pcall(stop_child)
   save_result("FAIL", tostring(err) .. ((success and stopped) and "" or "\n" .. tostring(stop_error or stopped)), (success and stopped) and 0 or 1)
-  remuda_api.after(0.01, function()
-    process.run { argv = { exe, "-s", controller_server, "stop", "-f" }, timeout = 5 }
-  end)
 end

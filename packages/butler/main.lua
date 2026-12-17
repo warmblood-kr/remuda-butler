@@ -1289,7 +1289,11 @@ remuda.tool{
     if simple and simple.db.query_async and caller.kind == "session" then
       local id = mail_id(principal, true)
       local function active()
-        return remuda._butler_mail == mail and pcall(remuda._caller_live, caller.session, caller.instance_id)
+        -- A rollback restores the Inbox activation while retaining the
+        -- current durable mail facade. Fence the callback by its activation.
+        if remuda._butler_inbox_async ~= inbox_async then return false end
+        local ok, live = pcall(remuda._caller_live, caller.session, caller.instance_id)
+        return ok and live == true
       end
       local after = args.after == nil and 0 or math.tointeger(tonumber(args.after))
       if not after or after < 0 then error("invalid inbox cursor", 0) end

@@ -1297,16 +1297,34 @@ local function reserve_inline(name, id, instance, token, digest, message)
   return store.reserve_inline(db, file_component(name), id, instance, token, digest, supports_read_receipt(message))
 end
 
+local function decode_recipient(row)
+  row.recipient = row.recipient:gsub('%x%x', function(hex) return string.char(tonumber(hex, 16)) end)
+end
+
+local function recover_inline_pty(after, limit)
+  if not config.simple then return {} end
+  local store, db = inline_store()
+  local rows, err = store.recover_inline_pty(db, after, limit)
+  if rows then for _, row in ipairs(rows) do decode_recipient(row) end end
+  return rows, err
+end
+
+local function record_inline_pty(attempt, session)
+  local store, db = inline_store()
+  return store.record_inline_pty(db, attempt, session)
+end
+
+local function clear_inline_pty(attempt)
+  local store, db = inline_store()
+  return store.clear_inline_pty(db, attempt)
+end
+
 local function inline_offers(limit)
   if not config.simple then return {} end
   local store, db = inline_store()
   local rows, err = store.inline_offers(db, limit)
   if not rows then return nil, err end
-  for _, row in ipairs(rows) do
-    row.recipient = row.recipient:gsub('%x%x', function(hex)
-      return string.char(tonumber(hex, 16))
-    end)
-  end
+  for _, row in ipairs(rows) do decode_recipient(row) end
   return rows
 end
 
@@ -1379,6 +1397,7 @@ remuda._butler_mail = { mailbox = mailbox, queue = queue, accept_delivery = acce
   inline_candidates = inline_candidates, reserve_inline = reserve_inline,
   inline_offers = inline_offers, inline_offer_pending = inline_offer_pending,
   settle_inline_offer = settle_inline_offer, claim_inline_offer = claim_inline_offer,
+  record_inline_pty = record_inline_pty, recover_inline_pty = recover_inline_pty, clear_inline_pty = clear_inline_pty,
   inline_attempt = inline_attempt, confirm_inline = confirm_inline,
   inline_reserved = inline_reserved, release_inline = release_inline, complete_inline_unread = complete_inline_unread,
   operator_request = operator_request,

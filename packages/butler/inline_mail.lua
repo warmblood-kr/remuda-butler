@@ -4,6 +4,8 @@ local config = assert(remuda._butler_inline_mail_config)
 local principal, mail = config.principal, config.mail
 local BODY_BYTES = 2 * 1024
 local M = {}
+local pending = {}
+local recovery, recovery_cursor = nil, 0
 
 local function member()
   local caller = principal.core_caller()
@@ -137,6 +139,28 @@ local function owns_reservation(recipient, id)
   return not ok or reserved ~= false
 end
 
+local function finish_offer(agent, job, attempt, digest, mode, outcome, detail)
+  local recipient, alias, instance = job.recipient, agent.alias, job.instance_id
+  if outcome == 'definitely_not_written' then
+    return mail.release_inline(recipient, attempt) ~= 1 and 'uncertain' or nil, detail or 'not_written'
+  end
+  if outcome == 'submitted' or outcome == 'queued' then
+    if mail.complete_inline_unread(recipient, attempt) == 1 then return outcome end
+    return 'uncertain'
+  end
+  if outcome == 'presented' and config.bus.agents[alias] == agent
+      and agent.instance_id == instance and principal.live(agent) then
+    if mode == 'preview' then
+      if mail.complete_inline_unread(recipient, attempt) == 1 then return 'presented' end
+    elseif mode == 'full' and digest ~= '' then
+      local record = mail.inline_attempt(recipient, attempt)
+      if record and record.instance_id == instance and record.digest == digest
+          and mail.confirm_inline(recipient, attempt, record) then return 'presented' end
+    end
+  end
+  return 'uncertain', detail
+end
+
 -- A refusal keeps the durable copy unread. An uncertain result retains its
 -- attempt fence so the same message cannot be submitted twice.
 function M.present(agent, job)
@@ -160,28 +184,34 @@ function M.present(agent, job)
     if saved == nil then db_error('claim', err) end
     if saved == 1 then return attempt end
   end
-  local returned, outcome, mode, detail = pcall(config.receiver.offer, alias, agent, id, render, reserve, named_sender)
+  local recorded
+  local function still_unread(session)
+    if remuda._butler_inline_mail ~= M then return false end
+    local row = mail.operator_message(recipient, id)
+    local record = mail.inline_attempt(recipient, attempt)
+    if not row or row.is_read ~= 0 or not record or record.instance_id ~= instance
+        or record.confirmed ~= 0 then return false end
+    if not session then return true end
+    recorded = mail.record_inline_pty(attempt, session) == 1
+    return recorded and remuda._butler_inline_mail == M
+  end
+  local returned, outcome, mode, detail, ticket =
+    pcall(config.receiver.offer, alias, agent, id, render, reserve, named_sender, still_unread)
   if not returned then return attempt and 'uncertain' or false, 'transport_error' end
   if saved == 0 then return owns_reservation(recipient, id) and 'uncertain' or nil, 'offer_not_claimed' end
   if saved ~= 1 then return false, detail or 'offer_not_claimed' end
-  if outcome == 'definitely_not_written' then
-    return mail.release_inline(recipient, attempt) ~= 1 and 'uncertain' or nil, detail or 'not_written'
-  end
-  if outcome == 'submitted' or outcome == 'queued' then
-    if mail.complete_inline_unread(recipient, attempt) == 1 then return outcome end
-    return 'uncertain'
-  end
-  if outcome == 'presented' and config.bus.agents[alias] == agent
-      and agent.instance_id == instance and principal.live(agent) then
-    if mode == 'preview' then
-      if mail.complete_inline_unread(recipient, attempt) == 1 then return 'presented' end
-    elseif mode == 'full' and digest ~= '' then
-      local record = mail.inline_attempt(recipient, attempt)
-      if record and record.instance_id == instance and record.digest == digest
-          and mail.confirm_inline(recipient, attempt, record) then return 'presented' end
+  local function finish(status, reason)
+    local result, detail = finish_offer(agent, job, attempt, digest, mode, status, reason)
+    if recorded and status ~= 'uncertain' and result ~= 'uncertain' then
+      mail.clear_inline_pty(attempt)
     end
+    return result, detail
   end
-  return 'uncertain', detail
+  if outcome == 'pending' and type(ticket) == 'table' then
+    pending[recipient] = {job=job, ticket=ticket, finish=finish}
+    return 'pending'
+  end
+  return finish(outcome, detail)
 end
 
 local function current(agent, job)
@@ -194,7 +224,9 @@ local function run_offer(job)
   local agent = identity and config.bus.agents[identity.alias]
   trace_offer(job, "started")
   local result, reason
-  if current(agent, job) then
+  if pending[job.recipient] then
+    reason = 'input_in_progress'
+  elseif current(agent, job) then
     result, reason = M.present(agent, job)
   else
     reason = "session_unavailable"
@@ -213,6 +245,66 @@ function M.tick()
   end
   local job = jobs[1]
   if job and not pcall(run_offer, job) then trace_offer(job, 'error', 'offer_failed') end
+end
+
+local function finish_pending(recipient, attempt, status, reason)
+  pending[recipient] = nil
+  local ok, result, detail = pcall(attempt.finish, status, reason)
+  if not ok then trace_offer(attempt.job, 'uncertain', 'settlement_failed'); return end
+  trace_offer(attempt.job, result or 'left_in_inbox', detail)
+end
+
+-- A new image can observe an original host token. There is no path from
+-- recovery to prepare or commit, even if the host no longer has a receipt.
+local function poll_recovery()
+  local recover = remuda._inline_input_recover
+  if type(recover) ~= 'function' or recovery_cursor == nil then return end
+  if not recovery then
+    local rows = mail.recover_inline_pty(recovery_cursor, 1)
+    if not rows then return end
+    local row = rows[1]
+    if not row then recovery_cursor = nil; return end
+    if pending[row.recipient] then recovery_cursor = row.cursor; return end
+    local ok, ticket = pcall(recover, row.session_name, row.instance_id, row.attempt_id)
+    if ok and ticket then recovery = {row=row, ticket=ticket} end
+    return
+  end
+  local row, ticket = recovery.row, recovery.ticket
+  local status = ticket:poll()
+  if status == 'awaiting' then return end
+  if status == 'submitted' then
+    if mail.complete_inline_unread(row.recipient, row.attempt_id) == nil then return end
+  elseif status == 'definitely_not_written' then
+    if mail.release_inline(row.recipient, row.attempt_id) == nil then return end
+  end
+  if status == 'submitted' or status == 'definitely_not_written' then
+    mail.clear_inline_pty(row.attempt_id)
+  end
+  trace_offer(row, 'recovered_' .. status)
+  recovery, recovery_cursor = nil, row.cursor
+end
+
+function M.poll()
+  if remuda._butler_inline_mail ~= M then return end
+  if not pcall(poll_recovery) then config.trace('inline_recovery_error', 'poll_failed') end
+  for recipient, attempt in pairs(pending) do
+    local ok, status, reason = pcall(attempt.ticket.poll)
+    if not ok then
+      pcall(attempt.ticket.cancel)
+      finish_pending(recipient, attempt, 'uncertain', 'input_poll_failed')
+    elseif status ~= 'preparing' and status ~= 'awaiting' then
+      finish_pending(recipient, attempt, status, reason)
+    end
+  end
+end
+
+function M.stop()
+  if recovery then recovery.ticket:cancel(); recovery = nil end
+  recovery_cursor = 0
+  for recipient, attempt in pairs(pending) do
+    local ok, status, reason = pcall(attempt.ticket.cancel)
+    finish_pending(recipient, attempt, ok and status or 'uncertain', reason)
+  end
 end
 
 function M.tick_health()

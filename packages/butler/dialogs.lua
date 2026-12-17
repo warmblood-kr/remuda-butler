@@ -811,7 +811,7 @@ local function valid_notice(text, message_ids)
   return true
 end
 
-local function mail_terminal_send(alias, text, still_current, route)
+local function mail_terminal_send(alias, text, still_current, route, deliver)
   local guarded = route ~= 'legacy_notice'
   if butler.dialogs ~= M or not M._installed then return false, 'dialogs_unavailable' end
   if type(alias) ~= 'string' or alias == '' or (still_current ~= nil and type(still_current) ~= 'function') then
@@ -822,8 +822,8 @@ local function mail_terminal_send(alias, text, still_current, route)
   local originals = remuda._butler_dialog_originals
   local send = originals and originals.send
   if guarded then
-    if remuda._input_instance_bound_version ~= 1 then return false, 'send_unavailable' end
-    send = remuda._input_type_text_if_instance
+    if not deliver and remuda._input_instance_bound_version ~= 1 then return false, 'send_unavailable' end
+    send = deliver or remuda._input_type_text_if_instance
     if type(still_current) ~= 'function' then return false, 'invalid_notice' end
   end
   if type(send) ~= 'function' then return false, 'send_unavailable' end
@@ -922,6 +922,15 @@ local function mail_terminal_send(alias, text, still_current, route)
       return false, 'journal_generation_changed'
     end
   end
+  if deliver then
+    return true, deliver(name, again, text, {
+      recipient_id = rechecked.id, agent_instance = rechecked.instance_id,
+      instance = again, row_id = fresh_row.id,
+    }), function(status)
+      local result = ({submitted='transport_accepted', definitely_not_written='not_written'})[status]
+      audit(name, agent, state, 'automatic-mail-wakeup-result', 'send', result or 'uncertain')
+    end
+  end
   if guarded then
     -- The Core pins the instance for the entire write. Composer and attachment
     -- checks above are observations, so any unconfirmed write stays uncertain.
@@ -967,13 +976,48 @@ function M.fallback_notice_send(name, text, message_ids, still_current)
   end, 'fallback_notice')
 end
 
+local function guarded_inline_ticket(alias, text, still_current, attempt)
+  local accepted, ticket = mail_terminal_send(alias, text, still_current, 'inline',
+    function(name, instance, payload)
+      local idle_ms = math.floor((remuda._butler_notice_human_idle or 10) * 1000)
+      local ok, prepared = pcall(remuda._inline_input_prepare, name, instance, attempt, payload, idle_ms)
+      return ok and prepared or nil
+    end)
+  if not accepted then return 'definitely_not_written', ticket end
+  if not ticket then return 'definitely_not_written', 'host_prepare_refused' end
+
+  local report
+  local function poll()
+    local status, detail = ticket:poll()
+    if status == 'ready' then
+      local current, result, audit_result = mail_terminal_send(alias, text, still_current, 'inline',
+        function(name, _, _, target)
+          if not still_current(target, name) then
+            ticket:cancel()
+            return 'definitely_not_written'
+          end
+          -- A thrown commit cannot certify that the host received no request.
+          return ticket:commit()
+        end)
+      if not current then
+        ticket:cancel()
+        return 'definitely_not_written', result
+      end
+      report, status, detail = audit_result, result, nil
+    end
+    if report and status ~= 'awaiting' then report(status) end
+    return status, detail
+  end
+  return 'pending', nil, {poll=poll, cancel=function() return ticket:cancel() end}
+end
+
 local inline_input_taken = false
 function M.take_inline_terminal(owner)
   if inline_input_taken or owner ~= butler.send_policy or not M._installed then return end
   inline_input_taken = true
   -- The input policy holds this capability privately. Its durable reservation
   -- surrounds the final instance-bound write.
-  return function(alias, text, still_current)
+  return function(alias, text, still_current, attempt)
     if type(text) ~= 'string' or text == '' or #text > 2 * 1024 + 224 then
       return 'definitely_not_written', 'input_not_renderable'
     end
@@ -982,6 +1026,9 @@ function M.take_inline_terminal(owner)
     text = text:gsub('\r\n', '\n')
     if text:find('[%z\1-\9\11-\31\127]') or text:find('\194[\128-\159]') then
       return 'definitely_not_written', 'input_not_renderable'
+    end
+    if type(remuda._inline_input_prepare) == 'function' then
+      return guarded_inline_ticket(alias, text, still_current, attempt)
     end
     local sent, reason = mail_terminal_send(alias, text, still_current, 'inline')
     if sent then return 'submitted' end
