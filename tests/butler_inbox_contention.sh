@@ -70,7 +70,7 @@ good() {
 }
 ask butler initial
 good initial
-r butler send butler 'private audit anchor' >/dev/null
+if [[ "$mode" != pty ]]; then r butler send butler 'private audit anchor' >/dev/null; fi
 ask alice warm
 good warm
 
@@ -80,6 +80,7 @@ if [[ "$mode" == pty ]]; then
 #!/bin/sh
 stty raw -echo
 printf 'private PTY fixture ready\r\n'
+printf ready >"$IO_ROOT/writer-ready"
 dd bs=1 count=1 of="$IO_ROOT/first-byte" 2>/dev/null
 for i in $(seq 1 480); do
   [ ! -f "$IO_ROOT/released" ] || exit 0
@@ -88,9 +89,21 @@ done
 exit 1
 SH
   chmod 700 "$T/held-child"
-  r -e "remuda._butler_agent_builders.claude = function() return {'$T/held-child'} end
+  r -e "remuda._fixture_inline_tick = remuda._butler_inline_mail.tick
+    remuda._butler_inline_mail.tick = function() end
+    remuda._butler_agent_builders.claude = function() return {'$T/held-child'} end
     return remuda._butler_launch('claude', 'writer')" >/dev/null
-  wait_file "$T/first-byte"
+  wait_file "$T/writer-ready"
+  # Consume the bootstrap welcome before enabling the automatic route. The
+  # operation under test starts with a live, ready target and its own mail.
+  r -e 'local target = assert(remuda._butler_bus.agents.writer)
+    remuda._butler_mail.inbox(target.id)
+    remuda._butler_inline_mail.tick = remuda._fixture_inline_tick' >/dev/null
+  r butler send writer 'private PTY overlap fixture' >/dev/null
+  if ! wait_file "$T/first-byte"; then
+    grep inline_offer "$XDG_CONFIG_HOME/remuda/session-trace.log" | tail -14 >&2 || true
+    exit 1
+  fi
   pty_db=$(find "$XDG_STATE_HOME" -name inbox.db -type f -print)
   writer_attempt() {
     sqlite3 -cmd '.timeout 1000' "$pty_db" "SELECT p.attempt_id

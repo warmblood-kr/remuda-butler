@@ -994,16 +994,16 @@ local function guarded_inline_ticket(alias, text, still_current, attempt)
         function(name, _, _, target)
           if not still_current(target, name) then
             ticket:cancel()
-            return 'definitely_not_written'
+            return {'definitely_not_written', 'reservation_changed'}
           end
           -- A thrown commit cannot certify that the host received no request.
-          return ticket:commit()
+          return {ticket:commit()}
         end)
       if not current then
         ticket:cancel()
         return 'definitely_not_written', result
       end
-      report, status, detail = audit_result, result, nil
+      report, status, detail = audit_result, result[1], result[2]
     end
     if report and status ~= 'awaiting' then report(status) end
     return status, detail
