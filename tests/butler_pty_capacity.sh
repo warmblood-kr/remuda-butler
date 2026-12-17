@@ -31,7 +31,7 @@ for idx in {1..5}; do
   r -e "local row=remuda._ticket_fixture[$idx]
     row.ticket=remuda._inline_input_prepare('fixture-$idx',row.instance,('$idx'):rep(32),'single effect',10000)" >/dev/null
   for _ in {1..30}; do
-    state=$(r -e "return remuda._ticket_fixture[$idx].ticket:poll()")
+    state=$(r -e "local state=remuda._ticket_fixture[$idx].ticket:poll(); return state")
     [[ "$state" == ready ]] && break
     sleep 0.025
   done
