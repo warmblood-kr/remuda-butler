@@ -186,6 +186,14 @@ if [[ $(r -e 'return tostring(remuda.fs.read_regular_async ~= nil)') == true ]];
   ask butler file_report
   good file_report
   grep -q 'regular file report from Alice' "$T/file_report.json"
+  mkfifo "$member_cwd/no-writer"
+  r send alice ""$REMUDA_BIN" -s $S butler send-to-leader --file "$member_cwd/no-writer" >$T/fifo.log 2>&1; echo \$? >$T/fifo.rc"
+  ask butler fifo_overlap
+  good fifo_overlap
+  wait_file "$T/fifo.rc"
+  [[ $(cat "$T/fifo.rc") -ne 0 && $(cat "$T/fifo_overlap.ms") -lt 2000 ]]
+  grep -Eqi 'regular file|unsupported file type' "$T/fifo.log"
+  printf 'File without a writer refused; B=%s ms\n' "$(cat "$T/fifo_overlap.ms")"
   sampled=false
   for _ in $(seq 1 60); do
     sampled=$(r -e 'return tostring(remuda.daemon.cached_metrics() ~= nil)')
