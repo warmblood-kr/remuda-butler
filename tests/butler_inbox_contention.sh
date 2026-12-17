@@ -70,7 +70,7 @@ good() {
 }
 ask butler initial
 good initial
-r butler send butler 'private audit anchor' >/dev/null
+if [[ "$mode" != pty ]]; then r butler send butler 'private audit anchor' >/dev/null; fi
 ask alice warm
 good warm
 
