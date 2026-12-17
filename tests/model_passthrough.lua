@@ -103,4 +103,18 @@ for why, run in pairs({
     == "remuda _codex_tui --status S" .. mcp_tail and codex_probes == 2,
     "the launch after a " .. why .. " probe must probe again and get the MCP flags")
 end
+
+-- A current daemon supplies the path of its paired CLI. Neither launch
+-- capability nor sandbox forwarding needs to wait for another subprocess.
+remuda._butler_codex_config_supported = nil
+remuda._codex_config_launcher = "/installed/remuda"
+remuda.process.run = function() error("the installed launcher requires no help probe") end
+remuda._butler_agent_support.json_quote = function(path) return string.format("%q", path) end
+local paired = remuda._butler_agent_builders.codex({
+  name = "current-codex", token = "fixture", telemetry = {status_path = "/tmp/status"},
+  writable = {"/fixture/writable"},
+})
+assert(paired[1] == "/installed/remuda")
+local joined = table.concat(paired, " ")
+assert(joined:find("mcp_servers", 1, true) and joined:find('sandbox_workspace_write.writable_roots=["/fixture/writable"]', 1, true), joined)
 print("ok")
