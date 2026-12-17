@@ -124,13 +124,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     env:
-      REMUDA_SQL_CORE_REF: 8dc35489db53c6aebfdf3f5aa1fbd91614b2c281
+      REMUDA_SQL_CORE_REF: 0f0e5898361abbb2112ae2390a3596c069e49403
+      REMUDA_REQUIRE_CONVERSATION: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
           repository: warmblood-kr/remuda
-          ref: 8dc35489db53c6aebfdf3f5aa1fbd91614b2c281
+          ref: 0f0e5898361abbb2112ae2390a3596c069e49403
           path: remuda-sqlite-core
       - uses: actions/cache@v4
         with:
@@ -138,10 +139,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ${{ github.workspace }}/remuda-sqlite-core/target
-          key: ${{ runner.os }}-butler-sqlite-core-8dc35489db53c6aebfdf3f5aa1fbd91614b2c281
+          key: ${{ runner.os }}-butler-sqlite-core-0f0e5898361abbb2112ae2390a3596c069e49403
       - name: Build SQLite-capable core
         working-directory: remuda-sqlite-core
-        run: cargo build -p remuda-native --bin remuda
+        run: cargo build -p remuda-node --bin remuda --bin remuda-session-host
       - name: Verify migration and inbox use
         env:
           REMUDA_BIN: ${{ github.workspace }}/remuda-sqlite-core/target/debug/remuda

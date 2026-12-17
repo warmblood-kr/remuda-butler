@@ -44,7 +44,7 @@ start_daemon() {
   isolated_env_check_daemon
 }
 stop_daemon() {
-  "$REMUDA_BIN" -s "$S" stop -f --yes >/dev/null 2>&1 || true
+  isolated_env_stop >/dev/null 2>&1 || true
   wait "$ISOLATED_DAEMON_PID" 2>/dev/null || true
   ISOLATED_DAEMON_PID=
 }

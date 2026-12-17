@@ -48,7 +48,7 @@ grep -Eq 'missing|refusing to create' <<<"$out" \
 [[ ! -e "$db" && ! -e "$db-wal" && ! -e "$db-shm" ]] \
   || { echo "the shadow index created the database" >&2; exit 1; }
 
-"$REMUDA_BIN" -s "$S" stop -f --yes >/dev/null
+isolated_env_stop >/dev/null
 wait "$ISOLATED_DAEMON_PID" 2>/dev/null || true
 ISOLATED_DAEMON_PID=
 echo "shadow inbox open after activation/removal: PASS"

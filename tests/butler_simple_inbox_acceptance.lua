@@ -456,9 +456,10 @@ local function managed_peer_reply_cases(run)
   local replay = receive(wire,source)  assert(accepted.status=='accepted' and replay.status=='accepted' and replay.message_id==accepted.message_id)
   wire.text='Different body at the same ID'
   assert(receive(wire,source).status=='rejected')
+  assert(mail.is_unread(owner.id,wire.id), 'the accepted peer reply should start unread')
   local opened=run({kind='open',message_id=wire.id})
   assert(opened.from.id==actor.id and opened.in_reply_to==root.id and opened.thread_id==root.id)
-  assert(opened.text=='Managed peer reply' and mail.is_unread(owner.id,wire.id))
+  assert(opened.text=='Managed peer reply' and opened.is_read and not mail.is_unread(owner.id,wire.id))
   assert(assert(store.managed_thread(db,scope)).revision==2,'a reply replay revised thread membership')
   cluster.nodes, cluster._peer_inbox_validate = nodes, validate
 end

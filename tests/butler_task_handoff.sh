@@ -29,7 +29,7 @@ r() { "$REMUDA_BIN" -s "$S" "$@"; }
 cleanup() {
   local status=$?
   if ((status != 0)); then
-    for log in "$T/refusal" "$T/daemon.log"; do
+    for log in "$T/refusal" "$T/daemon.log" "$XDG_CONFIG_HOME/remuda/session-trace.log"; do
       if [[ -s "$log" ]]; then tail -25 "$log" >&2; fi
     done
   fi
