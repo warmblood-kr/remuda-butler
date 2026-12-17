@@ -1128,11 +1128,12 @@ local REPLY_CLI_SPEC = {
   name = "remuda butler",
   verbs = {
     reply = {
-      about = "Reply to the sender in the same thread. Example: remuda butler reply 01M... 'acknowledged'",
+      about = "Reply in the same thread. Group replies go to all participants by default.",
       options = {
         { long = "file", value = "PATH", help = "Read reply text from a file" },
         { long = "attach", value = "PATH", help = "Attach a file to the Matrix thread" },
-        { long = "all", help = "Reply to all participants in the group thread" },
+        { long = "all", help = "Explicitly reply to all participants in a group thread" },
+        { long = "author", help = "Reply only to the author of a group message" },
       },
       args = { { name = "MESSAGE_ID", help = "Message to reply to" },
         { name = "BODY", help = "Reply text or attachment caption", multiple = true, required = false } },
@@ -1142,7 +1143,7 @@ local REPLY_CLI_SPEC = {
 }
 command(70, "reply", "  remuda butler reply <message-id> <message...> | -\n"
   .. "  remuda butler reply --file PATH <message-id>\n"
-  .. "  remuda butler reply --all <message-id> <message...>\n"
+  .. "  remuda butler reply [--all|--author] <message-id> <message...>\n"
   .. "  remuda butler reply --attach PATH <message-id> [caption...]", function(args, caller)
   local report = cli_parser(REPLY_CLI_SPEC, args)
   if report.kind == "help" then return report.text end
@@ -1155,7 +1156,10 @@ command(70, "reply", "  remuda butler reply <message-id> <message...> | -\n"
   local words = { report.values.MESSAGE_ID }
   for _, word in ipairs(body_values or {}) do words[#words + 1] = word end
   local message_id = report.values.MESSAGE_ID
-  if report.values.all and report.values.attach then return remuda.fail("reply --all cannot attach a Matrix file", 2) end
+  if report.values.all and report.values.author then return remuda.fail("reply accepts only one of --all and --author", 2) end
+  if report.values.attach and (report.values.all or report.values.author) then
+    return remuda.fail("reply --attach is for Matrix replies and takes no group audience option", 2)
+  end
   if #words < 2 and not report.values.file and not report.values.attach then return nil end
   if report.values.attach then
     local caption = {}
@@ -1190,10 +1194,10 @@ command(70, "reply", "  remuda butler reply <message-id> <message...> | -\n"
     end
     local operator_inbox = remuda._butler_operator_inbox
     if not identity and operator_inbox and operator_inbox.enabled() then
-      local sent = operator_inbox.cli_reply(message_id, body)
+      local sent = operator_inbox.cli_reply(message_id, body, report.values.author)
       if sent then return sent end
     end
-    return remuda._butler_reply(identity or OPERATOR, message_id, body)
+    return remuda._butler_reply(identity or OPERATOR, message_id, body, report.values.author)
   end)
 end)
 local TASK_HANDOFF_USAGE = "  remuda butler task-handoff TASK_ID SESSION --instance ID --request-id ID [--json] <message...> | -"

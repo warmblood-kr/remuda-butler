@@ -552,13 +552,17 @@ function M.cli_mail_status(id)
   return remuda._butler_peer_outbox.report(id, owner().id)
 end
 
-function M.cli_reply(id, text)
+function M.cli_reply(id, text, author_only)
   local from = owner()
   if not config.identity.is_ulid(id) then return nil end
   local row, err = config.mail.operator_message(from.id, id)
   if err then error("cannot read the operator inbox: " .. tostring(err), 0) end
   if not row then return nil end
   local parent = remuda.json.decode(row.envelope)
+  if parent.mail_version == 3 then
+    local sent = remuda._butler_group_mail.reply(from, parent, text, author_only)
+    return "queued " .. sent.id .. " as a thread reply"
+  end
   local peer = parent.from.host:match("^cluster:(.+)$")
   if parent.peer_thread == 2 and peer then
     local target = remuda._butler_peer_outbox.target({node=peer, session=parent.from.session,

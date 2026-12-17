@@ -1303,7 +1303,7 @@ an uncertain outcome requires inspection before a new request.
       { id = "inbox", order = 60, verb = "inbox", usage = "  remuda butler inbox [name]",
         run = function(_, args, caller) return host._butler_command_run("inbox", args, caller) end },
       { id = "reply", order = 70, verb = "reply", usage = "  remuda butler reply <message-id> <message...> | - | --file PATH\n"
-          .. "  remuda butler reply --all <message-id> <message...>\n"
+          .. "  remuda butler reply [--all|--author] <message-id> <message...>\n"
           .. "  remuda butler reply <message-id> --attach PATH [caption...]",
         run = function(_, args, caller) return host._butler_command_run("reply", args, caller) end },
       { id = "task-handoff", order = 74, verb = "task-handoff",

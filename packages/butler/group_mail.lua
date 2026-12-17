@@ -120,9 +120,7 @@ local function stage_reply(sender, original, recipients, text, record)
     in_reply_to=original.id, references=reply_references(original)}, record, "reply_all")
 end
 
-function M.reply_author(sender, original, text)
-  operator.pin_local_reply_sender(sender)
-  if not sender.instance_id then error("group replies require the registered session's exact instance", 0) end
+local function reply_author(sender, original, text)
   local managed = remuda._butler_managed_threads
   local sent = managed and managed.send(sender, {kind="reply_author", text=text}, original)
   if not sent then
@@ -130,7 +128,7 @@ function M.reply_author(sender, original, text)
     add(resolve_prior(original.from), "to", sender, recipients, {})
     sent = stage_reply(sender, original, recipients, text_body(text))
   end
-  return {id=sent.message_id, group_reply=true}
+  return sent
 end
 
 local function prior_recipients(original, sender)
@@ -146,8 +144,8 @@ local function prior_recipients(original, sender)
   return recipients, includes_sender
 end
 
-local function reply_all(sender, request)
-  local original = held_message(sender, request.message_id)
+local function reply_all(sender, request, original)
+  original = original or held_message(sender, request.message_id)
   if original.mail_version ~= 3 then error("reply-all needs a group message", 0) end
   local managed = remuda._butler_managed_threads
   if managed then
@@ -158,6 +156,20 @@ local function reply_all(sender, request)
   local record, existing = request_record(sender, request.request_id, {3, "reply_all", original.id}, text)
   if existing then return {message_id=existing} end
   return stage_reply(sender, original, prior_recipients(original, sender), text, record)
+end
+
+function M.reply(sender, original, text, author_only)
+  if sender.kind ~= "operator" then
+    operator.pin_local_reply_sender(sender)
+    if not sender.instance_id then error("group replies require the registered session's exact instance", 0) end
+  end
+  local sent
+  if author_only then
+    sent = reply_author(sender, original, text)
+  else
+    sent = reply_all(sender, {kind="reply_all", message_id=original.id, text=text}, original)
+  end
+  return {id=sent.message_id, group_reply=true}
 end
 
 local function selected_participant(original, spec)
