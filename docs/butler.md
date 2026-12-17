@@ -493,9 +493,14 @@ with `remuda butler inbox MESSAGE_ID`. Older native assignments without a sent
 copy can still serve as the handoff anchor if their recipient delivery survives.
 
 Use the same request ID, target and text to retry a submission. A queued result
-confirms the new message is in the recipient Inbox. The recipient can open it
-from their Inbox and reply there. Record result acceptance with an explicit reply. A handoff leaves any existing
-assignment, private mail, schedules and approvals in their original custody.
+confirms the new message is in the recipient Inbox. Add `--json` to get an
+`inbox: "committed"` receipt with the handoff ID, original assignment ID, and
+the recipient identity and instance recorded for this handoff. Retries return
+the stored receipt even if the session has since changed. Notification,
+execution, and acceptance of the work itself have their own evidence. The
+recipient can reply from their Inbox, and a lead can accept a result with an
+explicit reply. A handoff leaves existing assignments, private mail, schedules
+and approvals in their original custody.
 This command uses the local SQLite Inbox and pins the new recipient to the
 selected session instance.
 
