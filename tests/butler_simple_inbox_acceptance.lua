@@ -556,14 +556,7 @@ local function group_mail_cases()
   f:close()
   local separate=run({kind='send_many',request_id='group-admission-root',recipients=recipients,
     text='A separate group to expand'}).message_id
-  if remuda._butler_thread_actions.supports_wire() then
-    thread_admission_cases(run,separate,a,b,c)
-  else
-    local admitted, reason = pcall(run, {kind='thread_admit', message_id=separate, text='Try to invite',
-      recipients={{role='to',session=c.session_name,instance_id=c.instance_id}}})
-    assert(not admitted and tostring(reason):find('managed threads are unavailable', 1, true), tostring(reason))
-    assert(not mail.operator_message(c.id,separate), 'unsupported admission exposed the original message')
-  end
+  thread_admission_cases(run,separate,a,b,c)
   managed_peer_reply_cases(run)
 end
 
