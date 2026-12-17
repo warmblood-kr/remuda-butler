@@ -46,7 +46,11 @@ isolated_env_check_daemon
 run_fixture() { r -e "return (assert(loadfile([[$REPO/tests/fixtures/task_handoff.lua]])))('$1')"; }
 run_fixture boot >/dev/null
 run_fixture launch >/dev/null
-bob_instance=$(run_fixture selected)
+bob_instance=
+for _ in $(seq 80); do
+  if bob_instance=$(run_fixture selected 2>"$T/refusal") && [[ -n "$bob_instance" ]]; then break; fi
+  sleep 0.1
+done
 [[ -n "$bob_instance" ]]
 root=$(r butler send alice 'original operator brief' | awk '/^queued / {print $2}')
 [[ -n "$root" ]]

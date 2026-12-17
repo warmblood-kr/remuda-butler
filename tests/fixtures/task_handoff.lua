@@ -31,8 +31,9 @@ if phase == "launch" then
   return remuda._butler_launch("codex", "bob", nil, "butler")
 end
 if phase == "selected" then
-  assert(bus.agents.alice.instance_id, "Alice is not a bound session")
-  local instance = assert(bus.agents.bob.instance_id, "Bob is not a bound session")
+  local alice, bob = bus.agents.alice, bus.agents.bob
+  assert(alice and alice.instance_id, "Alice is not a bound session")
+  local instance = assert(bob and bob.instance_id, "Bob is not a bound session")
   return instance
 end
 if phase == "block" then
