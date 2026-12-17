@@ -418,6 +418,51 @@ local function thread_admission_cases(run, group_root, a, b, c)
   cluster.nodes=nodes
 end
 
+local function managed_peer_reply_cases(run)
+  local self, source = 'SHA256:'..('P'):rep(43), 'SHA256:'..('Q'):rep(43)
+  local cluster, config = remuda.cluster, remuda._butler_managed_threads_config
+  local nodes, validate = cluster.nodes, cluster._peer_inbox_validate
+  cluster.nodes = function() return {{fingerprint=self,self=true},{fingerprint=source}} end
+  cluster._peer_inbox_validate = function() return true end
+  local owner = remuda._butler_operator_inbox.configured_owner()
+  local peer = remuda._butler_group_peer
+  local actor = {node=source,kind='session',id='01ARZ3NDEKTSV4RRFFQ69G5FAY',
+    session='peer-reply',instance_id='peer-reply-instance'}
+  local store = config.simple.store
+  local root_id = mail.new_message_id()
+  local scope = self..'/'..root_id
+  local root = assert(mail.queue_logical(owner,
+    {{address=peer.local_address(actor,self),role='to',deliver=false}},'Managed root',
+    {id=root_id,subject='Managed subject',thread_view=root_id,thread_scope=scope}))
+  local state = remuda._butler_thread_membership.new(peer.wire_address(owner,self),{actor})
+  state.members[2].pending = root.id
+  local function head(revision)
+    return {scope=scope,previous_revision=revision,state=remuda.json.encode(state)}
+  end
+  assert(store.update_managed_thread(db,head(0)))
+  local stand_in=setmetatable({_butler_managed_threads_config=setmetatable(
+    {principal={core_caller=function() return {kind='peer_inbox'} end}},{__index=config})},{__index=remuda})
+  assert(loadfile(os.getenv('XDG_DATA_HOME')..'/remuda/mods/butler/packages/butler/managed_threads.lua','t',
+    setmetatable({remuda=stand_in},{__index=_ENV})))()
+  local receive = stand_in._butler_managed_threads.receive
+  local wire = {operation='reply_author',id=mail.new_message_id(),target_node=self,scope=scope,from=actor,
+    parent=root.id,text='Managed peer reply'}
+  local ok, why = pcall(receive,wire,source)
+  assert(not ok and tostring(why):find('not yet confirmed; retry',1,true),tostring(why))
+  assert(not store.thread_command_receipt(db,source,wire.id))
+  state.members[2].pending = nil
+  assert(store.update_managed_thread(db,head(1)))
+  local accepted = receive(wire,source)
+  local replay = receive(wire,source)  assert(accepted.status=='accepted' and replay.status=='accepted' and replay.message_id==accepted.message_id)
+  wire.text='Different body at the same ID'
+  assert(receive(wire,source).status=='rejected')
+  local opened=run({kind='open',message_id=wire.id})
+  assert(opened.from.id==actor.id and opened.in_reply_to==root.id and opened.thread_id==root.id)
+  assert(opened.text=='Managed peer reply' and mail.is_unread(owner.id,wire.id))
+  assert(assert(store.managed_thread(db,scope)).revision==2,'a reply replay revised thread membership')
+  cluster.nodes, cluster._peer_inbox_validate = nodes, validate
+end
+
 local function group_mail_cases()
   local run=remuda._butler_operator_mail
   local marker=os.getenv('XDG_DATA_HOME')..'/group-mail.json'
@@ -511,6 +556,7 @@ local function group_mail_cases()
   local separate=run({kind='send_many',request_id='group-admission-root',recipients=recipients,
     text='A separate group to expand'}).message_id
   thread_admission_cases(run,separate,a,b,c)
+  managed_peer_reply_cases(run)
 end
 
 local function peer_group_topic_cases()
@@ -729,6 +775,20 @@ local function automatic_inline_cases()
     allowlisted_human=true, from_agent=false})
   inline.tick()
   assert(presentations[trusted]:find('message from @owner:example (Matrix)',1,true) and not notices[trusted])
+  local reply_delivery={from=matrix_sender,to=agent.alias,text='A reply in the same Matrix thread',
+    in_reply_to=trusted,references={trusted},
+    matrix={sender=matrix_sender.alias,room_id='!test:example',event_id='trusted-reply',
+      thread_root='trusted',in_reply_to='trusted',trusted=true,allowlisted_human=true,from_agent=false}}
+  local offer_pending=mail.inline_offer_pending
+  mail.inline_offer_pending=function() error('injected post-commit notice lookup failure') end
+  local reply=assert(remuda.emit_until_success('butler/deliver',reply_delivery))
+  mail.inline_offer_pending=offer_pending
+  assert(reply.id and mail.is_unread(agent.id,reply.id),'notice lookup lost an accepted unread reply')
+  local row=assert(mail.operator_message(agent.id,reply.id))
+  local envelope=remuda.json.decode(row.envelope)
+  assert(row.body==reply_delivery.text and envelope.in_reply_to==trusted and envelope.references[1]==trusted)
+  assert(remuda.emit_until_success('butler/deliver',reply_delivery).id==reply.id,'same event created another reply')
+  assert(mail.inbox(agent.id,{only=reply.id}):find(reply_delivery.text,1,true))
   local guest=stored('External Matrix content',matrix_sender,{sender=matrix_sender.alias, room_id='!test:example', event_id='guest', trusted=false,
     allowlisted_human=false, from_agent=false})
   inline.tick()

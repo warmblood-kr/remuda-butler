@@ -1865,7 +1865,9 @@ return function(matrix, pinned_hostname)
       -- The SQLite inbox store is not the OS secure store. Marking a delivered
       -- message read is an ordinary write; its `mark_read` name is not a
       -- credential read.
-      if line:find("simple%.store%.mark_read", 1) then return false end
+      line = line:gsub("simple%.store%.mark_read%s*%(", "inbox_write(")
+        :gsub("simple%.store%.mark_peer_read%s*%(", "inbox_write(")
+        :gsub("simple%.store%.mark_thread_read%s*%(", "inbox_write(")
       return line:find("[%._]get%f[^%w_]") ~= nil or line:find("[%._]read%f[^%w_]") ~= nil
         or line:find("[\"']get[\"']") ~= nil or line:find("[\"']read[\"']") ~= nil
     end
@@ -1876,6 +1878,10 @@ return function(matrix, pinned_hostname)
     assert(not reads_store("system.credential_put(name, secret)") and not reads_store("file:read('*a')"))
     assert(not reads_store('config.simple.store.mark_read(db, "aa", "A", true, "01X")'),
       "the inbox read-marking write must not look like a credential read")
+    assert(not reads_store('simple.store.mark_peer_read(db, who, id, receipt_id)'),
+      "the peer inbox read-marking write must not look like a credential read")
+    assert(not reads_store('simple.store.mark_thread_read(db, who, thread, through_seq)'))
+    assert(reads_store('simple.store.mark_read(db, who, id, store.get(name))'))
     -- The file list comes from tests/butler_matrix_relay.sh: Lua here runs no shell,
     -- and this core's remuda.fs has no directory listing.
     local listing = os.getenv("BUTLER_LUA_FILES") or ""

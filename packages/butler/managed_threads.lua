@@ -2,8 +2,8 @@
 -- writes to it and store only mailbox-authorized deliveries.
 local config = assert(remuda._butler_managed_threads_config)
 local mail, simple = config.mail, config.simple
-local peer, group = remuda._butler_group_peer, remuda._butler_group_mail
-local model, actions = remuda._butler_thread_membership, remuda._butler_thread_actions
+local peer, group = config.peer, config.group
+local model, actions = config.membership, config.actions
 local M = {}
 if not simple or not actions.supports_wire() then
   remuda._butler_managed_threads = nil
@@ -417,6 +417,41 @@ local function visible_to(parent, actor, self)
   return false
 end
 
+-- Conversation admission uses the authority's head and the sender's exact
+-- delivery receipts. The peer adapter checks and reconciles command replays.
+local function peer_reply_membership(scope, actor)
+  local revision, state = head(scope)
+  if not state or state.replica or state.phase == "blocked" then return end
+  if state.phase then error("thread participation is being prepared; retry", 0) end
+  local receipts = cache_delivery_receipts()
+  if not model.may_reply(state, actor, accepted(receipts)) then
+    for _, member in ipairs(state.members) do
+      local address = member.address
+      if member.pending and address.node == actor.node and address.session == actor.session and
+          address.instance_id == actor.instance_id and not receipts(member.pending, address) then
+        error("thread admission delivery is not yet confirmed; retry", 0)
+      end
+    end
+    return
+  end
+  return revision, state, receipts
+end
+
+local function peer_reply_parent(scope, root, parent_id, actor, self, allow_root_fallback)
+  if not config.identity.is_ulid(parent_id) then return end
+  local row = read(store.logical_message(db, parent_id))
+  -- A v3 private reply between peers may be absent from the authority.
+  -- The current recipient can still reply to the witnessed root without
+  -- sharing that older private message with this node.
+  if not row and allow_root_fallback then row = read(store.logical_message(db, root)) end
+  local parent = row and remuda.json.decode(row.envelope)
+  if not parent or parent.mail_version ~= 3 or
+      (parent.thread_scope ~= scope and not
+        (((parent.references or {})[1] or parent.id) == root and not parent.thread_scope)) or
+      not visible_to(parent, actor, self) then return end
+  return parent
+end
+
 local function receive_reply(wire, source, self, root)
   local actor = wire.from
   if not peer.address_valid(actor) or not actor.id or actor.node ~= source then return "rejected" end
@@ -431,31 +466,11 @@ local function receive_reply(wire, source, self, root)
     if prior.metadata == metadata and prior.body == text then return "accepted" end
     return "rejected"
   end
-  local revision, state = head(wire.scope)
-  if not state or state.replica or state.phase == "blocked" then return "rejected" end
-  if state.phase then error("thread participation is being prepared; retry", 0) end
-  local receipts = cache_delivery_receipts()
-  if not model.may_reply(state, actor, accepted(receipts)) then
-    for _, member in ipairs(state.members) do
-      local address = member.address
-      if member.pending and address.node == actor.node and address.session == actor.session and
-          address.instance_id == actor.instance_id and not receipts(member.pending, address) then
-        error("thread admission delivery is not yet confirmed; retry", 0)
-      end
-    end
-    return "rejected"
-  end
-  if not config.identity.is_ulid(wire.parent) then return "rejected" end
-  local row = read(store.logical_message(db, wire.parent))
-  -- A v3 private reply between peers may be absent from the authority.
-  -- The current recipient can still reply to the witnessed root without
-  -- sharing that older private message with this node.
-  if not row and not author_only and wire.selected == nil then row = read(store.logical_message(db, root)) end
-  local parent = row and remuda.json.decode(row.envelope)
-  if not parent or parent.mail_version ~= 3 or
-      (parent.thread_scope ~= wire.scope and not
-        (((parent.references or {})[1] or parent.id) == root and not parent.thread_scope)) or
-      not visible_to(parent, actor, self) then return "rejected" end
+  local revision, state, receipts = peer_reply_membership(wire.scope, actor)
+  if not state then return "rejected" end
+  local parent = peer_reply_parent(wire.scope, root, wire.parent, actor, self,
+    not author_only and wire.selected == nil)
+  if not parent then return "rejected" end
   local selection
   if author_only then
     selection = author_selection(parent, self)

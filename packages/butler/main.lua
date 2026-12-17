@@ -694,9 +694,7 @@ local function inbox_delivery(message)
   elseif message.kind == "forward" then
     delivered, why = mail.forward_delivery(message)
   else
-    delivered, why = queue_message(message.from, message.to, message.text, message.subject,
-      message.in_reply_to, message.references, message.matrix, nil,
-      {input_target=message.input_target}, message.operator_request)
+    delivered, why = mail.accept_delivery(message)
   end
   if not delivered then
     message.delivery_error = why
@@ -720,9 +718,7 @@ local function deliver_message(message)
   if message.kind == "forward" then
     delivered, why = mail.forward_delivery(message)
   else
-    delivered, why = queue_message(message.from, message.to, message.text, message.subject,
-      message.in_reply_to, message.references, message.matrix, nil,
-      {input_target=message.input_target}, message.operator_request)
+    delivered, why = mail.accept_delivery(message)
   end
   if not delivered then error(why or "no Butler channel installed (try remuda-butler-inbox)", 0) end
   return notify_mail_delivery(message, delivered)
@@ -776,11 +772,14 @@ remuda._butler_group_peer_config = {
   operator = remuda._butler_operator_inbox, notify = remuda._butler_cluster_mail_config.notify,
 }
 remuda.exec("butler/group_peer")
+remuda.exec("butler/thread_membership")
 remuda._butler_managed_threads_config = {
   principal = caller_principal, identity = identity, mail = mail, simple = simple,
+  peer = assert(remuda._butler_group_peer), group = assert(remuda._butler_group_mail),
+  membership = assert(remuda._butler_thread_membership),
 }
-remuda.exec("butler/thread_membership")
 remuda.exec("butler/thread_actions")
+remuda._butler_managed_threads_config.actions = assert(remuda._butler_thread_actions)
 remuda.exec("butler/managed_threads")
 remuda._butler_read_receipts_config = {
   simple = simple,

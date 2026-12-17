@@ -536,6 +536,34 @@ local MEDIA_MSGTYPES = {
   ["m.video"] = "video", ["m.audio"] = "audio",
 }
 
+local TEXT_MSGTYPES = { ["m.text"] = true, ["m.notice"] = true, ["m.emote"] = true }
+
+local function untrusted_sender_rejection(sender, media_kind)
+  if not valid_mxid(sender) or #sender > 255 or sender:find("[^\33-\126]") then
+    return "invalid_sender"
+  end
+  if media_kind then return "untrusted_media" end
+end
+
+local function mail_rejection(event_id, event, content, allowed_senders)
+  if event_id == "" then return "missing_event_id" end
+  if event.type ~= "m.room.message" then return "unsupported_event_type" end
+  local sender = event.sender
+  if type(sender) ~= "string" or sender == "" then return "missing_sender" end
+
+  local media_kind = MEDIA_MSGTYPES[content.msgtype]
+  if not allowed_senders[sender] then
+    local reason = untrusted_sender_rejection(sender, media_kind)
+    if reason then return reason end
+  end
+  if media_kind then
+    if media_uri(content) == nil then return "unsupported_message_type" end
+  elseif not TEXT_MSGTYPES[content.msgtype] then
+    return "unsupported_message_type"
+  end
+  if type(content.body) ~= "string" then return "missing_text_body" end
+end
+
 local function media_mail_body(content, kind)
   local info = type(content.info) == "table" and content.info or {}
   local filename = type(content.filename) == "string" and content.filename or content.body
@@ -2438,21 +2466,7 @@ function relay.new(options)
             route_mail = true
           end
           if route_mail then
-          local reason
-          if event_id == "" then reason = "missing_event_id"
-          elseif ev.type ~= "m.room.message" then reason = "unsupported_event_type"
-          elseif type(ev.sender) ~= "string" or ev.sender == "" then reason = "missing_sender"
-          elseif not cfg.allowed_senders[ev.sender]
-              and (not valid_mxid(ev.sender) or #ev.sender > 255 or ev.sender:find("[^\33-\126]")) then
-            reason = "invalid_sender"
-          elseif not cfg.allowed_senders[ev.sender] and MEDIA_MSGTYPES[content.msgtype] then
-            reason = "untrusted_media"
-          elseif MEDIA_MSGTYPES[content.msgtype] and media_uri(content) == nil then
-            reason = "unsupported_message_type"
-          elseif content.msgtype ~= "m.text" and content.msgtype ~= "m.notice" and content.msgtype ~= "m.emote"
-              and not MEDIA_MSGTYPES[content.msgtype] then
-            reason = "unsupported_message_type"
-          elseif type(content.body) ~= "string" then reason = "missing_text_body" end
+          local reason = mail_rejection(event_id, ev, content, cfg.allowed_senders)
           if reason then
             diagnostic("error", "conversion_failed", event_id)
             quarantine_event(ev, reason)

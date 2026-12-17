@@ -899,7 +899,7 @@ local function test_allowlisted_media_without_url_is_quarantined()
   relay._response({ next_batch = "s1", rooms = { join = {
     ["!room:example.org"] = { timeline = { events = {
       { type = "m.room.message", event_id = "$no-url-image", sender = "@alice:example.org",
-        content = { msgtype = "m.image", body = "image without a media URL" } },
+        content = { msgtype = "m.image" } },
     } } },
   } } }, "/_matrix/client/v3/sync")
   local quarantined = relay:quarantine_list()
@@ -4503,7 +4503,9 @@ local function test_rx_untrusted_media_quarantined()
   local dir, path = rx_fixture()
   rx_with_dir(dir, function()
     local relay, client, delivered = rx_relay(path)
-    rx_sync(client, HOME, { rx_msg("$s-img", STRANGER, "x.png", nil, "m.image"),
+    local malformed_image = rx_msg("$s-img", STRANGER, nil, nil, "m.image")
+    malformed_image.content.url = nil
+    rx_sync(client, HOME, { malformed_image,
       rx_msg("$p-file", RX_PREFIX, "x.pdf", nil, "m.file"),
       rx_msg("$o-img", OWNER, "ok.png", nil, "m.image") })
     assert(rx_find(delivered, "$o-img"), "allowlisted media is still delivered")
@@ -4815,7 +4817,9 @@ local function test_rx_invalid_sender_quarantined()
     local failures = {}
     for _, case in ipairs(bad) do
       local id = "$bad-" .. case[1]
-      rx_sync(client, HOME, { rx_msg(id, case[2], "hello") })
+      local malformed_image = rx_msg(id, case[2], nil, nil, "m.image")
+      malformed_image.content.url = nil
+      rx_sync(client, HOME, { malformed_image })
       if rx_find(delivered, id) then failures[#failures + 1] = case[1] .. ": delivered" end
       local item = rx_find(relay:quarantine_list(), id)
       if not (item and item.reason == "invalid_sender") then

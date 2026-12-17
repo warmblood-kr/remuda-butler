@@ -32,6 +32,7 @@ local function publish_graph(host, options)
   }
   host._butler_notice = notice
   host._butler_notice_config = { bus = host._butler_bus }
+  host._butler_inbox_delivery = function(message) return message end
 end
 
 local function fixture(options)
@@ -133,6 +134,36 @@ test("cached resume restores the last-good notification graph", function()
   assert(host.butler.native_dispatch == dispatch, "dispatch reference lost")
   assert(host.butler.matrix == matrix, "matrix reference lost")
   assert(host._butler_notice == notice, "notice owner reference lost")
+end)
+
+test("incomplete Inbox candidate leaves the live delivery hook callable after rollback", function()
+  local host = fixture()
+  local current, state = declaration(host), {}
+  current.commands(state)
+  current.start(state)
+  local delivery = host._butler_inbox_delivery
+  local hook
+  for _, entry in ipairs(current.hooks) do
+    if entry.event == "butler/deliver" then hook = entry.run end
+  end
+  assert(hook, "the Inbox delivery hook is registered")
+  local message = { id = "stored" }
+  current.stop(state)
+  local exec = host.exec
+  host.exec = function(name)
+    exec(name)
+    if name == "butler/main" then host._butler_inbox_delivery = delivery end
+  end
+  local candidate = declaration(host)
+  local loaded, why = pcall(candidate.commands, {})
+  assert(not loaded and tostring(why):find("Inbox delivery", 1, true), tostring(why))
+  host._butler_inbox_delivery = function() error("rejected candidate callback ran") end
+  current.resume(state)
+  assert(host._butler_inbox_delivery == delivery and hook(nil, message) == message)
+  host.exec = exec
+  local corrected = declaration(host)
+  corrected.commands(state)
+  assert(host._butler_inbox_delivery ~= delivery, "corrected load did not bind a new delivery")
 end)
 
 test("failed bootstrap does not mark boot complete", function()
