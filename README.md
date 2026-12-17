@@ -55,8 +55,10 @@ with `remuda butler inbox` or `remuda butler inbox MESSAGE_ID`. Replies from a
 registered session use the existing `remuda butler reply MESSAGE_ID TEXT`.
 To start a new conversation with the local user, a registered session can use
 `remuda butler send-to-user --subject TEXT MESSAGE`.
-In a local group conversation, `remuda butler reply --all MESSAGE_ID MESSAGE`
-addresses the sender and the To and CC participants, excluding the caller.
+In a group conversation, `remuda butler reply MESSAGE_ID MESSAGE` replies to
+all participants except the caller. Managed threads use the current roster.
+`--all` also requests a group reply, and `--author` replies only to the author
+of that message in the same thread.
 A registered session can start a separate discussion with the same recipients
 using `remuda butler new-topic ROOT --subject 'Next subject' 'Message'`. Use the
 original group message ID from your inbox. The command prints a queued message

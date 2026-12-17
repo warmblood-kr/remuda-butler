@@ -506,7 +506,10 @@ local function group_mail_cases()
     'one To recipient read changed CC state')
   local states=run({kind='open',message_id=root}).recipients
   assert(states[1].is_read==true and states[2].is_read==false,'sender saw incorrect recipient states')
-  local reply=run({kind='reply_all',message_id=root,text='Group answer'}).message_id
+  local summary=remuda._butler_command_run('reply',{'reply',root,'Group answer'},{kind='outside'})
+  local reply=assert(summary:match('^queued (%S+)'),summary)
+  assert(mail.is_unread(a.id,reply) and mail.is_unread(b.id,reply),
+    'operator reply without --all must deliver to both To and CC')
   local page=run({kind='archive',thread_id=root,member_id=b.id})
   assert(page.messages[1].recipients[1].role=='to' and page.messages[1].recipients[2].role=='cc')
   assert(page.messages[2].message_id==reply and page.messages[2].in_reply_to==root)
@@ -631,10 +634,26 @@ local function peer_group_topic_cases()
 
   local nodes=remuda.cluster.nodes
   remuda.cluster.nodes=stand_in.cluster.nodes
-  local private=assert(remuda._butler_reply(agent.alias,root.id,'Only the original operator'):match('^queued (%S+)'))
+  local caller={kind='session',session=agent.session_name,instance_id=agent.instance_id}
+  local function cli_reply(args)
+    local summary=remuda._butler_command_run('reply',args,caller)
+    return assert(summary:match('^queued (%S+)'),summary)
+  end
+  local group_reply=cli_reply({'reply',root.id,'Reply to the group'})
+  local private=cli_reply({'reply','--author',root.id,'Only the original operator'})
   remuda.cluster.nodes=nodes
+  local deliveries=assert(db:query('SELECT node, payload FROM peer_group_outbox WHERE message_id=?',{group_reply}))
+  local expected={[owner_node]=owner.id,[source]=author.id}
+  assert(#deliveries==2,'plain group reply must target both participant nodes')
+  for _, delivery in ipairs(deliveries) do
+    local reply=remuda.json.decode(delivery.payload)
+    assert(reply.thread_id==root.id and reply.in_reply_to==root.id)
+    assert(#reply.recipients==1 and reply.recipients[1].id==expected[delivery.node])
+    expected[delivery.node]=nil
+  end
+  assert(not next(expected),'group reply missed an original participant')
   local pending=assert(db:query('SELECT node, payload FROM peer_group_outbox WHERE message_id=?',{private}))
-  assert(#pending==1 and pending[1].node==owner_node,'plain reply must only target the author node')
+  assert(#pending==1 and pending[1].node==owner_node,'author-only reply must only target the author node')
   local reply=remuda.json.decode(pending[1].payload)
   assert(reply.thread_id==root.id and reply.in_reply_to==root.id)
   assert(#reply.recipients==1 and reply.recipients[1].id==owner.id and reply.recipients[1].kind=='operator')

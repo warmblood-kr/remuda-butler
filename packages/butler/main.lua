@@ -1025,11 +1025,14 @@ local function deliver_reply(message)
   end
   return deliver_message(message)
 end
-function remuda._butler_reply(from, message_id, text)
+function remuda._butler_reply(from, message_id, text, author_only)
   local sender = sender_address(from)
   local group = remuda._butler_group_mail
+  local function deliver_group(caller, parent, body)
+    return group.reply(caller, parent, body, author_only)
+  end
   local message, err, recipient = mail.reply(sender, message_id, text, from == OPERATOR, deliver_reply,
-    remuda._butler_peer_outbox.reply, from ~= OPERATOR and group and group.reply_author)
+    remuda._butler_peer_outbox.reply, from ~= OPERATOR and group and deliver_group)
   if not message then error(err, 0) end
   local read_status = ""
   if from ~= OPERATOR then
@@ -1316,12 +1319,19 @@ remuda.tool(send_to_leader)
 remuda.tool{ name = "butler_report", about = "Old name of butler_send_to_leader.", args = send_to_leader.args, needs = send_to_leader.needs, run = send_to_leader.run }
 remuda.tool{
   name = "butler_reply",
-  about = "Reply to a Butler message by message_id: it goes to the original sender, even if it was forwarded to you. Without message_id, send to `to`.",
-  args = { message_id = "Message to reply to.", to = "Recipient, only without message_id.", text = "Reply body." },
+  about = "Reply in the same Butler thread. Group replies go to all participants by default. Direct replies go to the original sender, even after forwarding. Without message_id, send to `to`.",
+  args = { message_id = "Message to reply to.", to = "Recipient, only without message_id.", text = "Reply body.",
+    author_only = "Set to true to reply only to the author of a group message." },
   needs = { "text" },
   run = function(a, caller)
     local principal = caller_agent(caller)
-    if a.message_id then return remuda._butler_reply(principal, a.message_id, a.text) end
+    if a.message_id then
+      local author_only = a.author_only
+      if author_only == "true" then author_only = true elseif author_only == "false" then author_only = false end
+      if author_only ~= nil and type(author_only) ~= "boolean" then error("author_only must be true or false", 0) end
+      return remuda._butler_reply(principal, a.message_id, a.text, author_only)
+    end
+    if a.author_only ~= nil then error("author_only requires message_id", 0) end
     if not a.to then error("butler_reply needs message_id or to", 0) end
     return remuda._butler_send(principal, a.to, a.text)
   end,
