@@ -22,6 +22,7 @@ telemetry.codex = {
 function remuda._butler_codex_config_ok()
   local supported = remuda._butler_codex_config_supported
   if supported == nil then
+    if type(remuda._codex_config_launcher) == "string" then return true end
     local ok, result = false, "process.run unavailable"
     if remuda.process and type(remuda.process.run) == "function" then
       ok, result = pcall(remuda.process.run, { argv = { "remuda", "_codex_tui", "--help" }, timeout = 5 })
@@ -40,7 +41,7 @@ function remuda._butler_codex_config_ok()
 end
 
 builders.codex = function(spec)
-  local argv = { "remuda", "_codex_tui", "--status", spec.telemetry.status_path }
+  local argv = { remuda._codex_config_launcher or "remuda", "_codex_tui", "--status", spec.telemetry.status_path }
   if spec.model and spec.model ~= "" then argv[#argv + 1] = "--model"; argv[#argv + 1] = spec.model end
   -- Additive native flag: the core launcher binds and publishes after its
   -- owning-request capture. Old/off launches keep the exact previous argv.
