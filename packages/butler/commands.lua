@@ -146,7 +146,7 @@ local function stdin_message(caller)
   end
   return checked_message_body(body)
 end
-local function file_message(path, caller)
+local function allowed_message_file(path, reader, recheck)
   if type(path) ~= "string" or path == "" then error("--file needs a path", 0) end
   local absolute = path:sub(1, 1) == "/" or path:sub(1, 1) == "\\"
     or path:match("^%a:[/\\]") ~= nil
@@ -156,8 +156,12 @@ local function file_message(path, caller)
   if path:match("^/dev/") or path:match("^/proc/") then
     error("--file must be a regular file; for a pipe, use - and redirect stdin (Next: remuda butler send NAME - < FILE)", 0)
   end
-  local allowed, refusal = remuda._butler_file_for_caller(path, "--file ", true)
+  local allowed, refusal = (reader or remuda._butler_file_for_caller)(path, "--file ", true, recheck)
   if not allowed then error(refusal, 0) end
+  return allowed
+end
+local function file_message(path)
+  local allowed = allowed_message_file(path)
   local file, open_err = io.open(allowed, "rb")
   if not file then error("cannot read message file: " .. tostring(open_err), 0) end
   local body, read_err = file:read(MAX_MESSAGE_BYTES + 1)
@@ -165,6 +169,40 @@ local function file_message(path, caller)
   if read_err then error("cannot read message file: " .. tostring(read_err), 0) end
   return checked_message_body(body or "")
 end
+-- These local routes produce a single reply after their file is available.
+-- The older Core path remains available for existing installations.
+local function with_message_file(path, deliver)
+  if not (remuda.fs and remuda.fs.read_regular_async and remuda.every and remuda.pending) then
+    return deliver(file_message(path))
+  end
+  local reader = remuda._butler_capture_file_reader()
+  local allowed = allowed_message_file(path, reader)
+  local ticket, err = remuda.fs.read_regular_async(allowed, MAX_MESSAGE_BYTES)
+  if not ticket then error("cannot read message file: " .. tostring(err), 0) end
+  local timer
+  local response = remuda.pending({ timeout = 2, on_cancel = function()
+    if timer then timer:cancel() end
+  end })
+  local generation = remuda._butler_command_run
+  local started = remuda.clock()
+  timer = remuda.every(0.025, function()
+    local done, text, why = ticket:poll()
+    if not done and remuda.clock() - started < 1500 then return end
+    timer:cancel()
+    if not done or why then
+      return response:resolve(1, "", "cannot read message file: " .. (why or "read timed out"))
+    end
+    local ok, result = pcall(function()
+      if remuda._butler_command_run ~= generation then error("Butler reloaded before the message was sent", 0) end
+      if allowed_message_file(path, reader, true) ~= allowed then error("message file path changed", 0) end
+      return deliver(checked_message_body(text))
+    end)
+    if not ok then return response:resolve(1, "", tostring(result)) end
+    response:resolve(0, type(result) == "string" and result .. "\n" or "", "")
+  end)
+  return response
+end
+
 local function cli_result(callback)
   local ok, result = pcall(callback)
   if ok then return result end
@@ -879,7 +917,7 @@ command(40, "send", '  remuda butler send <to> <message...> | <to> - | --file PA
       return remuda.fail('send --file does not accept message words.\nUsage: remuda butler send --file PATH <to>\nExample: remuda butler send --file "$PWD/message.txt" lead\nNext: remuda butler send --help', 2)
     end
     to = report.values.TO
-    body = file_message(report.values.file, caller)
+    body = file_message(report.values.file)
   else
     to = report.values.TO
     if body_words[1] == "-" then
@@ -960,7 +998,9 @@ command(50, "send-to-leader", "  remuda butler send-to-leader [--done] <message.
       error(message, 0)
     end
     return cli_result(function()
-      return remuda._butler_report(from, file_message(file_path, caller), done or nil)
+      return with_message_file(file_path, function(body)
+        return remuda._butler_report(from, body, done or nil)
+      end)
     end)
   end
   return cli_result(function()
@@ -995,7 +1035,9 @@ command(55, "send-to-user", "  remuda butler send-to-user [--subject TEXT] <mess
     local text
     if report.values.file then
       if #words ~= 0 then error("send-to-user --file takes no message words", 0) end
-      text = file_message(report.values.file, caller)
+      return with_message_file(report.values.file, function(body)
+        return remuda._butler_operator_inbox.cli_send_to_user(body, report.values.subject)
+      end)
     elseif words[1] == "-" then
       if #words ~= 1 then error("stdin message form takes no extra arguments", 0) end
       text = stdin_message(caller)
@@ -1133,7 +1175,7 @@ command(70, "reply", "  remuda butler reply <message-id> <message...> | -\n"
   local body
   if report.values.file then
     if #body_words > 0 then return remuda.fail("reply --file takes only the message ID after PATH.\nNext: remuda butler reply --help", 2) end
-    body = file_message(report.values.file, caller)
+    body = file_message(report.values.file)
   elseif body_words[1] == "-" then
     if #body_words ~= 1 then return remuda.fail("stdin message form takes no extra arguments", 2) end
     body = stdin_message(caller)
@@ -1260,7 +1302,7 @@ command(100, "matrix", remuda.butler.matrix.cli_usage(), function(args, caller)
     return checked_message_body((body:gsub("\r?\n$", "")))
   end, function(path)
     -- `matrix send --file PATH`: the same bounded, caller-confined read as the mail verbs.
-    return (file_message(path, caller):gsub("\r?\n$", ""))
+    return (file_message(path):gsub("\r?\n$", ""))
   end)
 end)
 remuda._butler_command_run = function(verb, args, caller)

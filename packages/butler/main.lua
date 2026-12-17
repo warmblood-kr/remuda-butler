@@ -1288,8 +1288,9 @@ remuda.tool{
       local function active()
         return remuda._butler_mail == mail and pcall(remuda._caller_live, caller.session, caller.instance_id)
       end
-      if args.after ~= nil and not tostring(args.after):match("^%d+$") then error("invalid inbox cursor", 0) end
-      return inbox_async.read(simple, mail, id, tonumber(args.after) or 0, active)
+      local after = args.after == nil and 0 or math.tointeger(tonumber(args.after))
+      if not after or after < 0 then error("invalid inbox cursor", 0) end
+      return inbox_async.read(simple, mail, id, after, active)
     end
     return remuda._butler_inbox(principal, principal)
   end,
@@ -1735,8 +1736,20 @@ local function session_launch_cwd(session)
   end
   return matches == 1 and cwd or nil
 end
+local function caller_file_read(path, flag, pipe, caller)
+  return permissions.file_for_caller(path, caller, session_launch_cwd, realpath, flag, pipe, system.platform())
+end
 function remuda._butler_file_for_caller(path, flag, pipe)
-  return permissions.file_for_caller(path, core_caller(), session_launch_cwd, realpath, flag, pipe, system.platform())
+  return caller_file_read(path, flag, pipe, core_caller())
+end
+function remuda._butler_capture_file_reader()
+  local caller = core_caller()
+  return function(path, flag, pipe, recheck)
+    if recheck and caller and caller.kind == "session" then
+      remuda._caller_live(caller.session, caller.instance_id)
+    end
+    return caller_file_read(path, flag, pipe, caller)
+  end
 end
 -- The output of matrix download: -o PATH, or the default name when there is none.
 function remuda._butler_output_for_caller(path, name)

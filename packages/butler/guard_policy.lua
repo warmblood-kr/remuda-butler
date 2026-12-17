@@ -849,21 +849,15 @@ local function last_line(path)
   return tail:sub(back and (#tail - back + 2) or 1), nil, size
 end
 
--- ponytail: advisory lock via core's fs.lock, 1 s then unlocked so audit never blocks; an unlocked race forks the
--- chain, which verify reports. Per-process locks if that is ever seen.
+-- A concurrent audit writer keeps its lock. Report contention without
+-- holding the shared Lua thread or appending an uncoordinated audit record.
 local function locked(path, fn)
   if not (remuda.fs and type(remuda.fs.lock) == "function") then return fn() end
-  for _ = 1, 20 do
-    local ok, handle = pcall(remuda.fs.lock, path .. ".lock")
-    if ok and handle then
-      local ran, err = pcall(fn)
-      pcall(function() handle:release() end)
-      if not ran then error(err, 0) end
-      return
-    end
-    pcall(remuda.process.run, { argv = { "sleep", "0.05" }, timeout = 2 })
-  end
-  return fn()
+  local ok, handle = pcall(remuda.fs.lock, path .. ".lock")
+  if not ok or not handle then error("audit log is busy", 0) end
+  local ran, err = pcall(fn)
+  pcall(function() handle:release() end)
+  if not ran then error(err, 0) end
 end
 
 -- The line timestamps and the digest day use the production clock.
