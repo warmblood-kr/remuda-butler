@@ -456,9 +456,10 @@ local function managed_peer_reply_cases(run)
   local replay = receive(wire,source)  assert(accepted.status=='accepted' and replay.status=='accepted' and replay.message_id==accepted.message_id)
   wire.text='Different body at the same ID'
   assert(receive(wire,source).status=='rejected')
+  assert(mail.is_unread(owner.id,wire.id), 'the accepted peer reply should start unread')
   local opened=run({kind='open',message_id=wire.id})
   assert(opened.from.id==actor.id and opened.in_reply_to==root.id and opened.thread_id==root.id)
-  assert(opened.text=='Managed peer reply' and mail.is_unread(owner.id,wire.id))
+  assert(opened.text=='Managed peer reply' and opened.is_read and not mail.is_unread(owner.id,wire.id))
   assert(assert(store.managed_thread(db,scope)).revision==2,'a reply replay revised thread membership')
   cluster.nodes, cluster._peer_inbox_validate = nodes, validate
 end
@@ -555,7 +556,14 @@ local function group_mail_cases()
   f:close()
   local separate=run({kind='send_many',request_id='group-admission-root',recipients=recipients,
     text='A separate group to expand'}).message_id
-  thread_admission_cases(run,separate,a,b,c)
+  if remuda._butler_thread_actions.supports_wire() then
+    thread_admission_cases(run,separate,a,b,c)
+  else
+    local admitted, reason = pcall(run, {kind='thread_admit', message_id=separate, text='Try to invite',
+      recipients={{role='to',session=c.session_name,instance_id=c.instance_id}}})
+    assert(not admitted and tostring(reason):find('managed threads are unavailable', 1, true), tostring(reason))
+    assert(not mail.operator_message(c.id,separate), 'unsupported admission exposed the original message')
+  end
   managed_peer_reply_cases(run)
 end
 
