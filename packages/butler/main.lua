@@ -694,9 +694,7 @@ local function inbox_delivery(message)
   elseif message.kind == "forward" then
     delivered, why = mail.forward_delivery(message)
   else
-    delivered, why = queue_message(message.from, message.to, message.text, message.subject,
-      message.in_reply_to, message.references, message.matrix, nil,
-      {input_target=message.input_target}, message.operator_request)
+    delivered, why = mail.accept_delivery(message)
   end
   if not delivered then
     message.delivery_error = why
@@ -720,9 +718,7 @@ local function deliver_message(message)
   if message.kind == "forward" then
     delivered, why = mail.forward_delivery(message)
   else
-    delivered, why = queue_message(message.from, message.to, message.text, message.subject,
-      message.in_reply_to, message.references, message.matrix, nil,
-      {input_target=message.input_target}, message.operator_request)
+    delivered, why = mail.accept_delivery(message)
   end
   if not delivered then error(why or "no Butler channel installed (try remuda-butler-inbox)", 0) end
   return notify_mail_delivery(message, delivered)

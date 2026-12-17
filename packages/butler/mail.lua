@@ -1346,7 +1346,15 @@ local function confirm_inline(name, token, attempt)
   return true
 end
 
-remuda._butler_mail = { mailbox = mailbox, queue = queue, reply = reply, forward = forward, forward_delivery = deliver_forward, inbox = inbox, unread = unread, append = append,
+-- Accept an ordinary delivery into the recipient's mailbox. The caller owns
+-- routing and may request notification only after this returns a message.
+local function accept_delivery(delivery)
+  return queue(delivery.from, delivery.to, delivery.text, delivery.subject,
+    delivery.in_reply_to, delivery.references, delivery.matrix, nil,
+    { input_target = delivery.input_target }, delivery.operator_request)
+end
+
+remuda._butler_mail = { mailbox = mailbox, queue = queue, accept_delivery = accept_delivery, reply = reply, forward = forward, forward_delivery = deliver_forward, inbox = inbox, unread = unread, append = append,
   reply_context = reply_context, read_replied_message = read_replied_message,
   operator_page = operator_page, operator_topics = operator_topics, operator_message = operator_message,
   operator_reply_events = operator_reply_events,

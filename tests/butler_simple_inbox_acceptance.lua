@@ -729,6 +729,20 @@ local function automatic_inline_cases()
     allowlisted_human=true, from_agent=false})
   inline.tick()
   assert(presentations[trusted]:find('message from @owner:example (Matrix)',1,true) and not notices[trusted])
+  local reply_delivery={from=matrix_sender,to=agent.alias,text='A reply in the same Matrix thread',
+    in_reply_to=trusted,references={trusted},
+    matrix={sender=matrix_sender.alias,room_id='!test:example',event_id='trusted-reply',
+      thread_root='trusted',in_reply_to='trusted',trusted=true,allowlisted_human=true,from_agent=false}}
+  local offer_pending=mail.inline_offer_pending
+  mail.inline_offer_pending=function() error('injected post-commit notice lookup failure') end
+  local reply=assert(remuda.emit_until_success('butler/deliver',reply_delivery))
+  mail.inline_offer_pending=offer_pending
+  assert(reply.id and mail.is_unread(agent.id,reply.id),'notice lookup lost an accepted unread reply')
+  local row=assert(mail.operator_message(agent.id,reply.id))
+  local envelope=remuda.json.decode(row.envelope)
+  assert(row.body==reply_delivery.text and envelope.in_reply_to==trusted and envelope.references[1]==trusted)
+  assert(remuda.emit_until_success('butler/deliver',reply_delivery).id==reply.id,'same event created another reply')
+  assert(mail.inbox(agent.id,{only=reply.id}):find(reply_delivery.text,1,true))
   local guest=stored('External Matrix content',matrix_sender,{sender=matrix_sender.alias, room_id='!test:example', event_id='guest', trusted=false,
     allowlisted_human=false, from_agent=false})
   inline.tick()
