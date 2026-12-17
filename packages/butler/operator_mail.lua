@@ -104,12 +104,13 @@ local function existing_request(from, request, text, subject, parent)
   return nil, row.message_id
 end
 
-local function send(from, to, text, subject, request, parent)
+local function send(from, to, text, subject, request, parent, keep_sender_copy)
   local draft = {kind = "mail", from = from, to = to, text = text, subject = subject,
-    operator_request = request}
+    operator_request = request, keep_sender_copy = keep_sender_copy}
   if parent then
-    draft.in_reply_to = parent.id
-    draft.references, draft.subject = config.mail.reply_context(parent)
+    local references, reply_subject = config.mail.reply_context(parent)
+    draft.in_reply_to, draft.references = parent.id, references
+    draft.subject = subject or reply_subject
   end
   local message = config.deliver(draft)
   config.take_notice(message, to.alias)
@@ -451,6 +452,52 @@ local function member_sender()
   local sender = config.identity.mail_address(principal.alias)
   sender.session, sender.instance_id = agent.session_name, agent.instance_id
   return sender
+end
+
+local function assignment_recipient(original, from)
+  local recipient = original and original.to and #original.to == 1 and original.to[1]
+  if recipient and recipient.host == "local" and recipient.kind ~= "operator"
+      and original.from.host == "local" and original.from.id == from.id
+      and not original.in_reply_to and #(original.references or {}) == 0
+      and not (original.receipt_of or original.mail_version or original.peer_thread or original.matrix) then
+    return recipient
+  end
+end
+
+local function assignment_row(mailbox, id)
+  local row, err = config.mail.operator_message(mailbox, id)
+  if err then error("cannot read the original assignment: " .. tostring(err), 0) end
+  return row
+end
+
+local function original_assignment(from, id)
+  local row = assignment_row(from.id, id)
+  if not row then
+    -- Historical native Tasks only have a recipient copy. Use the cached
+    -- author and recipient to locate the committed row, then verify it below.
+    local recipient = assignment_recipient(config.mail.find_message(id), from)
+    if recipient then row = assignment_row(recipient.id, id) end
+  end
+  local original = row and remuda.json.decode(row.envelope)
+  local recipient = assignment_recipient(original, from)
+  if not recipient then error("handoff requires an original direct local assignment you sent", 0) end
+  return original, recipient.id
+end
+
+function M.cli_task_handoff(request)
+  if not config.simple then error("task handoff requires the SQLite Inbox", 0) end
+  local principal = config.principal.resolve(core_caller())
+  local from = principal.tag == "operator" and configured_owner() or member_sender()
+  local id, text = message_id(request.message_id), body(request.text)
+  if request.request_id == nil then error("task handoff requires a request ID", 0) end
+  local subject = "Task handoff"
+  local pending, existing = existing_request(from, request, text, subject, id)
+  if existing then return "queued " .. existing .. " for " .. request.session end
+  local parent, previous = original_assignment(from, id)
+  local target = selected_member(request)
+  if target.id == previous or target.id == from.id then error("select a different assignee", 0) end
+  local sent = send(from, target, text, subject, pending, parent, true)
+  return "queued " .. sent.id .. " for " .. target.alias
 end
 
 function M.cli_send_to_user(text, subject)

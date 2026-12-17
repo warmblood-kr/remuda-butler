@@ -551,7 +551,15 @@ local function write_same_or_new(path, contents)
   return nil, "peer message ID already has different content"
 end
 
-local function queue(from, to, text, subject, in_reply_to, references, matrix, receipt_of, stable, request)
+local function sent_copy(from, keep_sender_copy)
+  if not config.simple or from.host ~= "local" or from.id == "" then return end
+  if keep_sender_copy or (from.kind == "operator"
+      and from.id == (config.resolve_operator_id and config.resolve_operator_id() or config.operator_id)) then
+    return file_component(from.id)
+  end
+end
+
+local function queue(from, to, text, subject, in_reply_to, references, matrix, receipt_of, stable, request, keep_sender_copy)
   local stable_id = stable and stable.id
   local peer = stable and stable.peer
   from, to = address(from), address(to)
@@ -559,9 +567,7 @@ local function queue(from, to, text, subject, in_reply_to, references, matrix, r
   if peer and (not config.simple or not config.root) then
     return queue_fail("peer thread delivery requires the SQLite inbox", "storage")
   end
-  local sent = config.simple and from.host == "local" and from.kind == "operator"
-    and from.id ~= "" and from.id == (config.resolve_operator_id and config.resolve_operator_id() or config.operator_id)
-    and file_component(from.id) or nil
+  local sent = sent_copy(from, keep_sender_copy)
   if request and (not sent or not config.root or stable_id or from.id == to.id) then
     return queue_fail("operator request needs a SQLite sent copy and a distinct recipient", "storage")
   end
@@ -709,6 +715,7 @@ local function queue(from, to, text, subject, in_reply_to, references, matrix, r
     bus.objects[object_id], bus.messages[id] = object, message
     mailbox(recipient_id)[#mailbox(recipient_id) + 1] = id
     mark_delivered(recipient_id, id)
+    if keep_sender_copy and sent and from.id ~= recipient_id then mark_delivered(from.id, id) end
     diagnostic("delivered", "delivery_ok", id)
   end
   return message, nil, to, already
@@ -1351,11 +1358,15 @@ end
 local function accept_delivery(delivery)
   return queue(delivery.from, delivery.to, delivery.text, delivery.subject,
     delivery.in_reply_to, delivery.references, delivery.matrix, nil,
-    { input_target = delivery.input_target }, delivery.operator_request)
+    { input_target = delivery.input_target }, delivery.operator_request, delivery.keep_sender_copy)
+end
+
+local function queue_task(from, to, text, subject)
+  return queue(from, to, text, subject, nil, nil, nil, nil, nil, nil, true)
 end
 
 remuda._butler_mail = { mailbox = mailbox, queue = queue, accept_delivery = accept_delivery, reply = reply, forward = forward, forward_delivery = deliver_forward, inbox = inbox, unread = unread, append = append,
-  reply_context = reply_context, read_replied_message = read_replied_message,
+  queue_task = queue_task, reply_context = reply_context, read_replied_message = read_replied_message,
   operator_page = operator_page, operator_topics = operator_topics, operator_message = operator_message,
   operator_reply_events = operator_reply_events,
   operator_resolved_replies = operator_resolved_replies,

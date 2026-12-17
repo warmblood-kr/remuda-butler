@@ -55,7 +55,7 @@ local USAGE_SECTIONS = {
       .. " (example: remuda butler --agent codex)\n"
       .. "  --headless    start without entering the Remuda TUI\n"
       .. "  An existing root keeps its kind." },
-  { id = "mail", title = "Mail", verbs = { "send", "mail-status", "send-to-leader", "send-to-user", "inbox", "inbox-ready", "reply", "new-topic", "forward" } },
+  { id = "mail", title = "Mail", verbs = { "send", "mail-status", "send-to-leader", "send-to-user", "inbox", "inbox-ready", "reply", "task-handoff", "new-topic", "forward" } },
   { id = "sessions", title = "Sessions and teams",
     verbs = { "sessions", "agents", "launch", "topic", "team", "close", "compact" } },
   { id = "approvals", title = "Approvals", verbs = { "approvals", "approve", "deny", "request-text-approval", "approve-text" } },
@@ -1152,6 +1152,38 @@ command(70, "reply", "  remuda butler reply <message-id> <message...> | -\n"
       if sent then return sent end
     end
     return remuda._butler_reply(identity or OPERATOR, message_id, body)
+  end)
+end)
+local TASK_HANDOFF_USAGE = "  remuda butler task-handoff TASK_ID SESSION --instance ID --request-id ID <message...> | -"
+local TASK_HANDOFF_CLI_SPEC = { name = "remuda butler", verbs = {
+  ["task-handoff"] = {
+    about = "Send a different local assignee selected context in the original assignment thread.",
+    options = {
+      { long = "instance", value = "ID", required = true, help = "Current instance ID of the new assignee" },
+      { long = "request-id", value = "ID", required = true, help = "Reuse this ID to retry the same handoff" },
+    },
+    args = {
+      { name = "TASK_ID", help = "Original direct assignment message you sent" },
+      { name = "SESSION", help = "New assignee's local session name" },
+      { name = "BODY", help = "Shareable instructions, or - to read stdin", multiple = true },
+    },
+    next = "remuda butler task-handoff --help",
+  },
+} }
+command(74, "task-handoff", TASK_HANDOFF_USAGE, function(args, caller)
+  local report = cli_parser(TASK_HANDOFF_CLI_SPEC, args)
+  if report.kind == "help" then return report.text end
+  if not report.ok then return remuda.fail(report.text, report.code) end
+  local values = report.values
+  local words = values.BODY
+  if type(words) == "string" then words = {words} end
+  return cli_result(function()
+    if words[1] == "-" and #words ~= 1 then error("stdin message form takes no extra arguments", 0) end
+    local text = words[1] == "-" and stdin_message(caller) or table.concat(words, " ")
+    return remuda._butler_operator_inbox.cli_task_handoff({
+      kind = "task_handoff", message_id = values.TASK_ID, session = values.SESSION,
+      instance_id = values.instance, request_id = values["request-id"], text = text,
+    })
   end)
 end)
 local NEW_TOPIC_USAGE = "  remuda butler new-topic ROOT --subject SUBJECT [--request-id ID] <message...> | -"
