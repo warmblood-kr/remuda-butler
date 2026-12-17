@@ -13,7 +13,7 @@ local function eq(actual, expected, label)
   end
 end
 
--- No marker: a fresh install keeps the create path and reads no capability.
+-- No marker: a fresh install keeps the create path and checks the lock-budget capability.
 local M = fresh()
 M.observe("absent")
 local read = 0
@@ -23,7 +23,8 @@ eq(refusal, nil, "fresh install is not refused")
 eq(options.must_exist, nil, "fresh install must keep the create path")
 eq(options.migrations, true, "migrations stay enabled")
 eq(options.max_bytes, 1024 * 1024 * 1024, "fresh inbox supports existing mail volume")
-eq(read, 0, "a fresh install does not read the capability")
+eq(read, 1, "fresh install checks the capability once")
+eq(options.busy_timeout_ms, nil, "old core retains the existing lock timeout")
 eq(M.status().protection, "precheck", "fresh protection")
 
 -- No capability: an active inbox refuses before any open.
@@ -56,11 +57,12 @@ M.observe("present")
 local calls = 0
 local modern = { capabilities = function()
   calls = calls + 1
-  return { must_exist = true }
+  return { must_exist = true, busy_timeout_ms = true }
 end }
 options, refusal = M.prepare(modern)
 eq(refusal, nil, "supported core must not refuse")
 eq(options.must_exist, true, "supported active inbox must pass must_exist")
+eq(options.busy_timeout_ms, 200, "supported core bounds SQLite lock waits")
 eq(options.max_bytes, 1024 * 1024 * 1024, "active inbox retains the same size limit")
 eq(calls, 1, "capability is read once")
 eq(M.status().protection, "must_exist", "supported protection")

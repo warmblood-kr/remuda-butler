@@ -39,7 +39,7 @@ local RUNTIME_HELPERS = {
   "_butler_notice_open_stuck", "_butler_inbox_delivery", "_butler_dialog_tick",
   "_butler_reconcile", "_butler_reconcile_retry", "_butler_done_tick",
   "_butler_compaction_tick", "_butler_session_exited", "_butler_compaction_submit",
-  "_butler_read_receipts_tick",
+  "_butler_read_receipts_tick", "_butler_inbox_async",
   "_butler_cancel_active_choosers", "_butler_topic_setup", "_butler_launch",
   "_butler_topic_new", "_butler_topic_delegate", "_butler_launch_impl",
   -- Dynamic deps read by restored notice closures. Durable bus/mail/journal
@@ -811,6 +811,7 @@ return {
       host._butler_relay_owner_unverified = true
     end
     if host._butler_topic_setup then host._butler_topic_setup.stop() end
+    if host._butler_inbox_async then host._butler_inbox_async.stop() end
     if dialogs then dialogs.stop() end
     local controls = host.butler and host.butler.startup_controls
     if controls and type(controls.stop_all) == "function" then pcall(controls.stop_all) end

@@ -1000,6 +1000,32 @@ local function read_replied_message(name, id)
   return true
 end
 
+local function render_message(message, body, resent)
+  local lines = { "[" .. message.id .. " from " .. message.from.host .. "/"
+    .. message.from.session .. " · " .. message.created_at .. "] " .. message.subject }
+  local matrix_line = matrix_header(message)
+  if matrix_line ~= "" then
+    for line in (matrix_line .. "\n"):gmatch("(.-)\n") do lines[#lines + 1] = line end
+  end
+  if message.in_reply_to then
+    local root = message.references and message.references[1]
+    if root then
+      lines[#lines + 1] = "  in reply to " .. message.in_reply_to .. " (thread " .. root .. ")"
+    else
+      lines[#lines + 1] = "  in reply to " .. message.in_reply_to
+    end
+  elseif message.references and message.references[1] then
+    lines[#lines + 1] = "  thread " .. message.references[1]
+  end
+  if resent then
+    lines[#lines + 1] = "  forwarded by " .. tostring(resent.from.alias) .. " to " .. tostring(resent.to.alias)
+      .. " at " .. tostring(resent.date) .. ((resent.note and resent.note ~= "") and (": " .. resent.note) or "")
+  end
+  if matrix_line ~= "" then lines[#lines + 1] = MATRIX_BODY_MARK end
+  lines[#lines + 1] = body
+  return table.concat(lines, "\n")
+end
+
 local function inbox(name, opts)
   load_inbox(name)
   retry_unreadable(name)
@@ -1036,30 +1062,8 @@ local function inbox(name, opts)
     local message = bus.messages[id]
     local object = message and bus.objects[message.body.object_id]
     if message and object then
-      local lines = { "[" .. message.id .. " from " .. message.from.host .. "/"
-        .. message.from.session .. " · " .. message.created_at .. "] " .. message.subject }
-      local matrix_line = matrix_header(message)
-      if matrix_line ~= "" then
-        for line in (matrix_line .. "\n"):gmatch("(.-)\n") do lines[#lines + 1] = line end
-      end
-      if message.in_reply_to then
-        local root = message.references and message.references[1]
-        if root then
-          lines[#lines + 1] = "  in reply to " .. message.in_reply_to .. " (thread " .. root .. ")"
-        else
-          lines[#lines + 1] = "  in reply to " .. message.in_reply_to
-        end
-      elseif message.references and message.references[1] then
-        lines[#lines + 1] = "  thread " .. message.references[1]
-      end
       local resent = bus.mail_resent[name] and bus.mail_resent[name][id]
-      if resent then
-        lines[#lines + 1] = "  forwarded by " .. tostring(resent.from.alias) .. " to " .. tostring(resent.to.alias)
-          .. " at " .. tostring(resent.date) .. ((resent.note and resent.note ~= "") and (": " .. resent.note) or "")
-      end
-      if matrix_line ~= "" then lines[#lines + 1] = MATRIX_BODY_MARK end
-      lines[#lines + 1] = object.content
-      out[#out + 1] = table.concat(lines, "\n")
+      out[#out + 1] = render_message(message, object.content, resent)
       shown[#shown + 1] = id
     end
   end
@@ -1366,6 +1370,7 @@ local function queue_task(from, to, text, subject)
 end
 
 remuda._butler_mail = { mailbox = mailbox, queue = queue, accept_delivery = accept_delivery, reply = reply, forward = forward, forward_delivery = deliver_forward, inbox = inbox, unread = unread, append = append,
+  render_message = render_message, cache_read = cache_read, supports_read_receipt = supports_read_receipt,
   queue_task = queue_task, reply_context = reply_context, read_replied_message = read_replied_message,
   operator_page = operator_page, operator_topics = operator_topics, operator_message = operator_message,
   operator_reply_events = operator_reply_events,

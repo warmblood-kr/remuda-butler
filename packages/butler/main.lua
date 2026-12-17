@@ -640,6 +640,8 @@ local caller_name = identity.caller_name
 local caller_agent = identity.caller_agent
 local caller_leader = identity.caller_leader
 local mail = assert(remuda._butler_mail)
+remuda.exec("butler/inbox_async")
+local inbox_async = assert(remuda._butler_inbox_async)
 local mailbox = mail.mailbox
 local queue_message = mail.queue
 local migrate_legacy_mail = mail.migrate_legacy
@@ -1278,8 +1280,17 @@ remuda.tool{ name = "butler_approve_text", about = "Old name of butler_request_t
 remuda.tool{
   name = "butler_inbox",
   about = "Drain this agent's Butler inbox and return its queued messages in arrival order.",
-  run = function(_, caller)
+  args = { after = "Continue the inbox from a cursor returned by the previous read." },
+  run = function(args, caller)
     local principal = caller_agent(caller, true) -- reading compares the instance; liveness is for mutating routes
+    if simple and simple.db.query_async and caller.kind == "session" then
+      local id = mail_id(principal, true)
+      local function active()
+        return remuda._butler_mail == mail and pcall(remuda._caller_live, caller.session, caller.instance_id)
+      end
+      if args.after ~= nil and not tostring(args.after):match("^%d+$") then error("invalid inbox cursor", 0) end
+      return inbox_async.read(simple, mail, id, tonumber(args.after) or 0, active)
+    end
     return remuda._butler_inbox(principal, principal)
   end,
 }
