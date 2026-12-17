@@ -68,6 +68,7 @@ local function runtime_graph_complete()
     and type(host.butler.native_dispatch) == "table"
     and type(host.butler.matrix) == "table"
     and type(host._butler_notice) == "table"
+    and type(host._butler_inbox_delivery) == "function"
 end
 
 -- Capture only runtime exports and resource intent. The durable bus, mail,
@@ -127,7 +128,7 @@ end
 
 -- Read-only identity and ownership checks. They never reopen the consumed
 -- factory or rebind a policy; an unverifiable graph fails closed.
-local function validate_runtime()
+local function validate_runtime(previous_delivery)
   local butler = host.butler
   if type(butler) ~= "table" then
     error("Butler runtime graph is unavailable; reload Butler when idle", 0)
@@ -154,6 +155,10 @@ local function validate_runtime()
   end
   if type(butler.matrix) ~= "table" then
     error("Butler Matrix exports are unavailable; reload Butler when idle", 0)
+  end
+  local delivery = host._butler_inbox_delivery
+  if type(delivery) ~= "function" or delivery == previous_delivery then
+    error("Butler Inbox delivery is unavailable for this activation; reload Butler when idle", 0)
   end
   local config = host._butler_notice_config
   if type(config) == "table" and config.bus ~= nil and host._butler_bus ~= nil
@@ -273,6 +278,7 @@ local function load_main()
   runtime_refusal_only = false
   runtime_partial_image = nil
   host._butler_partial_image = nil
+  local previous_delivery = host._butler_inbox_delivery
   local preload_matrix = host.butler and host.butler.matrix
   local restore_capture, candidate_boundary = install_candidate_capture(preload_matrix,
     preload_request_pair(preload_matrix))
@@ -314,7 +320,7 @@ local function load_main()
   end
   -- A cold successful load must satisfy the same graph/ownership readiness
   -- contract as a resume; an unverifiable graph is not loaded.
-  local valid, validation_err = pcall(validate_runtime)
+  local valid, validation_err = pcall(validate_runtime, previous_delivery)
   if not valid then
     retire_candidate_request_client()
     error(validation_err, 0)

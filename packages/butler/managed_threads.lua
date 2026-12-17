@@ -2,8 +2,8 @@
 -- writes to it and store only mailbox-authorized deliveries.
 local config = assert(remuda._butler_managed_threads_config)
 local mail, simple = config.mail, config.simple
-local peer, group = remuda._butler_group_peer, remuda._butler_group_mail
-local model, actions = remuda._butler_thread_membership, remuda._butler_thread_actions
+local peer, group = config.peer, config.group
+local model, actions = config.membership, config.actions
 local M = {}
 if not simple or not actions.supports_wire() then
   remuda._butler_managed_threads = nil

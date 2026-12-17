@@ -772,11 +772,14 @@ remuda._butler_group_peer_config = {
   operator = remuda._butler_operator_inbox, notify = remuda._butler_cluster_mail_config.notify,
 }
 remuda.exec("butler/group_peer")
+remuda.exec("butler/thread_membership")
 remuda._butler_managed_threads_config = {
   principal = caller_principal, identity = identity, mail = mail, simple = simple,
+  peer = assert(remuda._butler_group_peer), group = assert(remuda._butler_group_mail),
+  membership = assert(remuda._butler_thread_membership),
 }
-remuda.exec("butler/thread_membership")
 remuda.exec("butler/thread_actions")
+remuda._butler_managed_threads_config.actions = assert(remuda._butler_thread_actions)
 remuda.exec("butler/managed_threads")
 remuda._butler_read_receipts_config = {
   simple = simple,
