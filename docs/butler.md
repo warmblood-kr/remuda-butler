@@ -472,6 +472,33 @@ in its inbox, and its launch prompt tells it to read a `HANDOFF` mail before
 anything else. The convention has no verb of its own. Put decisions, open
 items and pointers in the letter (up to 8 KB), never secrets or tokens.
 
+## Hand off a local assignment
+
+The author of a direct local assignment can continue it with a different
+Butler member. Choose an active session and its `instance_id` from
+`remuda ls --json`. Use the original message ID and write the context the new
+assignee should receive.
+
+```sh
+remuda butler task-handoff TASK_ID SESSION --instance INSTANCE_ID \
+  --request-id review-handoff-1 'Review the revised results and reply here.'
+```
+
+The new assignee receives the supplied text and a link in the reply chain.
+Inbox access is per mailbox. The author keeps a sent copy, and replies from
+both assignees keep their own author and parent message. An operator can reopen
+their own assignments and follow-up results in the workspace Conversation.
+A Butler lead can open their sent assignment, handoff or a result by message ID
+with `remuda butler inbox MESSAGE_ID`. Older native assignments without a sent
+copy can still serve as the handoff anchor if their recipient delivery survives.
+
+Use the same request ID, target and text to retry a submission. A queued result
+confirms the new message is in the recipient Inbox. The recipient can open it
+from their Inbox and reply there. Record result acceptance with an explicit reply. A handoff leaves any existing
+assignment, private mail, schedules and approvals in their original custody.
+This command uses the local SQLite Inbox and pins the new recipient to the
+selected session instance.
+
 ## Matrix commands and configuration
 
 Use `remuda butler matrix` for Matrix reads and writes. Options come before

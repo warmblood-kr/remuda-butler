@@ -18,6 +18,7 @@ local mail_address = config.mail_address
 local next_token = config.next_token
 local mailbox = config.mailbox
 local queue_message = config.queue_message
+local queue_task = config.queue_task
 local notify_delivery = config.notify_delivery
 local migrate_legacy_mail = config.migrate_legacy_mail
 -- main.lua assigns startup_action_safe with the notice policy; read it late.
@@ -471,7 +472,7 @@ local function launch_agent(kind, requested_name, cwd, model, parent, task, rela
   local saved_task_id
   if supplied_task and native_task and native_task.route(bus.agents[actual], kind) then
     local saved_id, save_why, info = native_task.queue({
-      queue_message = queue_message, mail_address = mail_address,
+      queue_message = queue_task, mail_address = mail_address,
       send = remuda._butler_send, trace = _butler_session_trace,
       notify = function(message, delivered)
         if type(notify_delivery) ~= "function" then
