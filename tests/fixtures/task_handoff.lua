@@ -47,6 +47,36 @@ if phase == "unblock" then
   return assert(sqlite.db:exec("DROP TRIGGER fail_task_handoff", {}))
 end
 
+local function read_receipt(name)
+  local file = assert(io.open(scratch .. "/" .. name, "r"))
+  local raw = file:read("*a")
+  file:close()
+  return remuda.json.decode(raw)
+end
+
+if phase == "receipt" then
+  local receipt = read_receipt("receipt")
+  assert(receipt.inbox == "committed" and receipt.message_id and receipt.assignment_message_id)
+  local bob = bus.agents.bob
+  assert(receipt.recipient.id == bob.id and receipt.recipient.session == bob.session_name)
+  assert(receipt.recipient.instance_id == bob.instance_id)
+  assert(receipt.delivery == nil and receipt.execution == nil)
+  local copy = assert(mail.operator_message(operator, receipt.message_id))
+  local envelope = remuda.json.decode(copy.envelope)
+  assert(envelope.in_reply_to == receipt.assignment_message_id)
+  return receipt.message_id
+end
+if phase == "receipt_replay" then
+  local first, replay = read_receipt("receipt"), read_receipt("replayed-receipt")
+  for _, field in ipairs({"inbox", "message_id", "assignment_message_id"}) do
+    assert(first[field] == replay[field], field)
+  end
+  for _, field in ipairs({"id", "session", "instance_id"}) do
+    assert(first.recipient[field] == replay.recipient[field], field)
+  end
+  return "same committed receipt after the recipient session ended"
+end
+
 local root, continued = assignment()
 local alice, bob, lead = bus.agents.alice, bus.agents.bob, bus.agents.butler
 local run = assert(remuda._butler_operator_mail)

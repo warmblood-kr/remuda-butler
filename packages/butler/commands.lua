@@ -1154,13 +1154,14 @@ command(70, "reply", "  remuda butler reply <message-id> <message...> | -\n"
     return remuda._butler_reply(identity or OPERATOR, message_id, body)
   end)
 end)
-local TASK_HANDOFF_USAGE = "  remuda butler task-handoff TASK_ID SESSION --instance ID --request-id ID <message...> | -"
+local TASK_HANDOFF_USAGE = "  remuda butler task-handoff TASK_ID SESSION --instance ID --request-id ID [--json] <message...> | -"
 local TASK_HANDOFF_CLI_SPEC = { name = "remuda butler", verbs = {
   ["task-handoff"] = {
     about = "Send a different local assignee selected context in the original assignment thread.",
     options = {
       { long = "instance", value = "ID", required = true, help = "Current instance ID of the new assignee" },
       { long = "request-id", value = "ID", required = true, help = "Reuse this ID to retry the same handoff" },
+      { long = "json", help = "Print the committed Inbox result" },
     },
     args = {
       { name = "TASK_ID", help = "Original direct assignment message you sent" },
@@ -1183,7 +1184,7 @@ command(74, "task-handoff", TASK_HANDOFF_USAGE, function(args, caller)
     return remuda._butler_operator_inbox.cli_task_handoff({
       kind = "task_handoff", message_id = values.TASK_ID, session = values.SESSION,
       instance_id = values.instance, request_id = values["request-id"], text = text,
-    })
+    }, values.json)
   end)
 end)
 local NEW_TOPIC_USAGE = "  remuda butler new-topic ROOT --subject SUBJECT [--request-id ID] <message...> | -"

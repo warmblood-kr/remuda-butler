@@ -58,13 +58,14 @@ handoff() {
   r butler task-handoff "$root" bob --instance "$bob_instance" --request-id "$1" "${@:2}"
 }
 run_fixture block >/dev/null
-if handoff assignment-1 'review the result document' >"$T/refusal" 2>&1; then
+if handoff assignment-1 --json 'review the result document' >"$T/refusal" 2>&1; then
   echo 'handoff unexpectedly committed during the write failure' >&2
   exit 1
 fi
 grep -q 'test handoff commit failure' "$T/refusal"
 run_fixture unblock >/dev/null
-continued=$(handoff assignment-1 'review the result document' | awk '/^queued / {print $2}')
+handoff assignment-1 --json 'review the result document' >"$T/receipt"
+continued=$(run_fixture receipt)
 [[ -n "$continued" ]]
 [[ $(printf '%s' 'review the result document' | handoff assignment-1 - | awk '/^queued / {print $2}') == "$continued" ]]
 if handoff assignment-1 'changed draft' >"$T/refusal" 2>&1; then
@@ -82,4 +83,7 @@ r -e 'remuda.reload("butler"); return "reloaded"' >/dev/null
 run_fixture reopened
 [[ $(handoff assignment-1 'review the result document' | awk '/^queued / {print $2}') == "$continued" ]]
 r butler inbox "$continued" | grep -q 'review the result document'
-echo 'ok - local task handoff, privacy, retry and durable conversation'
+r -e 'return remuda.close("bob")' >/dev/null
+handoff assignment-1 --json 'review the result document' >"$T/replayed-receipt"
+run_fixture receipt_replay
+echo 'ok - local task handoff, commit receipt, privacy, retry and durable conversation'

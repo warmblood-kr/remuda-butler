@@ -484,7 +484,17 @@ local function original_assignment(from, id)
   return original, recipient.id
 end
 
-function M.cli_task_handoff(request)
+local function handoff_receipt(message)
+  local recipient = message.to[1]
+  return remuda.json.encode({
+    inbox = "committed",
+    message_id = message.id,
+    assignment_message_id = message.in_reply_to,
+    recipient = {id = recipient.id, session = recipient.session, instance_id = recipient.instance_id},
+  })
+end
+
+function M.cli_task_handoff(request, as_json)
   if not config.simple then error("task handoff requires the SQLite Inbox", 0) end
   local principal = config.principal.resolve(core_caller())
   local from = principal.tag == "operator" and configured_owner() or member_sender()
@@ -492,11 +502,16 @@ function M.cli_task_handoff(request)
   if request.request_id == nil then error("task handoff requires a request ID", 0) end
   local subject = "Task handoff"
   local pending, existing = existing_request(from, request, text, subject, id)
-  if existing then return "queued " .. existing .. " for " .. request.session end
+  if existing then
+    if not as_json then return "queued " .. existing .. " for " .. request.session end
+    local row = assert(assignment_row(from.id, existing), "the committed handoff has no sent copy")
+    return handoff_receipt(remuda.json.decode(row.envelope))
+  end
   local parent, previous = original_assignment(from, id)
   local target = selected_member(request)
   if target.id == previous or target.id == from.id then error("select a different assignee", 0) end
   local sent = send(from, target, text, subject, pending, parent, true)
+  if as_json then return handoff_receipt(sent) end
   return "queued " .. sent.id .. " for " .. target.alias
 end
 
