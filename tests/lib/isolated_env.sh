@@ -132,6 +132,14 @@ isolated_env_pid_zombie() {
   [[ "$state" == Z* ]]
 }
 
+# Both Core versions support forced shutdown of the isolated daemon, but
+# older hosted versions also expose a separate session-ending confirmation.
+isolated_env_stop() {
+  local options=(-f)
+  if "$REMUDA_BIN" stop --help | grep -q -- '--yes'; then options+=(--yes); fi
+  "$REMUDA_BIN" -s "$S" stop "${options[@]}"
+}
+
 isolated_env_cleanup() {
   local rc=${1:-0}
   [[ -n ${T:-} && -e ${T:-} ]] || return "$rc"
