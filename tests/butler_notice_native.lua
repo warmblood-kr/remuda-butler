@@ -1006,6 +1006,59 @@ inline_agent = inline_fixture(nil)
 inline_agent.kind, inline_agent.native = "unknown", nil
 assert(offer(inline_agent) == "definitely_not_written" and pty_sends == 0)
 
+-- The async PTY path holds the instance and reservation through preparation,
+-- then checks both again at the one admission point.
+local function async_offer()
+  local agent = inline_fixture(nil)
+  agent.native = nil
+  local phase, commits, cancelled = "preparing", 0, false
+  remuda._inline_input_prepare = function(name, instance, attempt, payload)
+    assert(name == "lead" and instance == "instance-1" and attempt == "fixture" and payload == body)
+    return {
+      poll = function() return phase end,
+      commit = function()
+        assert(phase == "ready" and commits == 0)
+        phase, commits = "awaiting", commits + 1
+        return phase
+      end,
+      cancel = function()
+        cancelled = true
+        return commits == 0 and "definitely_not_written" or "uncertain"
+      end,
+    }
+  end
+  local can_commit = true
+  local status, _, _, ticket = receiver.offer("lead", agent, "n1",
+    function() return body, "full" end, function() return "fixture" end, false,
+    function(session) return can_commit or not session end)
+  assert(status == "pending" and ticket.poll() == "preparing" and pty_sends == 0)
+  return ticket, function(allow) can_commit, phase = allow, "ready" end,
+    function() return commits, cancelled end, function() phase = "submitted" end
+end
+
+do
+  local ticket, ready, effects = async_offer()
+  ready(false)
+  assert(ticket.poll() == "definitely_not_written" and effects() == 0)
+  local _, cancelled = effects()
+  assert(cancelled and pty_sends == 0)
+end
+do
+  local ticket, ready, effects, finish = async_offer()
+  ready(true)
+  assert(ticket.poll() == "awaiting" and effects() == 1)
+  assert(ticket.poll() == "awaiting" and effects() == 1)
+  finish()
+  assert(ticket.poll() == "submitted" and effects() == 1 and pty_sends == 0)
+end
+do
+  local ticket, ready, effects = async_offer()
+  ready(true)
+  unsafe["replacement session"]()
+  assert(ticket.poll() == "definitely_not_written" and effects() == 0)
+end
+remuda._inline_input_prepare = nil
+
 -- Health is read-only, correlated to the live incarnation, and the offer
 -- uses one route after a probe proves that the previous route is unavailable.
 inline_agent = inline_fixture({outcome="presented"})

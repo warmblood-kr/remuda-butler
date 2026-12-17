@@ -544,20 +544,19 @@ local function tick_health()
   pending_probe = {id=id, process=process, target=next_target, started=now, prior=health[next_target.agent.native]}
 end
 
-local function inline_terminal(target, id, text, mode)
-  local outcome, reason = "definitely_not_written", "pty_unavailable"
-  if terminal_inline then
-    outcome, reason = terminal_inline(target.session, text, function(row)
-      local tasks = notice_bus().pending_tasks
-      return not (tasks and tasks[target.session]) and inline_current(target) and row.recipient_id == target.id
-        and row.instance == target.instance and row.row_id == target.row_id
-    end)
-  end
+local function inline_terminal(target, id, attempt, owns_attempt, text, mode)
+  if not terminal_inline then return "definitely_not_written", mode, "pty_unavailable" end
+  local outcome, reason, ticket = terminal_inline(target.session, text, function(row, committing_session)
+    local tasks = notice_bus().pending_tasks
+    return not (tasks and tasks[target.session]) and inline_current(target) and row.recipient_id == target.id
+      and row.instance == target.instance and row.row_id == target.row_id
+      and (not owns_attempt or owns_attempt(committing_session))
+  end, attempt)
   trace_transport(target, id, "pty", outcome, reason)
-  return outcome, mode, reason
+  return outcome, mode, reason, ticket
 end
 
-local function handle_native_inline_refusal(target, id, reason, render)
+local function handle_native_inline_refusal(target, id, reason, render, attempt, owns_attempt)
   if reason == "binding_missing" or ENDPOINT_UNAVAILABLE[reason] then
     if reason == "binding_missing" and M.native_starting(target.native, clock_now()) then
       return "definitely_not_written", nil, "binding_starting"
@@ -578,10 +577,10 @@ local function handle_native_inline_refusal(target, id, reason, render)
   end
   -- The same reservation fences the fallback. A native preview is not the
   -- terminal representation, and a terminal submission cannot mark mail read.
-  return inline_terminal(target, id, render(INLINE_BODY_BYTES))
+  return inline_terminal(target, id, attempt, owns_attempt, render(INLINE_BODY_BYTES))
 end
 
-local function inline_offer(alias, agent, id, render, reserve, named_sender)
+local function inline_offer(alias, agent, id, render, reserve, named_sender, owns_attempt)
   local target = inline_target(alias, agent, named_sender)
   if not target or not inline_session_current(target) then
     return "definitely_not_written", nil, target and "session_unavailable" or "no_route"
@@ -593,7 +592,7 @@ local function inline_offer(alias, agent, id, render, reserve, named_sender)
   if not checked or not ready then return "definitely_not_written", nil, "session_changed" end
   if not target.channel then
     if target.pty_reason then trace_transport(target, id, "native", "unavailable", target.pty_reason) end
-    return inline_terminal(target, id, text, mode)
+    return inline_terminal(target, id, attempt, owns_attempt, text, mode)
   end
   local binding = target.native
   local outcome, reason = target.channel.send({
@@ -605,7 +604,7 @@ local function inline_offer(alias, agent, id, render, reserve, named_sender)
     if target.channel.probe and inline_current(target) and health_allows_pty(target.channel, binding, reason) then
       record_health(target, "unavailable", reason)
     end
-    return handle_native_inline_refusal(target, id, reason, render)
+    return handle_native_inline_refusal(target, id, reason, render, attempt, owns_attempt)
   end
   if (outcome == "presented" or outcome == "queued") and inline_current(target) then
     target.agent.native.awaiting_publication, target.agent.native.awaiting_since = nil, nil

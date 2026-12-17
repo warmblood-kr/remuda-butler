@@ -666,13 +666,34 @@ end
 -- A ready pull is reserved on the same inbox connection before its payload
 -- can leave the Lua FIFO. A lost result never makes the same delivery due.
 function M.prepare_inline_attempts(db)
-  return db:exec([[CREATE TABLE IF NOT EXISTS inline_mail_attempts (
+  local ok, err = db:exec([[CREATE TABLE IF NOT EXISTS inline_mail_attempts (
     recipient TEXT NOT NULL, message_id TEXT NOT NULL, instance_id TEXT NOT NULL,
     attempt_id TEXT NOT NULL UNIQUE, digest TEXT NOT NULL, receipt INTEGER NOT NULL,
     confirmed INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (recipient, message_id),
     FOREIGN KEY (recipient, message_id) REFERENCES simple_inbox (recipient, message_id)
   )]], {})
+  if not ok then return nil, err end
+  return db:exec([[CREATE TABLE IF NOT EXISTS inline_pty_admissions (
+    attempt_id TEXT PRIMARY KEY, session_name TEXT NOT NULL,
+    FOREIGN KEY (attempt_id) REFERENCES inline_mail_attempts (attempt_id) ON DELETE CASCADE
+  )]], {})
+end
+
+function M.record_inline_pty(db, attempt, session)
+  return db:exec([[INSERT INTO inline_pty_admissions (attempt_id, session_name)
+    VALUES (?, ?)]], {attempt, session})
+end
+
+function M.recover_inline_pty(db, after, limit)
+  return db:query([[SELECT p.rowid AS cursor, p.attempt_id, p.session_name,
+    a.recipient, a.instance_id, a.message_id
+    FROM inline_pty_admissions AS p JOIN inline_mail_attempts AS a USING (attempt_id)
+    WHERE p.rowid > ? AND a.confirmed = 0 ORDER BY p.rowid LIMIT ?]], {after, limit})
+end
+
+function M.clear_inline_pty(db, attempt)
+  return db:exec([[DELETE FROM inline_pty_admissions WHERE attempt_id = ?]], {attempt})
 end
 
 -- Pending offers point at the canonical inbox row. Reserving a first write

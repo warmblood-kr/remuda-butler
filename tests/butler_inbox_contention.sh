@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
-# Two authenticated Butler MCP members on a disposable daemon, with a real WAL writer.
+# Two authenticated Butler MCP members on a disposable daemon, with a real WAL writer or PTY.
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd -P)
 REMUDA_BIN=$(command -v "${REMUDA_BIN:-remuda}")
 source "$REPO/tests/lib/isolated_env.sh"
 isolated_env_prepare io io
-export XDG_STATE_HOME="$T/state" REMUDA_EXPERIMENTAL_SESSION_HOST=0
+export XDG_STATE_HOME="$T/state"
 export REMUDA_NO_UPDATE_CHECK=1 REMUDA_MCP_TRACE=1
 export IO_ROOT="$T" IO_SERVER="$S" IO_BINARY="$REMUDA_BIN"
 mode=${1:-bounded}
-[[ "$mode" == baseline || "$mode" == bounded || "$mode" == async ]]
+case "$mode" in
+  pty) export REMUDA_EXPERIMENTAL_SESSION_HOST=1 ;;
+  baseline|bounded|async) export REMUDA_EXPERIMENTAL_SESSION_HOST=0 ;;
+  *) exit 2 ;;
+esac
 mkdir -p "$XDG_DATA_HOME/remuda/mods/butler"
 cp -R "$REPO/extension.toml" "$REPO/packages" "$XDG_DATA_HOME/remuda/mods/butler/"
 r() { "$REMUDA_BIN" -s "$S" "$@"; }
@@ -69,6 +73,62 @@ good initial
 r butler send butler 'private audit anchor' >/dev/null
 ask alice warm
 good warm
+
+if [[ "$mode" == pty ]]; then
+  [[ $(r -e 'return tostring(remuda._inline_input_prepare ~= nil and remuda._inline_input_recover ~= nil)') == true ]]
+  cat >"$T/held-child" <<'SH'
+#!/bin/sh
+stty raw -echo
+printf 'private PTY fixture ready\r\n'
+dd bs=1 count=1 of="$IO_ROOT/first-byte" 2>/dev/null
+for i in $(seq 1 480); do
+  [ ! -f "$IO_ROOT/released" ] || exit 0
+  sleep 0.025
+done
+exit 1
+SH
+  chmod 700 "$T/held-child"
+  r -e "remuda._butler_agent_builders.claude = function() return {'$T/held-child'} end
+    return remuda._butler_launch('claude', 'writer')" >/dev/null
+  wait_file "$T/first-byte"
+  pty_db=$(find "$XDG_STATE_HOME" -name inbox.db -type f -print)
+  writer_attempt() {
+    sqlite3 -cmd '.timeout 1000' "$pty_db" "SELECT p.attempt_id
+      FROM inline_pty_admissions p JOIN inline_mail_attempts a USING (attempt_id)
+      WHERE p.session_name = 'writer' AND a.confirmed = 0;"
+  }
+  admitted=$(writer_attempt)
+  [[ "$admitted" =~ ^[0-9a-f]{32}$ ]]
+  ask alice pty_overlap
+  good pty_overlap
+  [[ $(cat "$T/pty_overlap.ms") -lt 2000 ]]
+  [[ $(wc -l < "$T/pty_overlap.json") -eq 1 ]]
+
+  inline_module="$XDG_DATA_HOME/remuda/mods/butler/packages/butler/inline_mail.lua"
+  cp "$inline_module" "$T/inline-original.lua"
+  { printf "error('private reload barrier')\n"; cat "$T/inline-original.lua"; } > "$inline_module"
+  r -e 'local previous = remuda._butler_inline_mail
+    local ok, err = pcall(remuda.reload, "butler")
+    assert(not ok and tostring(err):find("private reload barrier",1,true), tostring(err))
+    assert(remuda._butler_inline_mail == previous)' >/dev/null
+  cp "$T/inline-original.lua" "$inline_module"
+  r -e 'local previous = remuda._butler_inline_mail
+    remuda.reload("butler")
+    assert(remuda._butler_inline_mail ~= previous)' >/dev/null
+  [[ $(writer_attempt) == "$admitted" ]]
+  ask alice pty_reloaded
+  good pty_reloaded
+  [[ $(cat "$T/pty_reloaded.ms") -lt 2000 ]]
+  printf 'PTY overlap ms: B=%s, B after reload=%s, same durable attempt\n' \
+    "$(cat "$T/pty_overlap.ms")" "$(cat "$T/pty_reloaded.ms")"
+  touch "$T/released"
+  # Let the fixture child exit normally before the cleanup stops its daemon.
+  for _ in $(seq 1 80); do
+    if ! r ls --json | grep -q '"writer"'; then break; fi
+    sleep 0.05
+  done
+  exit 0
+fi
 
 db=$(find "$XDG_STATE_HOME" -name inbox.db -type f -print)
 [[ -n "$db" && -f "$db" ]]
