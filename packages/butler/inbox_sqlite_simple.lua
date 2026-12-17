@@ -622,17 +622,38 @@ end
 -- never invents a new one. Callers that omit it (or rows created before 0003)
 -- store NULL, not an empty string, so the partial unique index does not treat
 -- two unidentified intents as a collision. The first drain claims one.
-function M.mark_read(db, recipient, id, receipt, receipt_id)
-  if receipt ~= false then
-    local inserted, insert_err = db:exec([[INSERT OR IGNORE INTO read_receipt_intents
+local receipt_intent = [[INSERT OR IGNORE INTO read_receipt_intents
       (recipient, message_id, read_at, receipt_id)
       SELECT recipient, message_id, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), NULLIF(?, '')
       FROM simple_inbox
-      WHERE recipient = ? AND message_id = ? AND is_read = 0]], {receipt_id or "", recipient, id})
+      WHERE recipient = ? AND message_id = ? AND is_read = 0]]
+local set_read = 'UPDATE simple_inbox SET is_read = 1 WHERE recipient = ? AND message_id = ? AND is_read = 0'
+
+function M.mark_read(db, recipient, id, receipt, receipt_id)
+  if receipt ~= false then
+    local inserted, insert_err = db:exec(receipt_intent, {receipt_id or "", recipient, id})
     if inserted == nil then return nil, insert_err end
   end
-  return db:exec('UPDATE simple_inbox SET is_read = 1 WHERE recipient = ? AND message_id = ? AND is_read = 0',
-    {recipient, id})
+  return db:exec(set_read, {recipient, id})
+end
+
+function M.read_batch(db, recipient, items)
+  local commands, indexes = {}, {}
+  for _, item in ipairs(items) do
+    if item.receipt_id then
+      commands[#commands + 1] = {sql = receipt_intent, params = {item.receipt_id, recipient, item.id}}
+    end
+    commands[#commands + 1] = {sql = set_read, params = {recipient, item.id}}
+    indexes[#indexes + 1] = #commands
+  end
+  local ticket, err = db:transaction_async(commands)
+  return ticket, err, indexes
+end
+
+function M.unread_async(db, recipient, after, limit)
+  return db:query_async([[SELECT seq, message_id, envelope, body, delivery, note
+    FROM readable_inbox WHERE recipient = ? AND is_read = 0 AND seq > ? ORDER BY seq LIMIT ?]],
+    {recipient, after, limit})
 end
 
 function M.mark_peer_read(db, recipient, id, receipt_id)

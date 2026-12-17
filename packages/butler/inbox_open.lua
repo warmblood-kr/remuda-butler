@@ -10,8 +10,7 @@ local M = {}
 -- that vanished between loads does not look like a fresh install.
 local state = remuda._butler_inbox_activation
 if type(state) ~= "table" then
-  state = { active = false, unknown = nil, protection = "uninitialized",
-    capability_checked = false, capability_supported = false }
+  state = { active = false, unknown = nil, protection = "uninitialized" }
   remuda._butler_inbox_activation = state
 end
 
@@ -20,20 +19,18 @@ local UPGRADE = "SQLite inbox unavailable: this core does not report "
   .. "without risking an empty recreate. Upgrade remuda to a core that "
   .. "supports must_exist; the inbox was not opened or created."
 
-local function reports_must_exist(core)
-  if type(core) ~= "table" or type(core.capabilities) ~= "function" then
-    return false
+local function capabilities(core)
+  if state.capabilities then return state.capabilities end
+  local checked, value
+  if type(core) == "table" and type(core.capabilities) == "function" then
+    checked, value = pcall(core.capabilities)
   end
-  local ok, value = pcall(core.capabilities)
-  return ok and type(value) == "table" and value.must_exist == true
-end
-
-local function supported(core)
-  if not state.capability_checked then
-    state.capability_checked = true
-    state.capability_supported = reports_must_exist(core)
-  end
-  return state.capability_supported
+  local flags = checked and type(value) == "table" and value or {}
+  state.capabilities = {
+    must_exist = flags.must_exist == true,
+    busy_timeout_ms = flags.busy_timeout_ms == true,
+  }
+  return state.capabilities
 end
 
 -- `kind` is "present", "absent", or anything else with a reason. The caller
@@ -65,16 +62,19 @@ function M.prepare(core)
     return nil, "SQLite inbox unavailable: " .. state.unknown
       .. "; refusing to open without a known activation state."
   end
-  if not state.active then
-    state.protection = "precheck"
-    return { migrations = true, timeout_ms = 200, max_bytes = 1024 * 1024 * 1024 }
-  end
-  if not supported(core) then
+  local flags = capabilities(core)
+  if state.active and not flags.must_exist then
     state.protection = "refused"
     return nil, UPGRADE
   end
-  state.protection = "must_exist"
-  return { migrations = true, timeout_ms = 200, max_bytes = 1024 * 1024 * 1024, must_exist = true }
+  state.protection = state.active and "must_exist" or "precheck"
+  return {
+    migrations = true,
+    timeout_ms = 200,
+    max_bytes = 1024 * 1024 * 1024,
+    must_exist = state.active or nil,
+    busy_timeout_ms = flags.busy_timeout_ms and 200 or nil,
+  }
 end
 
 function M.status()
