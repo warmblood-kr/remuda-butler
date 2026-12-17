@@ -3,6 +3,7 @@
 local config = assert(remuda._butler_launch_config)
 local bus = assert(config.bus)
 local system = assert(remuda._butler_system)
+local topic_setup = assert(remuda._butler_topic_setup)
 local sandbox_lib = assert(remuda._butler_sandbox)
 local launch_failure_lines = assert(remuda.butler.launch_failure_lines)
 local topic_config = config.topic_config
@@ -1064,9 +1065,16 @@ local function launch_agent(kind, requested_name, cwd, model, parent, task, rela
   return result or ("launching " .. name)
 end
 
-local function make_topic(name, template, kind, parent, task, model, cwd, profile)
+local function make_topic(name, template, kind, parent, task, model, cwd, profile, complete)
   valid_child_name(name, "topic name")
   load_topic_config()
+  local setup
+  if template then
+    topic_setup.check_capacity()
+    setup = topic_config.templates[template]
+    assert(setup, "unknown Butler topic template: " .. template)
+    assert(type(setup) == "function", "Butler topic template must be a function: " .. template)
+  end
   local root = topic_config.project_home .. "/" .. name
   local created_now = create_fresh_directory(root)
   if not created_now then remuda.mkdir(root) end
@@ -1089,20 +1097,29 @@ local function make_topic(name, template, kind, parent, task, model, cwd, profil
     f:close()
   end
   function topic.run(argv)
-    local ok, why = system.run_in(root, argv)
-    if not ok then error(why, 0) end
-  end
-  if template then
-    local setup = topic_config.templates[template]
-    assert(setup, "unknown Butler topic template: " .. template)
-    assert(type(setup) == "function", "Butler topic template must be a function: " .. template)
-    setup(topic)
+    if system.platform() == "windows" then
+      error("Windows topic templates need process-tree cancellation support", 0)
+    end
+    local executable = type(argv) == "table" and argv[1]
+    if type(executable) == "string" and not system.is_absolute(executable)
+        and executable:find("/", 1, true) then
+      argv = { root .. "/" .. executable, table.unpack(argv, 2) }
+    end
+    return topic_setup.command(argv)
   end
   if created_now and not template then
     write_agent_guidance(root, team_member_guidance(parent or "butler") .. sandbox_lib.guidance_line(profile))
   end
-  return launch_agent(kind, name, cwd or root, model, parent, task, nil,
-    auto_trust and (cwd == nil or cwd == root), profile)
+  local function finish()
+    local launch = function()
+      return launch_agent(kind, name, cwd or root, model, parent, task, nil,
+        auto_trust and (cwd == nil or cwd == root), profile)
+    end
+    if complete then return complete(launch) end
+    return launch()
+  end
+  if setup then return topic_setup.run(setup, topic, finish) end
+  return finish()
 end
 
 -- Shell-facing doors into the same deliberately mutable bus.  These are not
@@ -1119,7 +1136,7 @@ end
 function remuda._butler_topic_new(name, template, kind, model)
   return make_topic(name, template, kind, "butler", nil, model)
 end
-function remuda._butler_topic_delegate(name, task, template, kind, parent, model, cwd, profile)
+function remuda._butler_topic_delegate(name, task, template, kind, parent, model, cwd, profile, complete)
   if profile and profile.sandbox == "full" and sandbox_lib.caller_is_agent() then
     sandbox_lib.refuse_full(sandbox_lib.owner_command("remuda butler topic delegate " .. name .. " --agent codex", profile, cwd) .. " <task...>")
   end
@@ -1150,7 +1167,7 @@ function remuda._butler_topic_delegate(name, task, template, kind, parent, model
   end
   local leader = bus.agents[parent]
   if not leader then error("no Butler leader named " .. tostring(parent), 0) end
-  return make_topic(name, template, kind, parent, task, model, cwd, profile)
+  return make_topic(name, template, kind, parent, task, model, cwd, profile, complete)
 end
 
 -- Entry points turn requested flags into a checked profile (nil when none).

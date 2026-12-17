@@ -88,18 +88,6 @@ function posix.find_command(name, context)
   return nil, name .. " not found in PATH"
 end
 
-local function shell_quote(value)
-  return "'" .. tostring(value):gsub("'", "'\\''") .. "'"
-end
-
-function posix.run_in(directory, argv)
-  local words = { "cd", shell_quote(directory), "&&" }
-  for _, word in ipairs(argv or {}) do words[#words + 1] = shell_quote(word) end
-  local ok, why, code = os.execute(table.concat(words, " "))
-  if ok == true or ok == 0 then return true end
-  return nil, "Butler topic command failed (" .. tostring(why) .. " " .. tostring(code) .. ")"
-end
-
 local windows_selected = package.config:sub(1, 1) == "\\"
 local selected = windows_selected and windows or posix
 local system = { windows = windows, posix = posix }
@@ -211,13 +199,6 @@ function system.data_home(legacy_home, exists)
   if not ok then return legacy_home end
   if keep then return legacy_home, "kept " .. legacy_home .. "/remuda/butler; core's data directory is " .. core end
   return base
-end
-function system.run_in(directory, argv)
-  if windows_selected then
-    return nil, "Butler topic templates cannot run commands with this core on Windows.\n"
-      .. "Next: update Remuda after core process.run gains cwd support"
-  end
-  return posix.run_in(directory, argv)
 end
 -- One-shot event-loop delay for work that must not block the daemon with a sleep.
 function system.after(seconds, callback)

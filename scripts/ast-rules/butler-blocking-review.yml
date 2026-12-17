@@ -1,0 +1,18 @@
+id: butler-blocking-review
+language: Lua
+severity: warning
+message: Check the runtime bound and call sites of this wait, direct reference, or loop.
+files:
+  - packages/butler/**/*.lua
+rule:
+  any:
+    - pattern: remuda.process.run
+    - pattern: host.process.run
+    - pattern: remuda.expect
+    - pattern: remuda["expect"]
+    - pattern: remuda.process["run"]
+    - all:
+        - kind: while_statement
+        - has:
+            field: condition
+            pattern: "true"

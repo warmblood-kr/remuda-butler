@@ -22,7 +22,6 @@ assert(ok, "system module must load without shell calls: " .. tostring(system))
 assert(type(system.find_command) == "function")
 assert(type(system.mkdir_p) == "function")
 assert(type(system.home) == "function")
-assert(type(system.run_in) == "function")
 local after_called = false
 local timer = system.after(1, function() after_called = true end)
 assert(timer == "timer-1" and type(scheduled_callback) == "function",

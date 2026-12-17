@@ -58,6 +58,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install --yes luajit
+      - run: npm install --global @ast-grep/cli@0.51.0
+      - run: ast-grep scan
       - run: tests/fast_tests.sh
 
   shell-deep:

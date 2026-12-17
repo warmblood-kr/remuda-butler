@@ -980,6 +980,7 @@ remuda.butler.native_adopt.install({ bus = bus, launch = remuda.butler.native_la
     if remuda._butler_roster_save then return remuda._butler_roster_save() end
   end,
   trace = function(...) return _butler_session_trace(...) end })
+remuda.exec("butler/topic_setup")
 remuda.exec("butler/launch")
 remuda.exec("butler/startup_controls")
 local launch_agent = remuda._butler_launch_impl.launch_agent
@@ -1233,7 +1234,13 @@ remuda.tool{
   needs = { "name", "task" },
   run = function(a, caller)
     local parent = caller_leader(caller)
-    return "delegated " .. remuda._butler_topic_delegate(a.name, a.task, a.template, a.kind, parent, a.model, nil, remuda._butler_profile(a.kind, nil, a.writable))
+    local profile = remuda._butler_profile(a.kind, nil, a.writable)
+    return remuda._butler_topic_delegate(a.name, a.task, a.template, a.kind, parent, a.model, nil, profile, function(launch)
+      if a.template and caller.kind == "session" then
+        remuda._caller_live(caller.session, caller.instance_id)
+      end
+      return "delegated " .. launch()
+    end)
   end,
 }
 remuda.tool{
