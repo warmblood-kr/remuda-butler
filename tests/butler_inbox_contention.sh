@@ -9,7 +9,7 @@ export XDG_STATE_HOME="$T/state" REMUDA_EXPERIMENTAL_SESSION_HOST=0
 export REMUDA_NO_UPDATE_CHECK=1 REMUDA_MCP_TRACE=1
 export IO_ROOT="$T" IO_SERVER="$S" IO_BINARY="$REMUDA_BIN"
 mode=${1:-bounded}
-[[ "$mode" == baseline || "$mode" == bounded ]]
+[[ "$mode" == baseline || "$mode" == bounded || "$mode" == async ]]
 mkdir -p "$XDG_DATA_HOME/remuda/mods/butler"
 cp -R "$REPO/extension.toml" "$REPO/packages" "$XDG_DATA_HOME/remuda/mods/butler/"
 r() { "$REMUDA_BIN" -s "$S" "$@"; }
@@ -23,6 +23,9 @@ r daemon </dev/null >"$T/daemon.log" 2>&1 &
 ISOLATED_DAEMON_PID=$!
 for _ in $(seq 1 100); do [[ -S "$REMUDA_RUNTIME_DIR/remuda/$S.sock" ]] && break; sleep 0.05; done
 isolated_env_check_daemon
+if [[ "$mode" == async ]]; then
+  [[ $(r -e 'return tostring(remuda.db.capabilities().async_work == true and remuda.fs.read_regular_async ~= nil)') == true ]]
+fi
 r -e "
   local run = remuda.process.run
   remuda.process.run = function(request)
@@ -104,6 +107,7 @@ if [[ "$mode" == baseline ]]; then
 else
   good b
   grep -q 'busy:' "$T/a.json"
+  if [[ "$mode" == async ]]; then grep -q '"isError":true' "$T/a.json"; fi
   [[ $(cat "$T/a.ms") -lt 2000 && $(cat "$T/b.ms") -lt 2000 ]]
 fi
 touch "$T/released"
@@ -112,4 +116,22 @@ ask butler recovered
 good recovered
 grep -q 'private audit anchor' "$T/recovered.json"
 [[ $(sqlite3 "$db" 'SELECT count(*) FROM simple_inbox WHERE is_read=0') == 0 ]]
+if [[ $(r -e 'return tostring(remuda.fs.read_regular_async ~= nil)') == true ]]; then
+  member_cwd=$(r -e 'return remuda._butler_bus.agents.alice.cwd')
+  [[ "$member_cwd" == "$T/"* && -d "$member_cwd" ]]
+  printf '%s\n' 'regular file report from Alice' > "$member_cwd/report.txt"
+  r send alice ""$REMUDA_BIN" -s $S butler send-to-leader --file "$member_cwd/report.txt" >$T/report.log 2>&1; echo \$? >$T/report.rc"
+  wait_file "$T/report.rc"
+  [[ $(cat "$T/report.rc") == 0 ]] || { cat "$T/report.log" >&2; exit 1; }
+  ask butler file_report
+  good file_report
+  grep -q 'regular file report from Alice' "$T/file_report.json"
+  sampled=false
+  for _ in $(seq 1 60); do
+    sampled=$(r -e 'return tostring(remuda.daemon.cached_metrics() ~= nil)')
+    [[ "$sampled" == true ]] && break
+    sleep 0.05
+  done
+  [[ "$sampled" == true ]]
+fi
 echo PASS

@@ -295,9 +295,28 @@ local function disk_used(text)
   return nil
 end
 
+local function cached_metrics()
+  local sample = remuda.daemon.cached_metrics()
+  local function percent(usage)
+    local total = usage and usage.total_bytes
+    local used = usage and usage.used_bytes
+    if not total or not used or total <= 0 or used < 0 or used > total then return "n/a" end
+    return tostring(math.floor(100 * (used / total) + 0.5)) .. "%"
+  end
+  if not sample or sample.age_ms >= 15000 then return { cpu = "n/a", mem = "n/a", disk = "n/a" } end
+  return {
+    cpu = sample.cpu_percent and tostring(sample.cpu_percent) .. "%" or "n/a",
+    mem = percent(sample.memory),
+    disk = percent(sample.system_disk),
+  }
+end
+
 -- Read only bounded OS counters. Optional readers make the parsers testable;
 -- failures are isolated so a missing source affects only its own value.
 function system.status_metrics(readers)
+  if readers == nil and remuda.daemon and remuda.daemon.cached_metrics then
+    return cached_metrics()
+  end
   readers = type(readers) == "table" and readers or {}
   local read_file = readers.read_file or read_all
   local run = readers.run

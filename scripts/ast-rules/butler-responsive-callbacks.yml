@@ -1,0 +1,21 @@
+id: butler-responsive-callbacks
+language: Lua
+severity: error
+message: This callback runs on the shared Lua thread. Use a worker or cached read for I/O.
+files:
+  - packages/butler/inbox_async.lua
+  - packages/butler/status_command.lua
+  - packages/butler/topic_setup.lua
+rule:
+  any:
+    - pattern: remuda.process.run
+    - pattern: remuda.process["run"]
+    - pattern: io.open
+    - pattern: io["open"]
+    - pattern: io.lines
+    - pattern: io["lines"]
+    - pattern: remuda.expect
+    - pattern: remuda.fs.write_atomic
+    - pattern: $DB:query($$$ARGS)
+    - pattern: $DB:exec($$$ARGS)
+    - pattern: $DB:batch($$$ARGS)

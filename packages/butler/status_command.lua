@@ -78,7 +78,7 @@ end
 
 local function metrics_line(metrics)
   metrics = type(metrics) == "table" and metrics or {}
-  return "load     cpu " .. metric_text(metrics.cpu, false)
+  return "load     cpu " .. metric_text(metrics.cpu, type(metrics.cpu) == "string" and metrics.cpu:sub(-1) == "%")
     .. " · mem " .. metric_text(metrics.mem, true)
     .. " · disk " .. metric_text(metrics.disk, true)
 end
