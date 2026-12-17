@@ -648,10 +648,13 @@ local function peer_group_topic_cases()
   for _, delivery in ipairs(deliveries) do
     local reply=remuda.json.decode(delivery.payload)
     assert(reply.thread_id==root.id and reply.in_reply_to==root.id)
-    assert(#reply.recipients==1 and reply.recipients[1].id==expected[delivery.node])
-    expected[delivery.node]=nil
+    assert(reply.target_node==delivery.node and expected[delivery.node], 'unexpected reply destination')
+    local audience={}
+    for _, recipient in ipairs(reply.recipients) do audience[recipient.node]=recipient.id end
+    assert(#reply.recipients==2 and audience[owner_node]==owner.id and audience[source]==author.id,
+      'each peer envelope must preserve the full reply audience')
   end
-  assert(not next(expected),'group reply missed an original participant')
+  assert(deliveries[1].node~=deliveries[2].node, 'group reply missed an original participant node')
   local pending=assert(db:query('SELECT node, payload FROM peer_group_outbox WHERE message_id=?',{private}))
   assert(#pending==1 and pending[1].node==owner_node,'author-only reply must only target the author node')
   local reply=remuda.json.decode(pending[1].payload)
