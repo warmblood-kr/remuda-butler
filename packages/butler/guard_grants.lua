@@ -231,17 +231,12 @@ function M.held() return live() end
 -- ponytail: on a core without fs.lock this runs unlocked, as Butler's single-instance guard does.
 local function locked(path, fn)
   if not (remuda.fs and type(remuda.fs.lock) == "function") then return fn() end
-  for _ = 1, 20 do
-    local ok, handle = pcall(remuda.fs.lock, path)
-    if ok and handle then
-      local ran, a, b = pcall(fn)
-      pcall(function() handle:release() end)
-      if not ran then return nil, tostring(a) end
-      return a, b
-    end
-    pcall(remuda.process.run, { argv = { "sleep", "0.05" }, timeout = 2 })
-  end
-  return nil, "grant store is busy"
+  local ok, handle = pcall(remuda.fs.lock, path)
+  if not ok or not handle then return nil, "grant store is busy" end
+  local ran, a, b = pcall(fn)
+  pcall(function() handle:release() end)
+  if not ran then return nil, tostring(a) end
+  return a, b
 end
 
 -- Record a grant. Returns its id (gNNN), or nil and why. TTL <= 24h whoever asks.

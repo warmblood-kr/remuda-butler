@@ -134,4 +134,18 @@ if [[ $(r -e 'return tostring(remuda.fs.read_regular_async ~= nil)') == true ]];
   done
   [[ "$sampled" == true ]]
 fi
+
+if [[ "$mode" == async ]]; then
+  audit=$(r -e "
+    remuda._butler_guard_dir = '$T/guard-fixture'
+    local original, times = remuda.fs.lock, 0
+    remuda.fs.lock = function() times = times + 1; return nil, 'held' end
+    local ok, why = remuda.butler.guard_policy.append({
+      session = 'butler', kind = 'test', event = 'test', class = 'other', summary = 'audit lock fixture',
+    })
+    remuda.fs.lock = original
+    return tostring(ok == nil and tostring(why):find('audit log is busy', 1, true) ~= nil and times == 1)
+  ")
+  [[ "$audit" == true ]]
+fi
 echo PASS

@@ -165,7 +165,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: warmblood-kr/remuda
-          ref: devel
+          ref: d0c850985a81644fda5fb164e9f04afc1276a312
           path: remuda-liveness-core
       - uses: actions/cache@v4
         with:
