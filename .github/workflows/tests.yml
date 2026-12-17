@@ -141,7 +141,7 @@ jobs:
           key: ${{ runner.os }}-butler-sqlite-core-8dc35489db53c6aebfdf3f5aa1fbd91614b2c281
       - name: Build SQLite-capable core
         working-directory: remuda-sqlite-core
-        run: cargo build -p remuda-native --bin remuda
+        run: cargo build -p remuda-native --bin remuda --bin remuda-session-host
       - name: Verify migration and inbox use
         env:
           REMUDA_BIN: ${{ github.workspace }}/remuda-sqlite-core/target/debug/remuda
