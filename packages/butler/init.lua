@@ -40,7 +40,8 @@ local RUNTIME_HELPERS = {
   "_butler_reconcile", "_butler_reconcile_retry", "_butler_done_tick",
   "_butler_compaction_tick", "_butler_session_exited", "_butler_compaction_submit",
   "_butler_read_receipts_tick",
-  "_butler_cancel_active_choosers",
+  "_butler_cancel_active_choosers", "_butler_topic_setup", "_butler_launch",
+  "_butler_topic_new", "_butler_topic_delegate", "_butler_launch_impl",
   -- Dynamic deps read by restored notice closures. Durable bus/mail/journal
   -- modules stay live and are deliberately absent.
   "_butler_notify_policy", "_butler_composer_decision", "_butler_approved_text_policy",
@@ -809,6 +810,7 @@ return {
       -- it is reported, never claimed healthy.
       host._butler_relay_owner_unverified = true
     end
+    if host._butler_topic_setup then host._butler_topic_setup.stop() end
     if dialogs then dialogs.stop() end
     local controls = host.butler and host.butler.startup_controls
     if controls and type(controls.stop_all) == "function" then pcall(controls.stop_all) end
@@ -831,6 +833,10 @@ return {
   end,
   hooks = {
     { event = "butler-start", id = "boot", run = load_main },
+    { event = "butler/topic-command-exit", id = "topic-setup",
+      run = function(_, code, id)
+        if host._butler_topic_setup then host._butler_topic_setup.completed(code, id) end
+      end },
     { event = "butler/deliver", id = "inbox", depth = 0,
       run = function(_, message)
         local ok, result = pcall(host._butler_inbox_delivery, message)

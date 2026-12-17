@@ -1,0 +1,12 @@
+id: butler-shell-blocking
+language: Lua
+severity: error
+message: Shell calls or aliases can block the shared Butler Lua runtime. Use a bounded asynchronous worker.
+files:
+  - packages/butler/**/*.lua
+rule:
+  any:
+    - pattern: os.execute
+    - pattern: io.popen
+    - pattern: os["execute"]
+    - pattern: io["popen"]
