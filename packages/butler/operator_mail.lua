@@ -414,13 +414,22 @@ function M.run(request)
   return dispatch(request, owner())
 end
 
-local function paired_inbox(request, mailbox_id)
+local function paired_owner(mailbox_id)
   local caller = core_caller()
   if type(caller) ~= "table" or caller.kind ~= "paired_inbox" then
     error("the paired inbox requires an authorized paired operation", 0)
   end
   local from = configured_owner()
   if mailbox_id ~= from.id then error("the paired inbox mailbox is not configured here", 0) end
+  return from
+end
+
+local function paired_inbox(request, mailbox_id)
+  local from = paired_owner(mailbox_id)
+  if type(request) == "table" and type(request.request_id) == "string"
+      and request.request_id:match("^butler_mcp_") then
+    error("reserved Butler tunnel request ID", 0)
+  end
   if type(request) == "table" and (request.kind == "send" or request.kind == "reply"
       or request.kind == "send_many" or request.kind == "reply_all" or request.kind == "reply_many"
       or request.kind == "forward"
@@ -428,6 +437,61 @@ local function paired_inbox(request, mailbox_id)
       and request.request_id == nil then
     error("paired inbox writes require a request ID", 0)
   end
+  return dispatch(request, from)
+end
+
+local function tunnel_receipt(from, id)
+  local admitted, err = config.mail.has_tunnel_receipt(from.id, id)
+  if err then error("cannot read Butler task admission", 0) end
+  return admitted
+end
+
+local function tunnel_root(from, id)
+  if tunnel_receipt(from, message_id(id)) then
+    local root = remuda.json.decode(find(from.id, id).envelope)
+    local target = root.to[1]
+    if root.from.id == from.id and root.from.kind == "operator" and root.from.host == "local"
+        and #root.to == 1 and target.host == "local" and target.session == "butler"
+        and not (root.in_reply_to or root.mail_version or root.peer_thread or root.receipt_of) then
+      return root
+    end
+  end
+  error("this thread is outside the ChatGPT Butler task scope", 0)
+end
+
+local function tunnel_history(from, request)
+  local root = tunnel_root(from, request.thread_id)
+  local page = history(from, {thread_id=root.id, before_seq=request.before_seq or math.maxinteger})
+  local messages = remuda.json.array({})
+  for _, item in ipairs(page.messages) do
+    local direct = not (item.recipients or item.receipt_of or item.forward_of)
+      and item.from.host == "local" and item.to.host == "local"
+    local published = direct and item.in_reply_to and item.from.id == root.to[1].id
+      and item.to.id == from.id and item.to.kind == "operator"
+    local submitted = direct and item.from.id == from.id and item.to.id == root.to[1].id
+      and (item.message_id == root.id or tunnel_receipt(from, item.message_id))
+    if published or submitted then
+      messages[#messages + 1] = {message_id=item.message_id, author=item.from.session,
+        created_at=item.created_at, text=item.text, kind=published and "report" or "instruction"}
+    end
+  end
+  return {status="accepted", thread_id=root.id, accepted_at=root.created_at,
+    messages=messages, previous_before_seq=page.previous_before_seq}
+end
+
+local function tunnel_inbox(request, mailbox_id)
+  local from = paired_owner(mailbox_id)
+  if request.kind == "archive" then
+    tunnel_receipt(from, "")
+    return {ready=true}
+  end
+  if request.kind == "history" then return tunnel_history(from, request) end
+  if (request.kind ~= "send" and request.kind ~= "reply") or request.node ~= nil
+      or request.session ~= "butler" or type(request.request_id) ~= "string"
+      or not request.request_id:match("^butler_mcp_[A-Za-z0-9_-]+$") then
+    error("invalid Butler tunnel operation", 0)
+  end
+  if request.kind == "reply" then tunnel_root(from, request.message_id) end
   return dispatch(request, from)
 end
 
@@ -575,6 +639,7 @@ end
 
 remuda._butler_operator_mail = M.run
 remuda._butler_paired_inbox = paired_inbox
+remuda._butler_tunnel_inbox = tunnel_inbox
 M.configured_owner = configured_owner
 M.selected_member = selected_member
 M.member_sender = member_sender
