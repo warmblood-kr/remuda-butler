@@ -162,6 +162,14 @@ function M.operator_request(db, owner, request_id)
   return rows[1]
 end
 
+-- A tunnel task is admitted by the receipt committed with its sent copy.
+function M.has_tunnel_receipt(db, owner, id)
+  local rows, err = db:query([[SELECT 1 AS committed FROM operator_requests
+    WHERE owner = ? AND message_id = ? AND request_id GLOB 'butler_mcp_*' LIMIT 1]], {owner, id})
+  if not rows then return nil, err end
+  return rows[1] ~= nil
+end
+
 local function transaction(db, work)
   local begun, err = db:exec('BEGIN IMMEDIATE', {})
   if not begun then return nil, err end

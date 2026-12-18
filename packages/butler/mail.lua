@@ -1150,14 +1150,26 @@ local function recipient_states(id, recipients)
 end
 
 local operator_requests_ready = false
-local function operator_request(name, id)
+local function operator_request_store()
   local simple = assert(config.simple)
   if not operator_requests_ready then
     local ready, err = simple.store.prepare_operator_requests(simple.db)
     if not ready then return nil, err end
     operator_requests_ready = true
   end
+  return simple
+end
+
+local function operator_request(name, id)
+  local simple, err = operator_request_store()
+  if not simple then return nil, err end
   return simple.store.operator_request(simple.db, file_component(name), id)
+end
+
+local function has_tunnel_receipt(name, id)
+  local simple, err = operator_request_store()
+  if not simple then return nil, err end
+  return simple.store.has_tunnel_receipt(simple.db, file_component(name), id)
 end
 
 local peer_ready = false
@@ -1401,6 +1413,7 @@ remuda._butler_mail = { mailbox = mailbox, queue = queue, accept_delivery = acce
   inline_attempt = inline_attempt, confirm_inline = confirm_inline,
   inline_reserved = inline_reserved, release_inline = release_inline, complete_inline_unread = complete_inline_unread,
   operator_request = operator_request,
+  has_tunnel_receipt = has_tunnel_receipt,
   peer_delivery = peer_delivery, stage_peer_outbox = stage_peer_outbox, storage_key = file_component,
   queue_logical = queue_logical,
   recipient_states = recipient_states,
