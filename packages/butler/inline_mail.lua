@@ -156,6 +156,7 @@ local function current(agent, job)
 end
 
 local REFUSAL_KIND = {
+  host_inline_unsupported = 'host_inline_unsupported',
   no_route = 'no_route',
   pty_unavailable = 'no_route',
   session_unavailable = 'session_unavailable',

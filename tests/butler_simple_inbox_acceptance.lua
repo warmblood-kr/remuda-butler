@@ -530,14 +530,14 @@ end
 local function inline_retry_case(sender_agent, waiting_agent, other_agent)
   local inline, config = remuda._butler_inline_mail, remuda._butler_inline_mail_config
   local receiver, clock = config.receiver, config.now
-  local epoch, calls, outcomes = os.time(), {}, {}
+  local epoch, calls, outcomes, reasons = os.time(), {}, {}, {}
   config.now = function() return epoch end
   config.receiver = {offer = function(_, _, id, render, reserve)
     local expected = outcomes[id]
     if not expected then return 'definitely_not_written' end
     calls[id] = (calls[id] or 0) + 1
     assert(reserve(render(2048)))
-    local reason = expected[2] and 'host_refused' or 'input_observer_busy'
+    local reason = reasons[id] or (expected[2] and 'host_refused' or 'input_observer_busy')
     return expected[calls[id]] or expected[#expected], 'full', reason
   end}
   drain_inline_offers()
@@ -593,6 +593,16 @@ local function inline_retry_case(sender_agent, waiting_agent, other_agent)
   status(exhausted, 'no input was written (retry limit reached)')
   assert(mail.inbox(waiting_agent.id, {only=exhausted}):find('Always refused before writing',1,true))
   status(exhausted, 'marked read')
+  local legacy = send(other_agent, 'Retained host is incompatible', {'definitely_not_written'})
+  reasons[legacy] = 'host_inline_unsupported'
+  inline.tick()
+  epoch = epoch + 60
+  inline.tick()
+  assert(calls[legacy] == 1 and not mail.inline_offer_pending(other_agent.id, legacy)
+    and mail.is_unread(other_agent.id, legacy), 'incompatible host queued a futile retry or lost the mail')
+  local legacy_status = status(legacy, 'the session host does not support guarded input')
+  assert(legacy_status:find('remuda butler inbox ' .. legacy, 1, true), legacy_status)
+  assert(mail.inbox(other_agent.id, {only=legacy}):find('Retained host is incompatible', 1, true))
   config.receiver, config.now = receiver, clock
 end
 
