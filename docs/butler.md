@@ -458,11 +458,18 @@ remuda butler mail-status MESSAGE_ID
 ```
 
 `reply` and MCP `butler_reply` keep each answer in the original thread. A queued
-message is saved in the sender's outbox. `mail-status` on the sender's node can
-confirm that the recipient inbox accepted it. A separate read receipt returns
-when the recipient reads the message. Operators can use the same commands from
-a local terminal. The first supported remote send creates the local operator
-mailbox if needed, independently of Browser pairing.
+peer message is saved in the sender's outbox. Run `mail-status` on the sender's
+node to check Inbox acceptance, input delivery and the mailbox's read state.
+Compatible peers report current input and read state. If the peer is offline,
+the sender can still see a stored acceptance or read receipt. Terminal
+submission leaves the Inbox copy unread until there is a read observation.
+
+Butler retries a confirmed, temporary refusal before writing to the same
+session. It keeps mail in the Inbox if retries are exhausted or the write
+cannot be confirmed. Messages queued for the same remote session by the same
+sender are accepted in order, while sends to other recipients can continue.
+Operators can use the same commands from a local terminal. The first supported
+remote send creates the local operator mailbox if needed.
 
 Older peers can still exchange ordinary messages. The CLI labels those sends
 `unthreaded cluster mail`. To continue an older message, start a new thread.

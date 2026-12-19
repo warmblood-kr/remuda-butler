@@ -75,6 +75,33 @@ local function check_inline_claims(index, db)
   assert(index.settle_inline_offer(db, '6161', 'operator', 'op-1') == 1)
   rows = assert(index.inline_offers(db, 8))
   assert(#rows == 2 and rows[1].message_id == 'peer' and rows[2].message_id == 'group')
+
+  local retry = rows[1]
+  assert(index.claim_inline_offer(db, retry.recipient, retry.message_id, retry.instance_id, 'retry', '', false) == 1)
+  local write_fails = {exec=function(_, sql, args)
+    if sql:match('^INSERT INTO inline_mail_pending') then return nil, 'retry insert refused' end
+    return db:exec(sql, args)
+  end}
+  assert(index.defer_inline_offer(write_fails, retry.recipient, retry, 'retry', 100) == nil)
+  assert(index.inline_reserved(db, retry.recipient, retry.message_id), 'failed restage deleted the existing fence')
+  assert(index.defer_inline_offer(db, retry.recipient, retry, 'retry', 100) == 1)
+end
+
+local function check_peer_outbox_order(index, db)
+  assert(index.prepare_peer_outbox(db))
+  local function stage(id, instance)
+    local payload = host.json.encode({to={kind='session', id='member', instance_id=instance}})
+    assert(index.stage_peer_outbox(db, 'sender', id, '{}', 'body', '{}', 'peer', payload))
+  end
+  stage('first', 'same')
+  stage('second', 'same')
+  stage('independent', 'other')
+  assert(index.retry_peer_outbox(db, 'first', 10))
+  local due = assert(index.due_peer_outbox(db, 9, 8))
+  assert(#due == 1 and due[1].message_id == 'independent', 'same peer recipient overtook a delayed head')
+  assert(index.accept_peer_outbox(db, 'first', 'member'))
+  due = assert(index.due_peer_outbox(db, 9, 8))
+  assert(#due == 2 and due[1].message_id == 'second', 'acknowledgement must release the next peer send')
 end
 
 return {api='remuda-module-v1',state_version=1,
@@ -101,6 +128,10 @@ return {api='remuda-module-v1',state_version=1,
    rows=assert(index.unread(state.db,'6161'))
    assert(#rows==1 and rows[1].message_id=='C' and rows[1].body=='body C','restart must preserve reads and new mail')
    stage_inline_cases(index, state.db)
+   assert(state.db:exec('ALTER TABLE inline_mail_pending DROP COLUMN retry_count', {}))
+   assert(state.db:exec('ALTER TABLE inline_mail_pending DROP COLUMN due_at', {}))
+   assert(index.prepare_inline_attempts(state.db))
+   assert(state.db:exec('ALTER TABLE inline_mail_attempts DROP COLUMN outcome', {}))
    assert(state.db:close())
    state.db=assert(host.db.open('inbox',{migrations=true}))
    assert(index.import(state.db,root,files,host.json))
@@ -109,6 +140,13 @@ return {api='remuda-module-v1',state_version=1,
    state.db=assert(host.db.open('inbox',{migrations=true}))
    assert(index.inline_offer_pending(state.db, '6161', 'direct') == false)
    assert(index.inline_reserved(state.db, '6161', 'direct') == true, 'started attempt must survive restart')
+   assert(#assert(index.inline_offers(state.db, 8, nil, 99)) == 0, 'deferred head and its followers must survive restart')
+   local due = assert(index.inline_offers(state.db, 1, nil, 100))[1]
+   assert(due.message_id == 'peer' and due.retry_count == 1 and due.instance_id == 'peer-1',
+     'restart lost the retry budget or changed the intended session')
+   assert(index.claim_inline_offer(state.db, '6161', 'peer', 'replacement', 'replacement', '', false) == 0,
+     'a new instance must not be allowed to claim the old offer')
+   check_peer_outbox_order(index, state.db)
    return 'simple SQLite import, read, and inline offer storage ok'
  end,
  stop=function(state) pcall(state.db.close,state.db) end}
