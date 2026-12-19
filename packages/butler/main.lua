@@ -1197,6 +1197,7 @@ remuda._butler_commands_config = { current_agent = current_agent, OPERATOR = OPE
 remuda.exec("butler/schedule")
 remuda.exec("butler/task_history")
 remuda.exec("butler/task_roles")
+remuda.exec("butler/task_execution")
 remuda.exec("butler/task_space")
 remuda.exec("butler/schedule_cli")
 remuda.exec("butler/status_hook")

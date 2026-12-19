@@ -66,6 +66,17 @@ if member_task alice "'browse','$id'" | grep -F 'Check Windows'; then exit 1; fi
 task browse "$id" | grep -F "delivery $pending"
 member_task bob "'context','$id','developer'" | grep -F "Check Windows"
 if member_task alice "'context','$id','developer'"; then exit 1; fi
+repo="$T/work"
+git init -q "$repo"
+git -C "$repo" -c user.email=test@example.org -c user.name=Test commit --allow-empty -qm init
+rev=$(task prepare "$id" developer "$repo" codex)
+task preview "$id" developer | grep 'Check Windows'
+touch "$repo/dirty"
+if task resume "$id" developer "$rev"; then exit 1; fi
+mv "$repo/dirty" "$T/untracked"
+run=$(task resume "$id" developer "$rev")
+[[ "$run" == task-* && "$run" == "$(task resume "$id" developer "$rev")" ]]
+task preview "$id" developer | grep -F "$run"
 first=$(printf 'v1' | task save "$id" notes.md -)
 [[ $(r vfs get "$first" --local) == v1 ]]
 if printf 'oops' | task save "$id" ../bad -; then exit 1; fi

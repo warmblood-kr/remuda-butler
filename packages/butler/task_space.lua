@@ -65,6 +65,7 @@ local function list()
   return table.concat(lines, "\n")
 end
 
+local execution = remuda.butler.task_execution
 local roles = remuda.butler.task_roles
 local history = remuda.butler.task_history
 local function existing(id)
@@ -166,6 +167,7 @@ local function browse(id, principal)
   end
   return remuda.json.encode({id = id, title = name, state = head.state,
     bindings = remuda.json.array(bindings),
+    executions = remuda.json.array(principal.tag == "operator" and execution.list(id) or {}),
     warnings = remuda.json.array(history.compare(path, reviewed)),
     files = remuda.json.array(files), roles = remuda.json.array(team(path))})
 end
@@ -179,6 +181,9 @@ local function open_role(fn)
 end
 
 local actions = {
+  prepare = open_role(execution.prepare),
+  preview = open_role(function(v) return remuda.json.encode(execution.preview(v)) end),
+  resume = open_role(execution.resume),
   note = open_role(roles.note),
   context = function(v,p) existing(v.ID); return roles.context(v,p) end,
   offer = open_role(roles.offer),
@@ -208,6 +213,9 @@ local function spec(about, ...)
 end
 
 M.spec = {name = "remuda butler task", verbs = {
+  prepare = spec("Inspect a clean local Git worktree", "ID","ROLE","DIR","KIND","MODEL?"),
+  preview = spec("Check a role before launch", "ID","ROLE"),
+  resume = spec("Resume a previewed role", "ID","ROLE","REVISION"),
   note = spec("Share an approved summary with this role", "ID","ROLE","DECISION","NEXT"),
   context = spec("Read the last approved summary", "ID","ROLE"),
   offer = spec("Offer a linked role to a registered member", "ID","ROLE","SESSION","INSTANCE","REQUEST","BRIEF"),
@@ -243,7 +251,7 @@ function M.cli(report, principal, stdin)
   if principal.tag ~= "operator" and principal.tag ~= "member" then
     return remuda.fail("Unknown Butler caller", 1)
   end
-  local operator = {note = true, offer = true, link = true, complete = true, reopen = true}
+  local operator = {prepare=true, preview=true, resume=true, note = true, offer = true, link = true, complete = true, reopen = true}
   if operator[report.verb] and principal.tag ~= "operator" then
     return remuda.fail("This task action requires the local operator", 1)
   end
