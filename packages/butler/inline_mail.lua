@@ -7,6 +7,7 @@ local RETRY_DELAYS = {2, 8, 30}
 local TRANSIENT_REFUSALS = {
   binding_starting = true,
   host_prepare_refused = true,
+  host_refused = true, -- The host rejected admission before starting the PTY write.
   human_attached = true,
   input_observer_busy = true,
 }

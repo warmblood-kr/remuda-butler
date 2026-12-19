@@ -530,7 +530,8 @@ local function inline_retry_case(sender_agent, waiting_agent, other_agent)
     if not expected then return 'definitely_not_written' end
     calls[id] = (calls[id] or 0) + 1
     assert(reserve(render(2048)))
-    return expected[calls[id]] or expected[#expected], 'full', 'input_observer_busy'
+    local reason = expected[2] and 'host_refused' or 'input_observer_busy'
+    return expected[calls[id]] or expected[#expected], 'full', reason
   end}
   drain_inline_offers()
   local function send(to, body, sequence)
