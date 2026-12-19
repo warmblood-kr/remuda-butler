@@ -339,7 +339,7 @@ local function status_settings(path, key, memory_dir)
   local text = '{' .. top_extra .. '"permissions":{"allow":[' .. table.concat(allow, ",") .. ']' .. permissions_extra
     .. '},"statusLine":{"type":"command","command":'
     .. json_quote("remuda -s " .. shell_quote(server) .. " --stdin butler statusline " .. shell_quote(path))
-    .. '},"hooks":{' .. guard_hooks .. '"UserPromptSubmit":[' .. hook .. '],"Stop":[' .. hook .. '],"Notification":[' .. hook .. '],"PostToolUse":[' .. hook .. '],"PostToolUseFailure":[' .. hook .. ']}}'
+    .. '},"hooks":{' .. guard_hooks .. '"SessionStart":[' .. hook .. '],"UserPromptSubmit":[' .. hook .. '],"Stop":[' .. hook .. '],"Notification":[' .. hook .. '],"PostToolUse":[' .. hook .. '],"PostToolUseFailure":[' .. hook .. ']}}'
   -- Checked private atomic write (0600) into the exclusive directory. Failure
   -- is reported to the caller with no path, so no launch can name a missing
   -- or partial file.

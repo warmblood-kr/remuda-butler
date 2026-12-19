@@ -1,6 +1,9 @@
 -- `remuda butler status-hook` and the Claude `.state` reader. Run from the repo root:
 --   luajit tests/butler_status_hook.lua
+local saved_id = "a99ea9e2-7cbb-4ee4-9837-3b0ac25ab239"
 local payloads = {
+  ['{"e":"resume"}'] = { hook_event_name = "SessionStart", session_id = saved_id, transcript_path = "/private/untouched" },
+  ['{"e":"unsafe"}'] = { hook_event_name = "SessionStart", session_id = "--continue" },
   ['{"e":"submit"}'] = { hook_event_name = "UserPromptSubmit", prompt = "SECRET" },
   ['{"e":"stop"}'] = { hook_event_name = "Stop" },
   ['{"e":"perm"}'] = { hook_event_name = "Notification", notification_type = "permission_prompt", message = "SECRET" },
@@ -30,7 +33,8 @@ _G.remuda = {
   _workspace_attention = function(kind) alerts[#alerts + 1] = kind end,
   _butler_caller_principal = { resolve = function(caller)
     if caller and caller.kind == "unknown" then return { tag = "unidentified" } end
-    return { tag = "member", alias = "member-1", kind = "claude", status_path = caller and caller.registered or "/tmp/x.status" }
+    return { tag = "member", alias = "member-1", kind = "claude", status_path = caller and caller.registered or "/tmp/x.status",
+      instance_id = (not caller or caller.kind ~= "legacy") and "fixture-instance" or nil }
   end },
 }
 local hook = dofile("packages/butler/status_hook.lua")
@@ -56,6 +60,15 @@ check(word_of('{"e":"other"}'), nil, "unknown event ignored")
 check(word_of("{broken"), nil, "malformed JSON ignored")
 check(word_of("[1]"), nil, "non-object JSON ignored")
 check(word_of("nothing mapped"), nil, "undecodable input ignored")
+
+local locator = fire('{"e":"resume"}')
+check(locator and locator.path, "/tmp/x.status.conversation", "exact Claude identity recorded beside owned telemetry")
+check(locator.text, saved_id .. "\n", "only the provider UUID is stored")
+check(locator.private, true, "provider locator is private")
+check(fire('{"e":"unsafe"}'), nil, "unvalidated locator ignored")
+check(fire('{"e":"resume"}', "/tmp/../unregistered.status"), nil, "foreign locator path refused")
+check(hook.run({ "status-hook", "/tmp/x.status" }, { kind = "legacy", stdin = '{"e":"resume"}' }), "", "a legacy caller is ignored")
+check(written[1], nil, "a name-only registration cannot publish a recovery locator")
 
 local w = fire('{"e":"perm"}')
 check(w.path, "/tmp/x.status.state", "state file beside the status file")
@@ -89,6 +102,17 @@ remuda._butler_agent_builders, remuda._butler_agent_support = {}, { status_setti
 remuda._butler_telemetry_adapters = {}
 remuda._butler_agent_startup = { claude = { modals = {} } }
 dofile("packages/butler/agents/claudecode.lua")
+remuda._butler_claude_autocompact_supported = false
+local argv = remuda._butler_agent_builders.claude({
+  name = "member-1", model = "opus", settings_path = "/tmp/settings.json",
+  mcp_config_path = "/tmp/mcp.json", resume_session = saved_id,
+})
+local args = table.concat(argv, " ")
+assert(args:find("--resume " .. saved_id, 1, true), args)
+assert(args:find("--settings /tmp/settings.json", 1, true), args)
+assert(not args:find("--continue", 1, true), args)
+assert(not pcall(remuda._butler_agent_builders.claude, { resume_session = "--continue" }))
+
 local base = os.tmpname()
 local function state_of(content)
   local f = assert(io.open(base .. ".state", "w")); f:write(content); f:close()
