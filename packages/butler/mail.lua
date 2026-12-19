@@ -1331,10 +1331,14 @@ local function clear_inline_pty(attempt)
   return store.clear_inline_pty(db, attempt)
 end
 
-local function inline_offers(limit)
+local function inline_offers(limit, pending)
   if not config.simple then return {} end
   local store, db = inline_store()
-  local rows, err = store.inline_offers(db, limit)
+  local excluded = remuda.json.array({})
+  for recipient in pairs(pending or {}) do
+    excluded[#excluded + 1] = file_component(recipient)
+  end
+  local rows, err = store.inline_offers(db, limit, remuda.json.encode(excluded))
   if not rows then return nil, err end
   for _, row in ipairs(rows) do decode_recipient(row) end
   return rows

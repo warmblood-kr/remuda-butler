@@ -224,9 +224,7 @@ local function run_offer(job)
   local agent = identity and config.bus.agents[identity.alias]
   trace_offer(job, "started")
   local result, reason
-  if pending[job.recipient] then
-    reason = 'input_in_progress'
-  elseif current(agent, job) then
+  if current(agent, job) then
     result, reason = M.present(agent, job)
   else
     reason = "session_unavailable"
@@ -238,13 +236,17 @@ local function run_offer(job)
 end
 
 function M.tick()
-  local ok, jobs, err = pcall(mail.inline_offers, 1)
+  -- Keep the next offer durable while this mailbox's previous input settles.
+  -- Other mailboxes remain eligible in the same scan.
+  local ok, jobs, err = pcall(mail.inline_offers, 1, pending)
   if not ok or not jobs then
     config.trace('inline_offer_list_error', tostring(ok and err or jobs))
     return
   end
   local job = jobs[1]
-  if job and not pcall(run_offer, job) then trace_offer(job, 'error', 'offer_failed') end
+  if job and not pending[job.recipient] and not pcall(run_offer, job) then
+    trace_offer(job, 'error', 'offer_failed')
+  end
 end
 
 local function finish_pending(recipient, attempt, status, reason)

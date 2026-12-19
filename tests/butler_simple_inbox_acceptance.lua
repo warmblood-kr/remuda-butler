@@ -464,6 +464,47 @@ local function managed_peer_reply_cases(run)
   cluster.nodes, cluster._peer_inbox_validate = nodes, validate
 end
 
+local function inline_burst_case(sender_agent, waiting_agent, other_agent)
+  local inline, config = remuda._butler_inline_mail, remuda._butler_inline_mail_config
+  local original_receiver = config.receiver
+  local first, second, other, ready
+  local offered = {}
+  config.receiver = {offer = function(_, _, id, render, reserve)
+    if id ~= first and id ~= second and id ~= other then return 'definitely_not_written' end
+    offered[#offered + 1] = id
+    local text, mode = render(2048)
+    assert(reserve(text, mode))
+    if id == first then
+      return 'pending', mode, nil, {poll = function() return ready and 'submitted' or 'awaiting' end}
+    end
+    return 'submitted', mode
+  end}
+  drain_inline_offers()
+
+  local function send(to, body)
+    return assert(remuda._butler_send(sender_agent.alias, to.alias, body):match('^queued (%S+)'))
+  end
+  first = send(waiting_agent, 'First message to the waiting agent')
+  second = send(waiting_agent, 'Second message to the waiting agent')
+  other = send(other_agent, 'Message for a different agent')
+  inline.tick()
+  inline.poll()
+  inline.tick()
+  assert(mail.inline_offer_pending(waiting_agent.id, second), 'a busy input attempt discarded the next offer')
+  assert(#offered == 2 and offered[1] == first and offered[2] == other,
+    'a waiting agent delayed delivery to a different agent')
+  inline.tick()
+  assert(#offered == 2, 'the next offer started before the first attempt settled')
+  ready = true
+  inline.poll()
+  inline.tick()
+  inline.tick()
+  assert(#offered == 3 and offered[3] == second, 'the next offer was not delivered exactly once')
+  assert(not mail.inline_offer_pending(waiting_agent.id, second) and mail.is_unread(waiting_agent.id, second),
+    'a terminal submission must settle its offer and keep the Inbox copy unread')
+  config.receiver = original_receiver
+end
+
 local function group_mail_cases()
   local run=remuda._butler_operator_mail
   local marker=os.getenv('XDG_DATA_HOME')..'/group-mail.json'
@@ -483,6 +524,7 @@ local function group_mail_cases()
   local agents=remuda._butler_bus.agents
   local a,b,c=agents.butler,agents['group-cc'],agents['group-outsider']
   assert(a.instance_id and b.instance_id and c.instance_id,'group fixture needs exact registrations')
+  inline_burst_case(c, a, b)
   local recipients=remuda.json.array({
     {role='to',session=a.session_name,instance_id=a.instance_id},
     {role='cc',session=b.session_name,instance_id=b.instance_id},

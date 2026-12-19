@@ -706,9 +706,10 @@ end
 
 -- Pending offers point at the canonical inbox row. Reserving a first write
 -- consumes the offer, leaving the attempt fence even if no result returns.
-function M.inline_offers(db, limit)
+function M.inline_offers(db, limit, excluded)
   return db:query([[SELECT recipient, message_id, instance_id FROM inline_mail_pending
-    ORDER BY rowid LIMIT ?]], {limit})
+    WHERE recipient NOT IN (SELECT value FROM json_each(?))
+    ORDER BY rowid LIMIT ?]], {excluded or '[]', limit})
 end
 
 function M.inline_offer_pending(db, recipient, id)
