@@ -10,19 +10,26 @@ Root startup:
 Mail:
   remuda butler send <to> "<message>" | <to> - | <to> --file PATH
   remuda butler send --from <from> <to> <message...> | --from <from> --file PATH <to>
+  To send to another cluster node: remuda butler send MEMBER@NODE "message"
+  remuda butler mail-status MESSAGE_ID
   remuda butler send-to-leader [--done] <message...> | - | --file PATH
   Without --done, creates no new auto-close request and keeps an earlier one.
   To send text that starts with -, put -- first: remuda butler send-to-leader -- -text
   remuda butler send-to-user [--subject TEXT] <message...> | - | --file PATH
+  remuda butler inbox-ready pull | confirm ATTEMPT -
   remuda butler inbox [name]
   remuda butler reply <message-id> <message...> | - | --file PATH
-  remuda butler reply --all <message-id> <message...>
+  remuda butler reply [--all|--author] <message-id> <message...>
   remuda butler reply <message-id> --attach PATH [caption...]
   remuda butler task-handoff TASK_ID SESSION --instance ID --request-id ID [--json] <message...> | -
   remuda butler new-topic ROOT --subject SUBJECT [--request-id ID] <message...> | -
   remuda butler forward <message-id> <member> [note...]
 
+Tasks:
+  remuda butler task --help
+
 Sessions and teams:
+  remuda butler team link MEMBER LEADER@NODE | clear MEMBER
   remuda butler close <name> [--force]
   remuda butler close --force <name>
   remuda butler sessions

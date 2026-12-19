@@ -1,0 +1,226 @@
+-- A Drive space survives a session. Its contents are data, never instructions
+-- to grant mail access, launch an agent, or remove a working directory.
+local M = {}
+local prefix = "remuda:///tasks/"
+local marker = ".task/TASK.md"
+
+local function check(ok, reason)
+  if not ok then error(reason or "Drive unavailable", 0) end
+  return ok
+end
+
+local function root(id)
+  check(remuda._butler_identity.is_ulid(id), "Expected a task ID")
+  return prefix .. id .. "/"
+end
+
+local function title(text)
+  check(text and #text <= 240 and text:match("%S") and not text:find("%c"), "Expected a single-line task title (1–240 bytes)")
+  return text
+end
+
+local function write(uri, text)
+  check(remuda.vfs.put(uri, text))
+  check(check(remuda.vfs.read(uri)) == text, "Drive readback mismatch at " .. uri)
+end
+
+local function create(text)
+  local id = remuda._butler_new_ulid()
+  local path = root(id)
+  check(#check(remuda.vfs.list(path)) == 0, "Task already exists")
+  write(path .. marker, title(text))
+  return id .. "  " .. path
+end
+
+-- Cache only immutable title bytes, keyed by the digest in this listing.
+local names, cached = {}, 0
+local function catalog()
+  local lines = {}
+  for _, row in ipairs(check(remuda.vfs.list(prefix))) do
+    local id = row.path:match("^tasks/([^/]+)/%.task/TASK%.md$")
+    if remuda._butler_identity.is_ulid(id) then
+      local ok, name = false, nil
+      if row.size <= 240 and row["local"] and #row.conflicts == 0 then
+        name = names[row.sha256]
+        if name then
+          ok = true
+        else
+          ok, name = pcall(title, remuda.vfs.read(root(id) .. marker))
+          if ok then
+            if cached >= 512 then names, cached = {}, 0 end
+            names[row.sha256], cached = name, cached + 1
+          end
+        end
+      end
+      lines[#lines + 1] = {id = id, title = ok and name or "[unavailable]"}
+    end
+  end
+  table.sort(lines, function(a, b) return a.id > b.id end)
+  return lines
+end
+
+local function list()
+  local lines = {}
+  for _, row in ipairs(catalog()) do lines[#lines + 1] = row.id .. "  " .. row.title end
+  return table.concat(lines, "\n")
+end
+
+local history = remuda.butler.task_history
+local function existing(id)
+  local path = root(id)
+  local row = check(remuda.vfs.stat(path .. marker))
+  check(row.size <= 240 and #row.conflicts == 0, "Invalid or conflicting task")
+  return path, title(check(remuda.vfs.read(path .. marker)))
+end
+
+local function link(id, role, message)
+  local path = existing(id)
+  check(history.load(path).state == "open", "Reopen this task first")
+  check(#role <= 48 and role:match("^[%w_-]+$"), "Expected a role slug")
+  local recipient = remuda._butler_operator_inbox.task_recipient(message)
+  local uri = path .. ".task/team/" .. role .. "/" .. recipient .. "/" .. message .. ".json"
+  local record = remuda.json.encode({role = role, member = recipient, assignment = message})
+  if #check(remuda.vfs.list(uri)) == 0 then write(uri, record) end
+  return uri
+end
+
+local function team(path)
+  local lines = {}
+  for _, row in ipairs(check(remuda.vfs.list(path .. ".task/team/"))) do
+    local role, member, message = row.path:match("/team/([%w_-]+)/(%w+)/(%w+)%.json$")
+    if role and remuda._butler_identity.is_ulid(member) and remuda._butler_identity.is_ulid(message) then
+      lines[#lines + 1] = role .. "  member " .. member .. "  assignment " .. message
+    end
+  end
+  return lines
+end
+
+local function mine(principal)
+  check(principal.tag == "member", "Run task mine from a registered Butler member")
+  local lines = {}
+  for _, row in ipairs(check(remuda.vfs.list(prefix))) do
+    local id, role, member, msg = row.path:match("^tasks/(%w+)/%.task/team/([%w_-]+)/(%w+)/(%w+)%.json$")
+    if member == principal.id and remuda._butler_identity.is_ulid(id) and remuda._butler_identity.is_ulid(msg) then
+      lines[#lines + 1] = id .. "  " .. role .. "  assignment " .. msg
+    end
+  end
+  return table.concat(lines, "\n")
+end
+
+local function recall(id, message, before, principal)
+  local path = existing(id)
+  check(remuda._butler_identity.is_ulid(message), "Expected a linked assignment ID")
+  if before then check(before:match("^%d+$") and tonumber(before) > 0, "Invalid page cursor") end
+  for _, row in ipairs(check(remuda.vfs.list(path .. ".task/team/"))) do
+    if row.path:match("/team/[%w_-]+/%w+/(%w+)%.json$") == message then
+      if principal.tag == "member" then
+        check(not before, "Member recall opens one delivered assignment")
+        return remuda._butler_inbox_message(principal.id, message)
+      end
+      local page = remuda._butler_operator_inbox.task_history(message, tonumber(before))
+      return remuda.json.encode(page)
+    end
+  end
+  error("Assignment is not linked to this task", 0)
+end
+
+local function show(id)
+  local path, name = existing(id)
+  local head, log = history.load(path)
+  local lines = {name .. "  [" .. head.state .. "]", path .. "artifacts/"}
+  for _, row in ipairs(check(remuda.vfs.list(path .. "artifacts/"))) do
+    lines[#lines + 1] = "remuda:///" .. row.path
+  end
+  for _, line in ipairs(team(path)) do lines[#lines + 1] = line end
+  for _, item in ipairs(log) do lines[#lines + 1] = item end
+  return table.concat(lines, "\n")
+end
+
+local function save(id, name, body)
+  local path = existing(id)
+  check(history.load(path).state == "open", "Reopen this task first")
+  check(name:match("^[^./\\][^/\\]*$") and not name:find("%c"), "Expected a file name")
+  check(body and #body <= 65536, "Supply up to 64 KiB on stdin")
+  local uri = path .. "artifacts/" .. remuda._butler_new_ulid() .. "/" .. name
+  write(uri, body)
+  return uri
+end
+
+local function browse(id)
+  if not id then return remuda.json.encode({tasks = remuda.json.array(catalog())}) end
+  local path, name = existing(id)
+  local head = history.load(path)
+  local files = {}
+  for _, row in ipairs(check(remuda.vfs.list(path .. "artifacts/"))) do
+    files[#files + 1] = "remuda:///" .. row.path
+  end
+  return remuda.json.encode({id = id, title = name, state = head.state,
+    files = remuda.json.array(files), roles = remuda.json.array(team(path))})
+end
+
+local actions = {
+  create = function(v) return create(v.TITLE) end,
+  list = list,
+  mine = function(_, principal) return mine(principal) end,
+  browse = function(v) return browse(v.ID) end,
+  show = function(v) return show(v.ID) end,
+  link = function(v) return link(v.ID, v.ROLE, v.MESSAGE) end,
+  recall = function(v, principal) return recall(v.ID, v.MESSAGE, v.BEFORE, principal) end,
+  save = function(v, _, stdin)
+    check(v.INPUT == "-", "Use - to read the artifact from stdin")
+    return save(v.ID, v.NAME, stdin)
+  end,
+  complete = function(v) return history.transition(existing(v.ID), "completed", write) end,
+  reopen = function(v) return history.transition(existing(v.ID), "open", write) end,
+}
+
+local function spec(about, ...)
+  local args = {}
+  for _, word in ipairs({...}) do
+    local name = word:gsub("%?$", "")
+    args[#args + 1] = {name = name, help = name:lower(), required = name == word}
+  end
+  return {about = about, args = args, next = "remuda butler task list"}
+end
+
+M.spec = {name = "remuda butler task", verbs = {
+  create = spec("Create a Drive task with a quoted title", "TITLE"),
+  list = spec("List task IDs and titles"),
+  mine = spec("Find assignments for this Butler member"),
+  browse = spec("Return the task list or detail as JSON", "ID?"),
+  show = spec("Show state, artifacts and assignment references", "ID"),
+  link = spec("Link an original operator assignment", "ID", "ROLE", "MESSAGE"),
+  recall = spec("Read a linked assignment or operator thread", "ID", "MESSAGE", "BEFORE?"),
+  save = spec("Save a new artifact version from stdin using -", "ID", "NAME", "INPUT"),
+  complete = spec("Record completion and the artifact inventory", "ID"),
+  reopen = spec("Reopen without replaying messages", "ID"),
+}}
+
+function M.help()
+  local lines = {}
+  for verb, entry in pairs(M.spec.verbs) do
+    local words = {M.spec.name, verb}
+    for _, arg in ipairs(entry.args) do
+      words[#words + 1] = arg.required and arg.name or "[" .. arg.name .. "]"
+    end
+    lines[#lines + 1] = table.concat(words, " ") .. "  " .. entry.about
+  end
+  table.sort(lines)
+  return table.concat(lines, "\n")
+end
+
+function M.cli(report, principal, stdin)
+  if report.kind == "help" then return report.text end
+  if not report.ok then return remuda.fail(report.text, report.code) end
+  if principal.tag ~= "operator" and principal.tag ~= "member" then
+    return remuda.fail("Unknown Butler caller", 1)
+  end
+  local operator = {link = true, complete = true, reopen = true}
+  if operator[report.verb] and principal.tag ~= "operator" then
+    return remuda.fail("This task action requires the local operator", 1)
+  end
+  local ok, result = pcall(actions[report.verb], report.values, principal, stdin)
+  if not ok then return remuda.fail(tostring(result), 1) end
+  return result
+end
+remuda.butler.task_space = M

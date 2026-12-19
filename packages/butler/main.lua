@@ -1195,6 +1195,8 @@ remuda._butler_commands_config = { current_agent = current_agent, OPERATOR = OPE
   resolve = resolve, resolve_principal = function(caller) return caller_principal.resolve(caller) end, mail = mail,
 }
 remuda.exec("butler/schedule")
+remuda.exec("butler/task_history")
+remuda.exec("butler/task_space")
 remuda.exec("butler/schedule_cli")
 remuda.exec("butler/status_hook")
 -- guard_grants extends the published table in place, so a failed candidate

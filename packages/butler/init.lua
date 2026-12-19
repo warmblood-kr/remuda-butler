@@ -1315,6 +1315,9 @@ an uncertain outcome requires inspection before a new request.
           .. "  remuda butler reply [--all|--author] <message-id> <message...>\n"
           .. "  remuda butler reply <message-id> --attach PATH [caption...]",
         run = function(_, args, caller) return host._butler_command_run("reply", args, caller) end },
+      { id = "task", order = 17.5, verb = "task",
+        usage = "  remuda butler task --help",
+        run = function(_, args, caller) return host._butler_command_run("task", args, caller) end },
       { id = "task-handoff", order = 74, verb = "task-handoff",
         usage = "  remuda butler task-handoff TASK_ID SESSION --instance ID --request-id ID [--json] <message...> | -",
         run = function(_, args, caller) return host._butler_command_run("task-handoff", args, caller) end },

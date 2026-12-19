@@ -548,6 +548,19 @@ local function original_assignment(from, id)
   return original, recipient.id
 end
 
+-- Expose only identifiers from a verified operator-owned Inbox assignment.
+function M.task_recipient(id)
+  local _, recipient = original_assignment(owner(), message_id(id))
+  return recipient
+end
+
+-- A read-only page from the local operator mailbox, never from the Drive.
+function M.task_history(id, before)
+  local from = owner()
+  original_assignment(from, message_id(id))
+  return history(from, {thread_id = id, before_seq = before or math.maxinteger})
+end
+
 local function handoff_receipt(message)
   local recipient = message.to[1]
   return remuda.json.encode({

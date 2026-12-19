@@ -1,0 +1,61 @@
+# Reopen work after losing a session
+
+Baseline: Butler 0039307b task-handoff routes a message to a live instance.
+Core 4f62a24b exposes a local Drive index, nonconditional writes and asynchronous
+replication. Neither a session name nor an assignment receipt identifies the work.
+
+1. A1. Create, list and open a stable Drive task without launching a session.
+   Keep mail intact. Check two tasks with equal titles, bad IDs and restart.
+2. A2. Associate artifacts and record complete/reopen as append-only transitions.
+   Verify missing blobs and forks block completion. Never replay mail or delete
+   work based on a replicated file. Check former evidence after reopening.
+3. A3. Connect roles, inbox references and launch guidance to the same ID.
+   Verify an unrelated identity cannot inherit a private mailbox.
+4. A4. Surface the task in Browser. Verify the selected folder, artifacts and
+   completion state after relaunch. Shared paths identify content, not authority.
+
+Starting with the browser would tie routing to a transient alias. Establish the
+persistent path first. Team shutdown and removal of disposable worktrees require
+separate local ownership and preservation checks even after completion.
+
+## Try it on a single node
+
+Start Butler with a configured Drive. For a new local cluster, use
+`remuda cluster init --no-listen`. On a desktop with this Browser version,
+open **Drive → Tasks → New**. Enter a title, select **Create**, then **Add
+artifact**. Select a file to open it in the reader. **Complete** records the
+local inventory. **Reopen** keeps the ID and earlier uploads.
+
+The equivalent terminal flow uses the ID printed on creation.
+
+```sh
+remuda butler task create "Windows setup"
+remuda butler task list
+printf '%s' 'First pass' | remuda butler task save "$id" notes.md -
+remuda butler task show "$id"
+remuda butler task complete "$id"
+remuda butler task reopen "$id"
+```
+
+Use `task save` for up to 64 KiB of stdin. Browser uploads use the normal Drive
+limit. Each upload gets a new subdirectory under `tasks/<id>/artifacts/`.
+A completion event in `.task/events/` records paths, versions and digests.
+Direct Drive edits remain possible. The inventory does not pin or replicate
+blobs. Wait for sync before changing nodes. An observed fork, missing parent,
+missing local artifact or conflict blocks a new completion. History is limited
+to 256 transitions and each event to 64 KiB.
+
+## Reconnect to the original assignment
+
+From the local operator mailbox, use `remuda butler task link ID ROLE MESSAGE_ID`
+with an original direct assignment you sent. Only references go on Drive.
+All users with Drive access may see task titles, role names and IDs.
+A registered member can run `remuda butler task mine`, then
+`remuda butler task recall ID MESSAGE_ID` to open its own delivery. The ordinary
+Inbox read rules apply. A local operator can recall a page of their own thread
+even after session exit. Pass the previous_before_seq value as the final
+argument for older messages. No mailbox is transferred to a replacement agent.
+
+Reserved paths are conventions. The existing trusted guidance loader remains
+unchanged. Linked members can have other duties. Completing work does not
+terminate sessions, remove folders or launch a replacement team.

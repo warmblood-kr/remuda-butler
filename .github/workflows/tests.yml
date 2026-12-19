@@ -151,6 +151,7 @@ jobs:
         run: |
           bash tests/butler_simple_inbox_acceptance.sh
           bash tests/butler_task_handoff.sh
+          bash tests/butler_task_space.sh
           bash tests/butler_inbox_db_loss.sh
           bash tests/inbox_shadow_open.sh
           bash tests/matrix_inbox_e2e.sh
