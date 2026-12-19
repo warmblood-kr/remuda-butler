@@ -1417,6 +1417,7 @@ local INLINE_REFUSAL = {
   session_unavailable = 'the selected session became unavailable',
   message_format = 'the message needs to be opened from the Inbox',
   retry_exhausted = 'no input was written (retry limit reached)',
+  host_inline_unsupported = 'the session host does not support guarded input',
   host_prepare_exhausted = 'no input was written (retry limit reached after the session host refused preparation)',
   not_written = 'input was refused before writing',
 }
