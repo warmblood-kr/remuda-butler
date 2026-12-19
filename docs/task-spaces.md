@@ -59,3 +59,20 @@ argument for older messages. No mailbox is transferred to a replacement agent.
 Reserved paths are conventions. The existing trusted guidance loader remains
 unchanged. Linked members can have other duties. Completing work does not
 terminate sessions, remove folders or launch a replacement team.
+
+## Confirm a local role change
+
+Re-link a legacy role to its original assignment once to establish local
+authority. The operator can then use these commands with the current session
+instance from remuda ls --json. Quote the brief as one argument.
+
+    remuda butler task note ID developer "Last decision" "Next action"
+    remuda butler task offer ID developer bob INSTANCE REQUEST "Approved brief"
+
+Bob uses task mine and then task accept ID developer MESSAGE with the pending
+message ID. Until acceptance Alice remains assigned. The original operator
+can retry the identical request with the same REQUEST if the result was lost.
+Never substitute the Drive ID for the original message in legacy task-handoff.
+That command still sends mail alone. The local task context ID developer
+command shows the approved role summary to the operator and current assignee.
+Only share text that future occupants of the role should see.
