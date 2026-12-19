@@ -184,7 +184,7 @@ Arguments:
 Options:
   -h, --help          Print help
       --to <SESSION>  Target session (default: your own session for members, butler for the operator)
-      --once          Deliver at the next matching time, then disable
+      --once          Deliver at the next matching time, then remove the schedule
 
 Next: remuda butler schedule list
 
@@ -208,7 +208,7 @@ Arguments:
 Options:
   -h, --help          Print help
       --to <SESSION>  Target session (default: your own session for members, butler for the operator)
-      --once          Deliver at the next matching time, then disable
+      --once          Deliver at the next matching time, then remove the schedule
 
 Next: remuda butler schedule list
 
@@ -370,7 +370,7 @@ Arguments:
 Options:
   -h, --help          Print help
       --to <SESSION>  Target session (default: your own session for members, butler for the operator)
-      --once          Deliver at the next matching time, then disable
+      --once          Deliver at the next matching time, then remove the schedule
 
 Next: remuda butler schedule list
 

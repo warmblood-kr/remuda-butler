@@ -686,45 +686,51 @@ local function cancel_start_fallback()
   host._butler_start_fallback = nil
 end
 
+-- The same active work must settle before either form of code replacement.
+local function reload_readiness(state, source_refresh)
+  if state.compaction_fleet_active then return "compaction is active" end
+  for _, member in pairs(state.compaction_members or {}) do
+    if member.compaction_in_progress or member.dialog_operation or member.restore_pending_attempt_active then
+      return "compaction or model restoration is active"
+    end
+  end
+  if dialogs and dialogs.source_refresh_busy and dialogs.source_refresh_busy() then return "input recovery is active" end
+  if next(state.active_choosers or {}) then return "a launch chooser is active" end
+  local controls = host.butler and host.butler.startup_controls
+  if controls and type(controls.active_count) == "function" and controls.active_count() > 0 then
+    return "a Codex startup control is active"
+  end
+  if host._butler_launching or host._butler_start_pending then return "Butler is starting" end
+  local bus = host._butler_bus or {}
+  -- A reload replaces the Lua image. Do not drop a native publication
+  -- watcher or an in-flight native dispatch mid-delivery; the message is
+  -- already durable mail, so waiting one refresh costs nothing.
+  if next(bus.notice_native_watchers or {}) then
+    return "native publication is waiting"
+  end
+  if next(bus.notice_native_dispatching or {}) then
+    return "native delivery is in flight"
+  end
+  if next(bus.pending_tasks or {}) then return "mail delivery is pending" end
+  for _, dialog in pairs(bus.dialog_states or {}) do
+    if dialog.blocked or dialog.id or dialog.reporting then return "a managed dialog is active" end
+  end
+  local matrix = host.butler and host.butler.matrix
+  if source_refresh and matrix and matrix.relay and matrix.relay.instance then return "Matrix relay is active" end
+  local approval = host.butler and host.butler.approval
+  if approval and type(approval.source_refresh_busy) == "function" and approval.source_refresh_busy() then
+    return "an approval is pending"
+  end
+end
+
 return {
   api = "remuda-module-v1",
   state_version = 1,
   initialize = function() return { compaction_enabled = false, active_choosers = {}, next_chooser_id = 0 } end,
+  daemon_reload_ready = reload_readiness,
   source_refresh_ready = function(state)
     if host._module_resume_supported ~= true then return "core lacks lifecycle resume; upgrade Remuda before source refresh" end
-    if state.compaction_fleet_active then return "compaction is active" end
-    for _, member in pairs(state.compaction_members or {}) do
-      if member.compaction_in_progress or member.dialog_operation or member.restore_pending_attempt_active then
-        return "compaction or model restoration is active"
-      end
-    end
-    if dialogs and dialogs.source_refresh_busy and dialogs.source_refresh_busy() then return "input recovery is active" end
-    if next(state.active_choosers or {}) then return "a launch chooser is active" end
-    local controls = host.butler and host.butler.startup_controls
-    if controls and type(controls.active_count) == "function" and controls.active_count() > 0 then
-      return "a Codex startup control is active"
-    end
-    if host._butler_launching or host._butler_start_pending then return "Butler is starting" end
-    local bus = host._butler_bus or {}
-    -- A reload replaces the Lua image. Do not drop a native publication
-    -- watcher or an in-flight native dispatch mid-delivery; the message is
-    -- already durable mail, so waiting one refresh costs nothing.
-    if next(bus.notice_native_watchers or {}) then
-      return "native publication is waiting"
-    end
-    if next(bus.notice_native_dispatching or {}) then
-      return "native delivery is in flight"
-    end
-    if next(bus.pending_tasks or {}) then return "mail delivery is pending" end
-    for _, dialog in pairs(bus.dialog_states or {}) do
-      if dialog.blocked or dialog.id or dialog.reporting then return "a managed dialog is active" end
-    end
-    local matrix = host.butler and host.butler.matrix
-    if matrix and matrix.relay and matrix.relay.instance then return "Matrix relay is active" end
-    local approval = host.butler and host.butler.approval
-    if approval and type(approval.source_refresh_busy) == "function" and approval.source_refresh_busy() then
-      return "an approval is pending"
-    end
+    return reload_readiness(state, true)
   end,
   -- Registers the CLI verbs only; `start` boots. Cores without the hook ignore this field.
   commands = function(state)
@@ -979,11 +985,10 @@ remuda butler schedule add milestone "<M> <H> * * *" \
 Use 20-30 minutes for fast work and one hour for normal work. When it fires,
 remind yourself of the task and its definition of done, re-check whether the
 current approach is still the shortest safe path, confirm your members are
-aligned, and set the next reminder if the work continues. A finished `--once`
-item stays listed until removed and its name must be unique, so remove it with
-`remuda butler schedule rm milestone` before adding the next slot, or use a
-different name. The reminder is for that self-check, not a duty to report to a
-human every time; if a risky path goes beyond your remit, use your judgment and
+aligned, and set the next reminder if the work continues. Butler removes a
+delivered `--once` reminder and frees its name for the next slot. The reminder
+is for that self-check, not a duty to report to a human every time; if a risky
+path goes beyond your remit, use your judgment and
 escalate to your leader or the team. Report to your leader or the owner when you
 have new evidence, a decision, a change, or a specific blocker; never send
 repetitive empty reports.
@@ -1009,8 +1014,8 @@ manual file practices; do not assume a process performs them automatically.
             .. "your welcome message, then read AGENTS.md in your working directory. "
             .. "Set a self-targeted milestone reminder at task start (20-30 minutes for fast work, "
             .. "1 hour for normal work), use it to re-check the task and approach and align your "
-            .. "members, remove a fired `--once` item with `remuda butler schedule rm milestone` "
-            .. "before adding the next, and report only new evidence, decisions, changes or blockers. "
+            .. "members. A delivered `--once` item frees its name for the next reminder. "
+            .. "Report only new evidence, decisions, changes or blockers. "
         end },
       { id = "cli", order = 20,
         agents_md = function()
@@ -1135,18 +1140,18 @@ minutes or has an external wait, add a reminder to your own session at the ETA:
 
 ```
 remuda butler schedule add eta-check "<M> <H> * * *" \
-  "ETA reached: report progress to your leader or the owner, then remove this reminder: remuda butler schedule rm eta-check" --once
+  "ETA reached: check for new evidence and report progress to your leader or the owner" --once
 ```
 
 Use a short unique name in place of `eta-check`. This is a self-targeted reminder:
 do not pass `--to`. With `--once` it delivers at the next matching time and then
-disables itself; until it delivers it retries if your session is absent or its
+removes itself. Until it delivers, it retries if your session is absent or its
 previous mail is unread. It is still a minute/hour slot, not an absolute deadline:
 use it only when the next matching minute/hour is within 24 hours, and pick the
 next future minute (the current minute waits for the next day). For a longer ETA
-use a nearer checkpoint or state the date in your report. Remove it after reporting
-to keep the list clean, and replace it if the ETA moves. Skip it for short,
-sensitive, or no-report tasks; state the ETA in the first report instead. Only your
+use a nearer checkpoint or state the date in your report. Replace the pending
+reminder if the ETA moves. Skip it for short, sensitive, or no-report tasks;
+state the ETA in the first report instead. Only your
 own session is in scope; ask the owner for another session. This ETA reminder
 is a separate deadline check from the milestone self-check; neither requires
 reporting to a human at every firing.
@@ -1158,7 +1163,7 @@ reporting to a human at every firing.
             .. "(Situation, Task, Intent, Concern, Calibrate) and tell them to propagate it. "
             .. "Use 5W1H as an optional planning aid when a task is broad. When you accept a "
             .. "task, estimate an ETA and, for work over about 15 minutes, add a self-targeted "
-            .. "`remuda butler schedule` reminder; remove it after reporting. "
+            .. "`remuda butler schedule` reminder. "
         end },
       { id = "matrix", order = 50,
         agents_md = function()

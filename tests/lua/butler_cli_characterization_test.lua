@@ -466,6 +466,7 @@ families {
       remuda._pr0_reset = function() os.remove(remuda._pr0_sched) end
       remuda._butler_schedule_env = {
         path = remuda._pr0_sched,
+        resolve_id = function(alias) return (remuda._butler_bus.agents[alias] or {}).id or alias end,
         trace = function(event, detail) remuda._pr0_note("schedule.trace", event, detail) end,
         resolve = function(target) if target ~= "s1" and target ~= "butler" and target ~= "agent-test" then error("unknown member: " .. target, 0) end return target end,
       }

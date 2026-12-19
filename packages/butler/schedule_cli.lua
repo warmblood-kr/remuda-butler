@@ -8,9 +8,9 @@ local M = {}
 local USAGE = "Usage: remuda butler schedule list\n"
   .. '       remuda butler schedule add NAME "M H * * *" TEXT [--to SESSION] [--once]\n'
   .. "       remuda butler schedule rm NAME\n"
-  .. "TEXT may be - to read it from stdin. Members can target only themselves and remove only schedules they created; the operator can manage any target. A schedule is minute N or */N (N one of 5, 6, 10, 12, 15, 20, 30) at hour N or *. --once delivers at the next matching time and then disables the schedule."
+  .. "TEXT may be - to read it from stdin. Members can target only themselves and remove only schedules they created; the operator can manage any target. A schedule is minute N or */N (N one of 5, 6, 10, 12, 15, 20, 30) at hour N or *. --once delivers at the next matching time and then removes the schedule."
 local WARNING = "From now on this text arrives as mail from the reserved sender `schedule` at every due time, until the schedule is removed, also after restarts. The receiving agent reads it like any mail and may act on it."
-local ONCE_WARNING = "This text arrives once at the next matching time, then the schedule disables itself; until it is delivered it retries, also after restarts. The receiving agent reads it like any mail and may act on it."
+local ONCE_WARNING = "This text arrives once at the next matching time, then the schedule is removed; until it is delivered it retries, also after restarts. The receiving agent reads it like any mail and may act on it."
 local LIST_TEXT_BYTES = 80
 
 local SCHEDULE_CLI_SPEC = {
@@ -20,7 +20,7 @@ local SCHEDULE_CLI_SPEC = {
       next = "remuda butler schedule add --help" },
     add = { about = "Add a recurring Butler message, or one delivery with --once. Example: remuda butler schedule add morning '0 9 * * *' 'Check the queue'",
       options = { { long = "to", value = "SESSION", help = "Target session (default: your own session for members, butler for the operator)" },
-        { long = "once", help = "Deliver at the next matching time, then disable" } },
+        { long = "once", help = "Deliver at the next matching time, then remove the schedule" } },
       args = { { name = "NAME", help = "Unique schedule name" },
         { name = "CRON", help = "Supported minute/hour schedule, e.g. 0 9 * * *" },
         { name = "TEXT", help = "Message text, or - to read from stdin" } },
@@ -59,12 +59,12 @@ end
 -- load_list(env) -> list | nil, reason. A file that cannot be read is never
 -- overwritten by add or rm.
 local function load_list(env)
-  local list, problem = schedule.load(env.path, env.trace)
+  local list, problem, _, completed = schedule.load(env.path, env.trace)
   if problem then
     return nil, (env.path or "schedules.json") .. " is unusable (" .. problem
       .. "). Delete the file, or fix its contents, to use schedules again; nothing was changed."
   end
-  return list
+  return list, nil, completed
 end
 
 -- parse_add(args, stdin) -> { name, spec, text, target } | nil, reason
@@ -90,7 +90,6 @@ local function build(env, request, list, creator, recipient_id)
     entry.occurrence_id = (type(remuda._butler_new_ulid) == "function" and remuda._butler_new_ulid())
       or (tostring(os.time()) .. "-" .. tostring(math.random(100000, 999999)))
   end
-  if recipient_id then entry.recipient_id = recipient_id end
   local candidate = {}
   for i, existing in ipairs(list) do candidate[i] = existing end
   local ok, err = schedule.add(candidate, entry)
@@ -99,6 +98,11 @@ local function build(env, request, list, creator, recipient_id)
   if not resolved or alias ~= request.target then
     return nil, "no live session named " .. request.target .. "; the target must be a session alias"
   end
+  local id = env.resolve_id(alias)
+  if type(id) ~= "string" or id == "" or (recipient_id and recipient_id ~= id) then
+    return nil, "the target session changed or has no known identity; nothing was added"
+  end
+  entry.recipient_id = id
   return entry
 end
 
@@ -139,20 +143,29 @@ local function confirm(label, warning, run)
 end
 
 local function persist_add(env, request, creator, recipient_id)
-  local latest, latest_error = load_list(env)
+  local latest, latest_error, completed = load_list(env)
   if not latest then return nil, latest_error end
   if request.creation_id then
-    local _, existing = schedule.find(latest, request.name)
-    if existing and existing.occurrence_id == "workspace-" .. request.creation_id
-      and existing.target == request.target and existing.spec == request.spec
-      and existing.text == request.text and (existing.once == true) == request.once then
-      return true, "added schedule " .. existing.name, latest
+    local function replay(entries)
+      for _, entry in ipairs(entries or {}) do
+        if schedule.workspace_creation(entry) == request.creation_id then
+          return entry
+        end
+      end
+    end
+    local existing = replay(latest) or replay(completed)
+    if existing then
+      if existing.name == request.name and existing.target == request.target and existing.spec == request.spec
+        and existing.text == request.text and (existing.once == true) == request.once then
+        return true, "added schedule " .. existing.name, latest
+      end
+      return nil, "The schedule creation ID was already used for a different request"
     end
   end
   local fresh, fresh_error = build(env, request, latest, creator, recipient_id)
   if not fresh then return nil, fresh_error end
   schedule.add(latest, fresh)
-  local saved, save_error = schedule.save(env.path, latest)
+  local saved, save_error = schedule.save(env.path, latest, completed)
   if not saved then return nil, "could not save the schedule: " .. tostring(save_error) end
   env.trace("schedule_added", fresh.name .. " " .. fresh.spec
     .. (fresh.once and " once" or "") .. " -> " .. fresh.target)
@@ -184,19 +197,19 @@ local function add(request, env, principal)
     return message .. ". " .. warning
   end
   return confirm("Type yes to add schedule " .. entry.name .. ".", warning, function()
-    return persist_add(env, request, "operator")
+    return persist_add(env, request, "operator", entry.recipient_id)
   end)
 end
 
 local function remove(name, env, principal)
-  local list, list_error = load_list(env)
+  local list, list_error, completed = load_list(env)
   if not list then return fail(list_error) end
   local index, entry = schedule.find(list, name)
   if not entry or (principal and entry.created_by ~= principal.id) then
     return fail("no schedule named " .. terminal_safe(name))
   end
   table.remove(list, index)
-  local saved, save_error = schedule.save(env.path, list)
+  local saved, save_error = schedule.save(env.path, list, completed)
   if not saved then return fail("could not save the schedules: " .. tostring(save_error)) end
   env.trace("schedule_removed", terminal_safe(name))
   return "removed schedule " .. name

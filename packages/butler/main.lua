@@ -1594,18 +1594,18 @@ minutes or has an external wait, add a reminder to your own session at the ETA:
 
 ```
 remuda butler schedule add eta-check "<M> <H> * * *" \
-  "ETA reached: report progress to your leader or the owner, then remove this reminder: remuda butler schedule rm eta-check" --once
+  "ETA reached: check for new evidence and report progress to your leader or the owner" --once
 ```
 
 Use a short unique name in place of `eta-check`. This is a self-targeted reminder:
 do not pass `--to`. With `--once` it delivers at the next matching time and then
-disables itself; until it delivers it retries if your session is absent or its
+removes itself. Until it delivers, it retries if your session is absent or its
 previous mail is unread. It is still a minute/hour slot, not an absolute deadline:
 use it only when the next matching minute/hour is within 24 hours, and pick the
 next future minute (the current minute waits for the next day). For a longer ETA
-use a nearer checkpoint or state the date in your report. Remove it after reporting
-to keep the list clean, and replace it if the ETA moves. Skip it for short,
-sensitive, or no-report tasks; state the ETA in the first report instead. Only your
+use a nearer checkpoint or state the date in your report. Replace the pending
+reminder if the ETA moves. Skip it for short, sensitive, or no-report tasks;
+state the ETA in the first report instead. Only your
 own session is in scope; ask the owner for another session. This ETA reminder
 is a separate deadline check from the milestone self-check; neither requires
 reporting to a human at every firing.
@@ -2073,6 +2073,19 @@ remuda._butler_schedule_env = {
   trace = _butler_trace,
   resolve = resolve,
   resolve_id = function(alias) local agent = bus.agents[alias]; return agent and agent.id end,
+  recipient_ended = function(entry)
+    local alias, id = entry.target, entry.recipient_id
+    if bus.codex_update_relaunches[alias]
+        or (remuda._butler_relaunching and remuda._butler_relaunching[alias]) then return false end
+    local live = bus.agents[alias]
+    if live and (not id or live.id == id) then return false end
+    local record = id and bus.identity_ids[id] or bus.identities[alias]
+    if not record or record.alias ~= alias or (id and record.id ~= id)
+        or record.state ~= "ended" or record.ended_at_estimate then return false end
+    -- Legacy alias-only reminders can be matched only to a known exit
+    -- that happened after this reminder was registered.
+    return id ~= nil or (entry.created_at and record.ended_at and record.ended_at >= entry.created_at)
+  end,
   unread = function(alias, message_id) return mail.is_unread(mail_id(alias, false), message_id) end,
 }
 

@@ -16,6 +16,7 @@ local path = os.tmpname()
 os.remove(path)
 local traces, prompts, writes = {}, {}, 0
 local live = { butler = true, ["dev-1"] = true }
+local identities = { butler = "01HROOT", ["dev-1"] = "01HALICE" }
 local matrix = {}
 remuda = {
   json = dofile("tests/support/literal_json.lua"),
@@ -50,6 +51,7 @@ remuda = {
   end,
   _butler_schedule_env = {
     path = path,
+    resolve_id = function(alias) return identities[alias] end,
     trace = function(event, detail) traces[#traces + 1] = event .. " " .. tostring(detail) end,
     resolve = function(target)
       if not live[target] then error("unknown member: " .. target, 0) end
@@ -110,12 +112,23 @@ eq("stored spec", entry.spec, "7 * * * *")
 eq("target defaults to butler", entry.target, "butler")
 eq("stored text", entry.text, "North Star check")
 eq("created by the operator", entry.created_by, "operator")
-eq("operator schedule keeps alias target semantics", entry.recipient_id, nil)
+eq("operator schedule pins the selected identity", entry.recipient_id, "01HROOT")
 eq("enabled", entry.enabled, true)
 ok("created_at is set", entry.created_at:find("^%d%d%d%d%-%d%d%-%d%dT"))
 ok("a new schedule starts at the current minute, not at an old slot",
   math.abs(entry.last_fired - os.time() / 60) <= 1)
 ok("the add is traced", traces[#traces]:find("^schedule_added north%-star 7 %* %* %* %* %-> butler"))
+
+-- An operator confirmation still applies to the identity shown before the prompt.
+do
+  prompts = {}
+  local reply = cli.cli(words("add", "reused-target", "7 * * * *", "hello", "--to", "dev-1"))
+  identities["dev-1"] = "01HNEWID"
+  prompts[1].callback("yes")
+  eq("an alias reused during confirmation is refused", reply.result.code, 1)
+  eq("the replacement gets no schedule", schedule.find(stored(), "reused-target"), nil)
+  identities["dev-1"] = alice.id
+end
 
 -- --once stores a one-shot entry and says it delivers only once.
 local once_added, once_prompt = add(words("add", "once-job", "7 * * * *", "one shot", "--once"), "yes")
@@ -173,12 +186,12 @@ ok("usage is shown", usage:find("Usage: remuda butler schedule add", 1, true))
 ok("a bare schedule shows usage", cli.cli(words()).error:find("Usage:", 1, true))
 ok("an unknown verb shows usage", cli.cli(words("rename")).error:find("Usage:", 1, true))
 
--- The 16-schedule cap.
-for i = 1, 16 - #stored() do
+-- The 50-schedule cap.
+for i = 1, 50 - #stored() do
   eq("fill " .. i, add(words("add", "fill-" .. i, "7 * * * *", "t"), "yes").code, 0)
 end
-eq("the store holds 16", #stored(), 16)
-ok("the 17th is refused", rejected("a 17th schedule", words("add", "one-more", "7 * * * *", "t")):find("16"))
+eq("the store holds 50", #stored(), 50)
+ok("the 51st is refused", rejected("a 51st schedule", words("add", "one-more", "7 * * * *", "t")):find("50"))
 
 -- list: open to everyone, one line per schedule, text cut at 80 bytes and made terminal safe.
 local listing = cli.cli(words("list"), "01HABC")
@@ -187,13 +200,7 @@ local first = listing:match("^[^\n]*")
 ok("a line carries name, spec, target, state and last_fired",
   first:find("^self%-service  7 %* %* %* %*  %-> dev%-1  on  last %d%d%d%d%-%d%d%-%d%d %d%d:%d%d  hello$"))
 ok("a pending one-shot is marked in list", listing:find("once-pending", 1, true) ~= nil)
-local latest_once = schedule.load(path)
-local delivered_once = select(2, schedule.find(latest_once, "once-job"))
-delivered_once.once_fired = true
-delivered_once.enabled = false
-assert(schedule.save(path, latest_once))
-ok("a delivered one-shot is marked done in list", cli.cli(words("list")):find("once-done", 1, true) ~= nil)
-eq("one line per schedule", select(2, listing:gsub("\n", "\n")) + 1, 16)
+eq("one line per schedule", select(2, listing:gsub("\n", "\n")) + 1, 50)
 local long = schedule.load(path)
 long[1].text = ("a"):rep(200)
 long[2].text = "x\nred"
@@ -340,6 +347,27 @@ do
   local saved = writes
   eq("replaying the same creation lists one entry", #workspace(input).entries, 1)
   eq("retry does not rewrite the schedule", writes, saved)
+  local env = remuda._butler_schedule_env
+  local live_list = schedule.load(workspace_path)
+  local delivered = 0
+  local tick = setmetatable({
+    send = function() delivered = delivered + 1; return "sent", "test-mail" end,
+  }, { __index = env })
+  assert(schedule.fire(tick, live_list, live_list[1], math.floor(os.time() / 60) + 1))
+  eq("the fired schedule is gone from the workspace", #workspace({kind = "list"}).entries, 0)
+  eq("the fired schedule is gone from CLI", cli.cli(words("list")), "no schedules")
+  local _, problem, _, completed = schedule.load(workspace_path)
+  eq("completion receipts round trip through the store", problem, nil)
+  eq("the receipt keeps the original request", completed[1].text, input.text)
+  saved = writes
+  eq("retry after delivery does not recreate it", #workspace(input).entries, 0)
+  eq("retry after delivery does not try another send", delivered, 1)
+  eq("retry after delivery also avoids a write", writes, saved)
+  local new_input = {kind = "create", creation_id = string.rep("b", 32), name = input.name,
+    target = input.target, spec = input.spec, text = "New schedule", once = true}
+  eq("a new request can reuse the completed name", #workspace(new_input).entries, 1)
+  saved = writes
+  eq("the old retry leaves the reused name attached to the new request", workspace(input).entries[1].preview, "New schedule")
   input.text = "Different message"
   ok("changed payload does not match successful replay", not pcall(workspace, input))
   input.name, input.target = "wrong-recipient", "not-live"

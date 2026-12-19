@@ -84,14 +84,19 @@ function M.last_due(rule, now, fields)
   end
 end
 
-M.VERSION = 2
+M.VERSION = 4
+local EXPANDED_VERSION = 3
+local ONCE_VERSION = 2
 M.LEGACY_VERSION = 1
 -- path -> occurrence key -> { slot, message }: one-shot deliveries whose send
 -- succeeded but whose file save failed. Process-lifetime only.
 local once_latch = {}
-M.MAX_SCHEDULES = 16
+local LEGACY_LIMIT = 16
+M.MAX_SCHEDULES = 50
 M.MAX_TEXT_BYTES = 2048
 local MAX_FILE_BYTES = 256 * 1024
+local MAX_COMPLETIONS = 32
+local MAX_COMPLETIONS_FILE_BYTES = 512 * 1024
 local MAX_MINUTE = 4223371679 -- 9999-12-31T23:59 as epoch minutes
 
 -- Text taken from a file or a caller is shown and traced only through safe:
@@ -202,8 +207,14 @@ function M.remove(list, name)
   if index then table.remove(list, index) return true end
 end
 
--- load(path, trace) -> list, problem, dropped. An absent file is an empty
--- list. A file that cannot be opened, is oversized, corrupt or of another
+-- Only workspace submissions have an ID that a client can retry.
+function M.workspace_creation(entry)
+  return type(entry.occurrence_id) == "string"
+    and #entry.occurrence_id == 42 and entry.occurrence_id:match("^workspace%-(%x+)$") or nil
+end
+
+-- load(path, trace) -> list, problem, dropped, completed workspace submissions.
+-- An absent file is an empty list. A file that cannot be opened, is oversized, corrupt or of another
 -- version is also an empty list, with `problem` naming why and a trace line.
 -- A bad record inside a good file is dropped with a trace line and counted in
 -- `dropped`; the rest of that file still loads.
@@ -219,18 +230,40 @@ function M.load(path, raw)
     trace("schedule_file_unusable", problem)
     return {}, problem
   end
-  local bytes = file:read(MAX_FILE_BYTES + 1)
+  local bytes = file:read(MAX_COMPLETIONS_FILE_BYTES + 1)
   file:close()
   local problem, doc, version
-  if not bytes or #bytes > MAX_FILE_BYTES then
-    problem = "file is empty or larger than " .. MAX_FILE_BYTES .. " bytes"
+  if not bytes or #bytes > MAX_COMPLETIONS_FILE_BYTES then
+    problem = "file is empty or larger than " .. MAX_COMPLETIONS_FILE_BYTES .. " bytes"
   else
     local decoded, value = pcall(remuda.json.decode, bytes)
     doc = decoded and value
     if type(doc) ~= "table" or type(doc.schedules) ~= "table" then problem = "file is not a schedule record"
-    elseif doc.version ~= M.LEGACY_VERSION and doc.version ~= M.VERSION then
+    elseif doc.version ~= M.VERSION and #bytes > MAX_FILE_BYTES then
+      problem = "file is larger than " .. MAX_FILE_BYTES .. " bytes"
+    elseif doc.version ~= M.LEGACY_VERSION and doc.version ~= ONCE_VERSION
+      and doc.version ~= EXPANDED_VERSION and doc.version ~= M.VERSION then
       problem = "unknown version " .. M.safe(doc.version, 40)
     else version = doc.version end
+  end
+  local completed
+  if not problem and version == M.VERSION then
+    completed = doc.completed
+    if type(completed) ~= "table" or #completed > MAX_COMPLETIONS then
+      problem = "invalid completed workspace schedules"
+    else
+      local seen = {}
+      local count = #completed
+      for index, entry in pairs(completed) do
+        local id = type(index) == "number" and index >= 1 and index <= count and index == floor(index)
+          and M.check(entry) and entry.once_fired and M.workspace_creation(entry)
+        if not id or seen[id] then
+          problem = "invalid completed workspace schedule"
+          break
+        end
+        seen[id] = true
+      end
+    end
   end
   if problem then
     trace("schedule_file_unusable", problem)
@@ -240,7 +273,7 @@ function M.load(path, raw)
   for _, entry in ipairs(doc.schedules) do
     local valid, err = M.check(entry)
     if valid and version == M.LEGACY_VERSION and (entry.once ~= nil or entry.once_fired ~= nil) then
-      valid, err = nil, "once requires version " .. M.VERSION
+      valid, err = nil, "once requires version " .. ONCE_VERSION
     end
     if valid and M.find(list, entry.name) then valid, err = nil, "duplicate name" end
     if valid and #list >= M.MAX_SCHEDULES then valid, err = nil, "over the schedule limit" end
@@ -250,24 +283,38 @@ function M.load(path, raw)
       trace("schedule_entry_dropped", tostring(type(entry) == "table" and entry.name) .. ": " .. err)
     end
   end
-  return list, nil, dropped
+  return list, nil, dropped, completed
 end
 
--- save(path, list) -> true | nil, err
-function M.save(path, list)
+-- save(path, list, completed) -> true | nil, err, active, receipts
+function M.save(path, list, completed)
   if not path then return nil, "no mail root" end
-  -- A file with a one-shot entry is version 2. An older Butler sees an unknown
-  -- version and loads no schedules at all, rather than replaying a pending
-  -- one-shot as a recurring entry. Recurring-only files stay version 1.
-  local version = M.LEGACY_VERSION
+  local active, receipts = {}, {}
+  for _, receipt in ipairs(completed or {}) do receipts[#receipts + 1] = receipt end
   for _, entry in ipairs(list) do
-    if entry.once then version = M.VERSION; break end
+    if not entry.once_fired then
+      active[#active + 1] = entry
+    elseif M.workspace_creation(entry) then
+      receipts[#receipts + 1] = entry
+      if #receipts > MAX_COMPLETIONS then table.remove(receipts, 1) end
+    end
   end
-  local encoded, text = pcall(remuda.json.encode, { version = version, schedules = remuda.json.array(list) })
+  -- Version 4 also keeps an older writer from dropping the replay receipts.
+  local version = #active > LEGACY_LIMIT and EXPANDED_VERSION or M.LEGACY_VERSION
+  if #receipts > 0 then version = M.VERSION end
+  if version == M.LEGACY_VERSION then
+    for _, entry in ipairs(active) do
+      if entry.once then version = ONCE_VERSION; break end
+    end
+  end
+  local doc = { version = version, schedules = remuda.json.array(active) }
+  if #receipts > 0 then doc.completed = remuda.json.array(receipts) end
+  local encoded, text = pcall(remuda.json.encode, doc)
   if not encoded then return nil, text end
   local root = path:match("^(.*)/[^/]+$")
   if root then pcall(remuda.mkdir, root) end
-  return remuda.fs.write_atomic(path, text, { private = true })
+  local saved, err = remuda.fs.write_atomic(path, text, { private = true })
+  return saved, err, active, receipts
 end
 
 
@@ -304,18 +351,18 @@ function M.compose(entry)
   return subject, subject .. "\n\n" .. entry.text
 end
 
--- fire(env, list, entry, slot) -> id, saved, sent. A recurring entry records
+-- fire(env, list, entry, slot, completed) -> id, saved, sent. A recurring entry records
 -- the slot before anything is sent, so a failure, a skip or a restart never
 -- repeats it. A one-shot entry stays pending until a send succeeds, then
--- disables itself; a crash after send but before save can deliver it twice.
+-- is removed from the store; a crash before that save can deliver it twice.
 -- `sent` is true only when a message actually left, even if its id is nil.
-function M.fire(env, list, entry, slot)
+function M.fire(env, list, entry, slot, completed)
   local function trace(event, detail) env.trace(event, M.safe(detail)) end
   local once = entry.once == true
   local saved, err
   if not once then
     entry.last_fired = slot
-    saved, err = M.save(env.path, list)
+    saved, err = M.save(env.path, list, completed)
     if not saved then
       trace("schedule_save_failed", entry.name .. ": " .. tostring(err))
       return nil
@@ -350,9 +397,36 @@ function M.fire(env, list, entry, slot)
     entry.last_fired = slot
   end
   entry.last_message = id
-  saved, err = M.save(env.path, list)
+  saved, err = M.save(env.path, list, completed)
   if not saved then trace("schedule_save_failed", entry.name .. ": " .. tostring(err)) end
   return id, saved == true, true
+end
+
+-- Remove legacy completions and recipients with a durable end record.
+local function prune(env, list, completed, trace)
+  local kept, ended = {}, {}
+  local has_completion = false
+  for _, entry in ipairs(list) do
+    if entry.once_fired then
+      -- Pass the completed record through save so it can retain the workspace receipt.
+      has_completion = true
+      kept[#kept + 1] = entry
+    elseif env.recipient_ended and env.recipient_ended(entry) then
+      ended[#ended + 1] = entry
+    else
+      kept[#kept + 1] = entry
+    end
+  end
+  if #ended == 0 and not has_completion then return list, completed end
+  local saved, err, active, receipts = M.save(env.path, kept, completed)
+  if not saved then
+    trace("schedule_save_failed", "schedule cleanup: " .. tostring(err))
+    return nil
+  end
+  for _, entry in ipairs(ended) do
+    env.trace("schedule_recipient_ended", M.safe(entry.name .. " -> " .. entry.target))
+  end
+  return active, receipts
 end
 
 -- tick(env, now) -> number fired. Reads the file each time, so a reload or a
@@ -366,11 +440,15 @@ function M.tick(env, now)
     env.seen[key] = true
     env.trace(event, detail)
   end
-  local list, problem, dropped = M.load(env.path, once)
+  local list, problem, dropped, completed = M.load(env.path, once)
   -- An unreadable or invalid file is no evidence that an entry was removed.
   -- Return without firing, saving, or pruning: the latch must outlive a
   -- transient read error, or the pending file would resend on recovery.
   if problem then return 0 end
+  if dropped == 0 then
+    list, completed = prune(env, list, completed, once)
+    if not list then return 0 end
+  end
   -- A successful one-shot send whose save failed must not send again while this
   -- module image lives. The latch is keyed by store path and occurrence_id, retries
   -- only the save, and is cleared once the file records the delivery. A module
@@ -395,7 +473,7 @@ function M.tick(env, now)
         entry.enabled = false
         entry.last_fired = pending.slot
         if type(pending.message) == "string" then entry.last_message = pending.message end
-        local saved, err = M.save(env.path, list)
+        local saved, err = M.save(env.path, list, completed)
         if saved then delivered[key] = nil
         else once("schedule_save_failed", entry.name .. ": " .. tostring(err)) end
       end
@@ -404,7 +482,7 @@ function M.tick(env, now)
       local ran, message, persisted, sent, slot = pcall(function()
         local due = M.due_slot(entry, now or os.time(), env.fields)
         if not due then return nil end
-        local id, saved, delivered = M.fire(env, list, entry, due)
+        local id, saved, delivered = M.fire(env, list, entry, due, completed)
         return id, saved, delivered, due
       end)
       if not ran then once("schedule_fire_error", entry.name .. ": " .. tostring(message))

@@ -350,7 +350,7 @@ remuda butler schedule add NAME "M H * * *" TEXT [--to SESSION] [--once]
 remuda butler schedule rm NAME
 ```
 
-`NAME` is 1-32 characters of `a-z`, `0-9` and `-`, unique among at most 16
+`NAME` is 1-32 characters of `a-z`, `0-9` and `-`, unique among at most 50
 schedules. `SESSION` is a live session alias; it defaults to the caller's own
 session for a Butler agent, or to `butler` for the operator. `TEXT`
 is at most 2048 bytes and holds no control characters except newlines; `-`
@@ -360,8 +360,8 @@ stays the same across the hour), the hour is `N` or `*`, and day,
 month and weekday are `*`. `7 * * * *` is minute 7 of every hour,
 `0 9 * * *` is 09:00 daily, `*/30 * * * *` is every half hour.
 
-`--once` delivers at the next matching time and then disables the entry. Until a
-send succeeds it stays pending, so an absent target or an unread previous mail
+`--once` delivers at the next matching time, then removes the entry and frees
+its name. Until a send succeeds it stays pending, so an absent target or an unread previous mail
 is retried rather than lost. A crash after sending but before saving can deliver
 it twice; so can a module reload or restart after a save that kept failing, once
 per reload. While the scheduler module image lives, a failed save does not
@@ -369,15 +369,22 @@ resend: it retries only the save, and a transient unreadable file keeps the
 latch. It is still a minute/hour slot, not an absolute deadline: use it only
 when the next matching minute/hour is within 24 hours, and pick the next future
 minute (scheduling the current minute waits for the next day). For longer work
-use a nearer checkpoint or state the date in the report. A one-shot that has
-delivered stays in `list` as `off  once-done` until `rm` removes it; a pending
-one shows `once-pending`. Delivered entries still count toward the 16-schedule
-limit, so remove them when they are no longer useful.
+use a nearer checkpoint or state the date in the report. Pending one-shots
+show `once-pending`. The scheduler removes previously completed entries on its
+next clean tick. The delivered message remains in the inbox.
 
-A file that contains any one-shot is stored as version 2. An older Butler
-cannot read it and loads no schedules from it at all, so a downgrade also stops
-the recurring entries in the same file until that Butler is upgraded again or
-the file is removed.
+New schedules are bound to the target's Butler identity. The scheduler
+removes the entry after Butler records that the recipient ended. Temporary
+unreachability and a managed relaunch preserve the schedule. Older alias-only
+entries are removed when their target is absent and Butler can match a
+recorded exit to the registration date.
+
+The store keeps the last 32 completed workspace submissions as retry receipts.
+They use format version 4 and occupy no schedule slots. With no receipts, files
+with more than 16 schedules use version 3, and files with up to 16 schedules use
+version 2 if they include a one-shot or version 1 otherwise.
+Older Butler versions leave a file with an unsupported format intact and pause
+its scheduled deliveries until a compatible version reads it again.
 
 `list` is open to every session and prints each schedule's name, spec, target,
 state, last firing and the first 80 bytes of its text. An authenticated Butler

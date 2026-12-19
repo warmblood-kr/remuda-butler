@@ -197,7 +197,7 @@ eq("newlines and quotes survive", schedule.load(path, trace)[1].text, multi.text
 -- A corrupt, oversized or foreign-version file loads as an empty list and says why.
 for label, contents in pairs({
   corrupt = "{{{ not a record", empty = "", wrong_shape = "{[\"version\"]=1}",
-  newer = "{[\"version\"]=3,[\"schedules\"]={}}",
+  newer = "{[\"version\"]=4,[\"schedules\"]={}}",
   oversized = "{[\"version\"]=1,[\"schedules\"]={},[\"pad\"]=\"" .. ("x"):rep(300 * 1024) .. "\"}",
 }) do
   put(contents)
@@ -285,10 +285,15 @@ ok("a duplicate name is refused", not schedule.add(list, entry("a")))
 local with_tab = entry("tabbed")
 with_tab.spec = "7\t*\t*\t*\t*"
 ok("an invalid spec is refused", not schedule.add(list, with_tab))
-for i = 2, 16 do ok("add " .. i, schedule.add(list, entry("s" .. i))) end
-local over, why = schedule.add(list, entry("seventeen"))
-ok("the 17th schedule is refused", not over and why:find("16"))
-ok("remove returns true", schedule.remove(list, "a") and #list == 15)
+for i = 2, 50 do ok("add " .. i, schedule.add(list, entry("s" .. i))) end
+local over, why = schedule.add(list, entry("fifty-one"))
+ok("the 51st schedule is refused", not over and why:find("50"))
+assert(schedule.save(path, list))
+local large_store = assert(io.open(path))
+eq("large stores signal their format to older readers", remuda.json.decode(large_store:read("*a")).version, 3)
+large_store:close()
+eq("all fifty entries survive a reload", #schedule.load(path, trace), 50)
+ok("remove returns true", schedule.remove(list, "a") and #list == 49)
 ok("remove of an absent name is nil", not schedule.remove(list, "a"))
 
 -- Firing, with an injected clock and mail stubs.
@@ -485,7 +490,7 @@ do
   os.remove(path)
 end
 
--- A one-shot fires once, disables itself, and retries a failed delivery.
+-- A one-shot frees its slot after delivery and retries a failed send.
 local function once_entry(name, last_fired)
   local e = hourly_entry(name, last_fired)
   e.once = true
@@ -494,11 +499,42 @@ end
 reset({ once_entry("once") })
 eq("a one-shot fires", schedule.tick(env(), noon), 1)
 eq("one mail", #sent, 1)
-eq("once_fired is recorded", stored("once").once_fired, true)
-eq("the one-shot disables itself", stored("once").enabled, false)
-eq("the delivered slot is recorded", stored("once").last_fired, slot_1007)
+eq("the delivered one-shot is removed", stored("once"), nil)
 eq("the same tick does not refire the one-shot", schedule.tick(env(), noon), 0)
 eq("the next day does not refire the one-shot", schedule.tick(env(), noon + 86400), 0)
+local available = schedule.load(fire_path)
+ok("the delivered name can be reused", schedule.add(available, once_entry("once")))
+
+-- A completed record from an older release is removed without sending mail.
+local legacy_done = once_entry("completed", slot_1007)
+legacy_done.once_fired, legacy_done.enabled = true, false
+local disabled_once = once_entry("disabled-once")
+disabled_once.enabled = false
+reset({})
+local legacy_file = assert(io.open(fire_path, "wb"))
+legacy_file:write(remuda.json.encode({ version = 2, schedules = remuda.json.array({ legacy_done, disabled_once }) }))
+legacy_file:close()
+eq("tick skips a legacy delivered one-shot", schedule.tick(env(), noon), 0)
+eq("tick removes the legacy completion", stored("completed"), nil)
+ok("an undelivered disabled one-shot remains", stored("disabled-once") ~= nil)
+
+do
+  local history = {}
+  for i = 1, 33 do
+    local completed = once_entry("completed", slot_1007)
+    completed.once_fired, completed.enabled = true, false
+    completed.occurrence_id = "workspace-" .. string.format("%032x", i)
+    history[i] = completed
+  end
+  assert(schedule.save(fire_path, history))
+  local active, problem, _, receipts = schedule.load(fire_path)
+  eq("the bounded history leaves every schedule slot free", #active, 0)
+  eq("receipt-only stores can be opened", problem, nil)
+  eq("only the most recent 32 workspace receipts are retained", #receipts, 32)
+  eq("the oldest receipt is retired", receipts[1].occurrence_id, history[2].occurrence_id)
+  eq("the newest receipt remains", receipts[32].occurrence_id, history[33].occurrence_id)
+end
+
 
 reset({ once_entry("retry") })
 send_error = "terminal busy"
@@ -509,7 +545,7 @@ eq("it did not spend the slot", stored("retry").last_fired, 0)
 send_error = nil
 eq("the one-shot retries after a failed send", schedule.tick(env(), noon + 20), 1)
 eq("one retry mail", #sent, 1)
-eq("the retry disables it", stored("retry").enabled, false)
+eq("the retry removes it", stored("retry"), nil)
 ok("the retry is traced", events[#events]:find("^schedule_fired retry slot="))
 
 -- A successful one-shot send whose save fails must not resend while the process
@@ -531,8 +567,7 @@ eq("still one mail after three failed saves", #sent, 1)
 fail_writes = 0
 eq("save recovery does not resend", schedule.tick(env(), noon + 80), 0)
 eq("one mail after recovery", #sent, 1)
-eq("the delivered one-shot is disabled on disk", stored("save-fail").enabled, false)
-eq("the delivered one-shot is marked once_fired", stored("save-fail").once_fired, true)
+eq("the delivered one-shot is removed from disk", stored("save-fail"), nil)
 remuda.fs.write_atomic = real_write_atomic
 
 -- A one-shot with an absent target stays pending and retries when it returns.
@@ -543,7 +578,7 @@ eq("the one-shot stays pending", stored("absent-once").once_fired, nil)
 eq("it stays enabled", stored("absent-once").enabled, true)
 absent["butler"] = nil
 eq("it delivers when the target returns", schedule.tick(env(), noon + 20), 1)
-eq("the recovered delivery disables it", stored("absent-once").enabled, false)
+eq("the recovered delivery removes the schedule", stored("absent-once"), nil)
 
 -- Unread gating applies to a one-shot: it waits instead of piling up mail.
 reset({ (function() local e = once_entry("unread-once"); e.last_message = "m-old"; return e end)() })
@@ -570,7 +605,7 @@ eq("a corrupt read does not resend", #sent, 1)
 assert(schedule.save(fire_path, { pending_copy }))
 eq("recovery retries only the save", schedule.tick(env(), noon + 40), 0)
 eq("still one mail after recovery", #sent, 1)
-eq("the recovered one-shot is disabled", stored("latch-survive").enabled, false)
+eq("the recovered one-shot removes the schedule", stored("latch-survive"), nil)
 
 -- A dropped record is not proof of removal either.
 reset({ once_entry("drop-keep") })
@@ -592,7 +627,7 @@ eq("a dropped record does not resend", #sent, 1)
 assert(schedule.save(fire_path, { keep_copy }))
 eq("the restored file retries only the save", schedule.tick(env(), noon + 40), 0)
 eq("still one mail after the drop", #sent, 1)
-eq("the restored one-shot is disabled", stored("drop-keep").enabled, false)
+eq("the restored one-shot removes the schedule", stored("drop-keep"), nil)
 remuda.fs.write_atomic = real_write_atomic
 
 -- A restart loses the in-memory latch: the documented at-least-once window.

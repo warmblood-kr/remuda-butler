@@ -105,6 +105,27 @@ local function test(name, body)
   if not ok then failures = failures + 1 end
 end
 
+test("daemon reload observes Butler work even when source refresh is unavailable", function()
+  local host = fixture()
+  local module = declaration(host)
+  local state = { active_choosers = {} }
+  assert(module.daemon_reload_ready(state) == nil)
+  assert(module.source_refresh_ready(state):find("core lacks lifecycle resume", 1, true))
+
+  host._butler_bus.pending_tasks = { mail = true }
+  assert(module.daemon_reload_ready(state) == "mail delivery is pending")
+  host._module_resume_supported = true
+  assert(module.source_refresh_ready(state) == "mail delivery is pending")
+
+  host._butler_bus.pending_tasks = {}
+  host.butler = { approval = { source_refresh_busy = function() return true end } }
+  assert(module.daemon_reload_ready(state) == "an approval is pending")
+  host.butler.approval = nil
+  host.butler.matrix = { relay = { instance = {} } }
+  assert(module.daemon_reload_ready(state) == nil)
+  assert(module.source_refresh_ready(state) == "Matrix relay is active")
+end)
+
 test("failed main initialization can retry", function()
   local host, fail, loads = fixture()
   local module = declaration(host)
