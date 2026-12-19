@@ -66,6 +66,19 @@ if member_task alice "'browse','$id'" | grep -F 'Check Windows'; then exit 1; fi
 task browse "$id" | grep -F "delivery $pending"
 member_task bob "'context','$id','developer'" | grep -F "Check Windows"
 if member_task alice "'context','$id','developer'"; then exit 1; fi
+task seat "$id" lead codex default - - "Delegate"
+task seat "$id" developer codex default lead - "Build"
+task seat "$id" reviewer claude default lead developer "Check results"
+task seat "$id" writer opencode default lead reviewer "Write"
+task seat "$id" developer codex default lead reviewer "Build"
+if task seat "$id" lead codex default developer - "Circular"; then exit 1; fi
+pattern=$(task pattern "$id" developers)
+guide=$(task guide "$id" alpha "Only product A")
+other=$(task guide "$second" beta "Only product B")
+task apply "$id" "$pattern" "$guide"
+task apply "$second" "$pattern" "$other"
+task browse "$second" | grep 'Only product B'
+if task browse "$id" | grep -F 'Only product B'; then exit 1; fi
 repo="$T/work"
 git init -q "$repo"
 git -C "$repo" -c user.email=test@example.org -c user.name=Test commit --allow-empty -qm init
