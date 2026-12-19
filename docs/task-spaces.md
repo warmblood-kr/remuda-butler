@@ -18,6 +18,26 @@ Starting with the browser would tie routing to a transient alias. Establish the
 persistent path first. Team shutdown and removal of disposable worktrees require
 separate local ownership and preservation checks even after completion.
 
+## Start with a local folder
+
+In the local Browser choose **Drive → Tasks → New**. Use a short, shareable
+title. Choose **Start work here**, select a trusted folder, check the agent
+and replace the suggested request if necessary. Confirm once. The folder
+can be an ordinary directory. The assistant receives the request in its
+Butler Inbox. The title and artifact paths are shared on Drive.
+
+The equivalent operator command is
+
+    remuda butler task start ID /absolute/folder codex "Check yesterday’s notes"
+
+Repeating the same request while the assistant is live reuses its delivery.
+A different request cannot replace it. Check the actual reply before assuming
+the task succeeded. **Continue** uses the verified local session or starts
+the selected role with its approved context. It never replays the original
+request or transfers its mailbox. If startup was interrupted, choose
+**Check interrupted start**. This can clear an absent attempt only. Inspect
+a still-registered or running session before taking further action.
+
 ## Try it on a single node
 
 Start Butler with a configured Drive. For a new local cluster, use
@@ -91,7 +111,14 @@ The task role and its private mailbox are never cloned. A live matching run
 is reused. Check the actual session and its reply before assuming a result.
 An uncertain launch is fenced. Inspect the generated alias before intervening.
 
-Complete records the local artifact inventory. Use task retire ID ROLE REVISION
+Complete verifies copies of the current artifacts under
+`tasks/ID/.task/reviews/EVENT/` before committing the transition. The local
+limit is 128 files, 8 MiB in total and a 64 KiB inventory. A failed review
+can leave unreferenced copies. Completion confirms local readback only.
+It does not guarantee peer replication. Browser lists the latest reviewed
+copies alongside the working files. Reopen and complete older inventory-only
+reviews before retiring work with artifacts.
+Use task retire ID ROLE REVISION
 to request a normal idle-only close. Once stopped, repeat to archive a dedicated
 clean worktree by moving it. Existing folders stay in place. Verify preservation
 independently before any deletion. Large inventories over 8 MiB of file contents,

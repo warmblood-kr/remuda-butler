@@ -66,7 +66,7 @@ function M.seat(v)
   local item = {role=v.ROLE,kind=v.KIND,model=v.MODEL,report=v.REPORT,peers=v.PEERS,prompt=v.PROMPT}
   local pos = #team.roles+1
   for i,r in ipairs(team.roles) do if r.role==v.ROLE then pos=i end end
-  team.roles[pos], team.pattern = item, nil
+  team.roles[pos], team.pattern, team.pattern_hash = item, nil, nil
   return save(v.ID,team)
 end
 
@@ -97,13 +97,17 @@ local function load_version(kind,key)
   local path = uri(kind,key)
   local entry = assert(remuda.vfs.stat(path))
   assert(entry["local"] and entry.size<=32768 and #entry.conflicts==0,"Resolve Drive version first")
-  return json.decode(assert(remuda.vfs.read(path)))
+  local value = json.decode(assert(remuda.vfs.read(path)))
+  local after = assert(remuda.vfs.stat(path))
+  assert(after.sha256==entry.sha256 and #after.conflicts==0, "Drive version changed while reading")
+  return value, entry.sha256
 end
 
 function M.apply(v)
-  local pattern = load_version("teams",v.PATTERN)
-  local guide = load_version("projects",v.GUIDE)
-  return save(v.ID,{roles=pattern.roles,pattern=v.PATTERN,guide=v.GUIDE,instructions=text(guide.instructions)})
+  local pattern, pattern_hash = load_version("teams",v.PATTERN)
+  local guide, guide_hash = load_version("projects",v.GUIDE)
+  return save(v.ID,{roles=pattern.roles,pattern=v.PATTERN,guide=v.GUIDE,
+    pattern_hash=pattern_hash,guide_hash=guide_hash,instructions=text(guide.instructions)})
 end
 
 function M.versions(kind)

@@ -26,25 +26,60 @@ function M.load(path)
     next_event[event.parent], count = event, count + 1
   end
   local head = {id = "root", state = "open"}
-  local history, reviewed = {}, nil
+  local history, reviewed, archive = {}, nil, nil
   while next_event[head.id] do
     local event = next_event[head.id]
     assert(event.state == (head.state == "open" and "completed" or "open"), "Invalid transition")
-    reviewed = event.files or reviewed
+    if event.files then reviewed, archive = event.files, event.copied and event.id or nil end
     history[#history + 1] = event.id .. "  " .. event.state
     next_event[head.id], head, count = nil, event, count - 1
   end
   assert(count == 0, "Incomplete task history; wait for Drive sync")
-  return head, history, reviewed
+  return head, history, reviewed, archive
 end
 
-local function inventory(path)
-  local files = {}
-  for _, row in ipairs(assert(remuda.vfs.list(path .. "artifacts/"))) do
+local function copy_uri(path, version, file)
+  local base = path .. "artifacts/"
+  local source = "remuda:///" .. file.path
+  assert(source:sub(1,#base)==base, "Invalid task artifact path")
+  return path .. ".task/reviews/" .. version .. "/" .. source:sub(#base+1)
+end
+
+local function verified(uri, sha)
+  local row = assert(remuda.vfs.stat(uri), "Review copy unavailable")
+  require_local(row)
+  assert(row.sha256==sha, "Review copy changed")
+  return uri
+end
+
+function M.copies(path, files, version)
+  local result = {}
+  if version then
+    for _, file in ipairs(files) do
+      result[#result+1] = verified(copy_uri(path,version,file),file.sha256)
+    end
+  end
+  return remuda.json.array(result)
+end
+
+local function inventory(path, event, write)
+  local files, total = {}, 0
+  local rows = assert(remuda.vfs.list(path .. "artifacts/"))
+  assert(#rows<=128, "Review at most 128 artifacts at once")
+  for _, row in ipairs(rows) do
     require_local(row)
+    total = total + row.size
+    assert(total<=8*1024*1024, "Review larger artifacts outside the cleanup flow")
     files[#files + 1] = {path = row.path, version = row.version, sha256 = row.sha256}
   end
-  return files
+  event.files, event.copied = remuda.json.array(files), true
+  assert(#remuda.json.encode(event)<=65536,"Artifact inventory too large")
+  for _, file in ipairs(files) do
+    local uri = copy_uri(path,event.id,file)
+    write(uri, assert(remuda.vfs.read("remuda:///" .. file.path)))
+    verified(uri,file.sha256)
+  end
+  assert(#M.compare(path,files)==0,"Artifacts changed during review")
 end
 
 function M.compare(path, reviewed)
@@ -71,7 +106,7 @@ function M.transition(path, state, write)
   if head.state == state then return state .. "  " .. path end
   assert(#events < 256, "Task history needs compaction")
   local event = {parent = head.id, id = remuda._butler_new_ulid(), state = state, at = os.time()}
-  if state == "completed" then event.files = remuda.json.array(inventory(path)) end
+  if state == "completed" then inventory(path,event,write) end
   local body = remuda.json.encode(event)
   assert(#body <= 65536, "Artifact inventory too large")
   write(path .. ".task/events/" .. event.id .. ".json", body)
