@@ -183,7 +183,10 @@ jobs:
         working-directory: remuda-liveness-core
         run: |
           git rev-parse HEAD
-          cargo build --locked -p remuda-node --bin remuda --bin remuda-daemon --bin remuda-session-host
+          # Exercise real admission deadlines with an optimized daemon and host.
+          # Keep dependencies cached and retain debug assertions.
+          cargo build --locked --config 'profile.dev.package.remuda-node.opt-level=1' \
+            -p remuda-node --bin remuda --bin remuda-daemon --bin remuda-session-host
       - name: Check SQLite and PTY liveness over actual member MCP
         env:
           REMUDA_BIN: ${{ github.workspace }}/remuda-liveness-core/target/debug/remuda
