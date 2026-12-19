@@ -66,6 +66,19 @@ if member_task alice "'browse','$id'" | grep -F 'Check Windows'; then exit 1; fi
 task browse "$id" | grep -F "delivery $pending"
 member_task bob "'context','$id','developer'" | grep -F "Check Windows"
 if member_task alice "'context','$id','developer'"; then exit 1; fi
+task seat "$id" lead codex default - - "Delegate"
+task seat "$id" developer codex default lead - "Build"
+task seat "$id" reviewer claude default lead developer "Check results"
+task seat "$id" writer opencode default lead reviewer "Write"
+task seat "$id" developer codex default lead reviewer "Build"
+if task seat "$id" lead codex default developer - "Circular"; then exit 1; fi
+pattern=$(task pattern "$id" developers)
+guide=$(task guide "$id" alpha "Only product A")
+other=$(task guide "$second" beta "Only product B")
+task apply "$id" "$pattern" "$guide"
+task apply "$second" "$pattern" "$other"
+task browse "$second" | grep 'Only product B'
+if task browse "$id" | grep -F 'Only product B'; then exit 1; fi
 repo="$T/work"
 git init -q "$repo"
 git -C "$repo" -c user.email=test@example.org -c user.name=Test commit --allow-empty -qm init
@@ -76,14 +89,22 @@ archived=$(task retire "$second" reviewer "$own")
 task reopen "$second"
 restore_rev=$(task browse "$second" | sed -n 's/.*"revision":"\([^"]*\)".*/\1/p')
 task restore "$second" reviewer "$restore_rev"
+task preview "$second" reviewer | grep -F 'Only product B'
 [[ ! -e "$archived" && -d "${archived%.archived}" ]]
 rev=$(task prepare "$id" developer "$repo" codex)
+approval() { task preview "$1" "$2" | sed -n 's/.*"approval":"\([^"]*\)".*/\1/p'; }
+token=$(approval "$id" developer)
 task preview "$id" developer | grep 'Check Windows'
-touch "$repo/dirty"
+task seat "$id" writer opencode default lead reviewer "Update the changelog"
+if task resume "$id" developer "$token"; then exit 1; fi
+token=$(approval "$id" developer)
+task preview "$id" developer | grep '"reporting":"pending"'
 if task resume "$id" developer "$rev"; then exit 1; fi
+touch "$repo/dirty"
+if task resume "$id" developer "$token"; then exit 1; fi
 mv "$repo/dirty" "$T/untracked"
-run=$(task resume "$id" developer "$rev")
-[[ "$run" == task-* && "$run" == "$(task resume "$id" developer "$rev")" ]]
+run=$(task resume "$id" developer "$token")
+[[ "$run" == task-* && "$run" == "$(task resume "$id" developer "$token")" ]]
 task preview "$id" developer | grep -F "$run"
 member_task "$run" "'mine'" | grep -F "$id"
 first=$(printf 'v1' | task save "$id" notes.md -)
@@ -104,6 +125,22 @@ latest=$(printf 'v2' | task save "$id" notes.md -)
 [[ "$first" != "$latest" && $(r vfs get "$first" --local) == changed ]]
 task show "$id" | grep -F "$latest"
 task show "$second" | grep -F '[open]'
+# All four use the fixture builder. Never launch an installed agent.
+git clone -q --local "$repo" "$T/team-source"
+team=$(task create 'Resume review alone' | awk '{print $1}')
+for role in lead dev review docs; do
+  boss=lead
+  if [[ $role == lead ]]; then boss=-; fi
+  task seat "$team" "$role" codex default "$boss" - "Check $role"
+done
+for role in lead dev review docs; do
+  task isolate "$team" "$role" "$T/team-source" codex >"$T/$role.rev"
+  task resume "$team" "$role" "$(approval "$team" "$role")"
+done
+[[ $(task browse "$team" | grep -o '"status":"running"' | wc -l) -eq 4 ]]
+printf reviewed | task save "$team" review.md -
+task complete "$team"
+if task retire "$team" lead "$(cat "$T/lead.rev")"; then exit 1; fi
 r -e 'remuda._butler_reconcile = function() end; for _, s in ipairs(remuda.ls()) do pcall(remuda.close, s.name) end'
 r stop -f
 wait "$ISOLATED_DAEMON_PID" || true
@@ -117,18 +154,31 @@ r -e 'remuda._butler_agent_builders.codex = function() return {"/bin/sh","-c","s
 if [[ -f "$repo/.codex/config.toml" ]]; then
   cp "$repo/.codex/config.toml" "$T/saved"
   echo '# edit' >> "$repo/.codex/config.toml"
-  if task resume "$id" developer "$rev"; then exit 1; fi
+  if task resume "$id" developer "$token"; then exit 1; fi
   cp "$T/saved" "$repo/.codex/config.toml"
 fi
-replacement=$(task resume "$id" developer "$rev")
+replacement=$(task resume "$id" developer "$token")
 [[ "$replacement" == task-* && "$replacement" != "$run" ]]
 member_task "$replacement" "'mine'" | grep -F "$id"
 task preview "$id" developer | grep -F "$replacement"
+task preview "$id" developer | grep -F 'Only product A'
+[[ $(r ls --json | grep -o 'task-[a-z0-9]*' | sort -u | wc -l) -eq 1 ]]
 task show "$id" | grep -F "$first"
 task show "$id" | grep -F "assignment $msg"
 task browse "$id" | grep -F "delivery $pending"
 task recall "$id" "$msg" | grep -F "private brief"
 if task recall "$second" "$msg"; then exit 1; fi
+for role in lead dev review docs; do
+  task retire "$team" "$role" "$(cat "$T/$role.rev")"
+done
+task reopen "$team"
+restore=$(r -e "local rows=remuda.butler.task_execution.list('$team')
+  for _,item in ipairs(rows) do if item.role=='review' then return item.revision end end")
+task restore "$team" review "$restore"
+task resume "$team" review "$(approval "$team" review)"
+task preview "$team" review | grep '"reporting":"pending"'
+[[ $(task browse "$team" | grep -o '"status":"running"' | wc -l) -eq 1 ]]
+task browse "$team" | grep 'review.md' | grep -F '"warnings":[]'
 [[ $(task show "$id" | grep -c '  completed$') == 1 ]]
 fork=01ARZ3NDEKTSV4RRFFQ69G5FAW
 printf '{"id":"%s","parent":"root","state":"completed"}' "$fork" >"$T/fork"

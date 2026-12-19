@@ -81,11 +81,11 @@ Only share text that future occupants of the role should see.
 
     remuda butler task prepare ID developer /canonical/git/root codex
     remuda butler task preview ID developer
-    remuda butler task resume ID developer REVISION
+    remuda butler task resume ID developer APPROVAL
 
 Use isolate instead of prepare to create a dedicated detached Git worktree
 beside the repository. Choose an existing clean trusted repository with a commit.
-Review the approved note, path, commit and model before using the revision.
+Review the approved note, path, commit and model before using the approval value from preview. Recheck if the assignment, note, team or workspace changes.
 An explicitly resumed worker gets the approved summary and its own new identity.
 The task role and its private mailbox are never cloned. A live matching run
 is reused. Check the actual session and its reply before assuming a result.
@@ -98,3 +98,24 @@ independently before any deletion. Large inventories over 8 MiB of file contents
 untracked work, ignored files and changed artifacts require manual review.
 After reopening, use task browse ID to see the current revision, then task
 restore ID ROLE REVISION. No operation removes a repository or resets a branch.
+
+## Reuse a team for another product
+
+    remuda butler task seat ID lead codex default - - "Coordinate the release"
+    remuda butler task seat ID reviewer claude default lead - "Review the patch"
+    remuda butler task pattern ID release
+    remuda butler task guide ID desktop "Verify the desktop installer"
+    remuda butler task apply ID PATTERN_KEY GUIDE_KEY
+
+The two publish commands write shared Drive documents under .cluster/teams/
+and .cluster/projects/. Do not publish secrets. Apply snapshots those versions
+into the local task and starts nothing. Seat edits one role. Add leaders before
+reports. Use comma-separated existing role names for collaborators. Mutual
+collaboration is valid. A reporting cycle is refused.
+
+Prepare a workspace for each role you intend to start. Its team agent and model
+take precedence. Preview shows the approved brief. Resume only the selected role.
+If its reporting role has no running execution, the preview marks reporting
+pending and the root Butler supervises the new session. Reassigning that route
+later is manual. The approval covers the team, current assignment, note and
+workspace, and is checked again at launch.

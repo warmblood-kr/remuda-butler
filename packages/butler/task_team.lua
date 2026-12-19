@@ -1,0 +1,129 @@
+-- Teams and product guidance are independent immutable versions. A task binds
+-- local copies, so a later Drive edit cannot change an approved launch.
+local M = {}
+local json = remuda.json
+local function db()
+  local store = remuda.butler.task_roles.db()
+  assert(store:exec([[CREATE TABLE IF NOT EXISTS task_team (
+    task TEXT PRIMARY KEY, snapshot TEXT)]], {}))
+  return store
+end
+
+local function name(s,limit)
+  assert(type(s)=="string" and #s <= (limit or 48) and s:match("^[%w_][%w_-]*$"), "Use a short name without spaces")
+  return s
+end
+
+local function text(s)
+  assert(type(s)=="string" and #s <= 4096 and s:match("%S") and not s:find("%z"), "Provide a short instruction")
+  return s
+end
+
+local function edges(r,index)
+  local at, seen = r, {}
+  while at.report ~= "-" do
+    assert(not seen[at.role], "Reporting cycle")
+    seen[at.role] = true
+    at = assert(index[at.report], "Unknown reporting role")
+  end
+  assert(type(r.peers)=="string" and #r.peers<=800,"Invalid collaborators")
+  for peer in r.peers:gmatch("[^,]+") do
+    assert(peer=="-" or (peer~=r.role and index[peer]),"Unknown collaborator")
+  end
+end
+
+local function validate(team)
+  assert(type(team)=="table" and type(team.roles)=="table" and #team.roles<=16,"Expected up to 16 roles")
+  local index = {}
+  for _,r in ipairs(team.roles) do
+    assert(not index[name(r.role)], "Duplicate role")
+    assert(({codex=true,claude=true,opencode=true})[r.kind], "Unknown agent")
+    assert(#r.model<=128 and r.model:match("^[%w_./:%-]+$"), "Invalid model")
+    text(r.prompt)
+    index[r.role] = r
+  end
+  for _,r in ipairs(team.roles) do
+    edges(r,index)
+  end
+  return team
+end
+
+function M.get(id)
+  local row = assert(db():query("SELECT snapshot FROM task_team WHERE task=?", {id}))[1]
+  return row and json.decode(row.snapshot) or {roles=json.array({})}
+end
+
+local function save(id,team)
+  team.version = remuda._butler_new_ulid()
+  local data = json.encode(validate(team))
+  assert(#data<=32768,"Team snapshot too large")
+  assert(db():exec("INSERT OR REPLACE INTO task_team VALUES(?,?)", {id,data}))
+  return team.version
+end
+
+function M.seat(v)
+  local team = M.get(v.ID)
+  local item = {role=v.ROLE,kind=v.KIND,model=v.MODEL,report=v.REPORT,peers=v.PEERS,prompt=v.PROMPT}
+  local pos = #team.roles+1
+  for i,r in ipairs(team.roles) do if r.role==v.ROLE then pos=i end end
+  team.roles[pos], team.pattern = item, nil
+  return save(v.ID,team)
+end
+
+local function uri(kind,key)
+  return "remuda:///.cluster/" .. kind .. "/" .. name(key,75) .. ".json"
+end
+
+local function publish(kind,label,value)
+  local key = name(label) .. "-" .. remuda._butler_new_ulid()
+  local path = uri(kind,key)
+  local body = json.encode(value)
+  assert(remuda.vfs.put(path,body))
+  assert(remuda.vfs.read(path)==body,"Check the published version")
+  return key
+end
+
+function M.pattern(v)
+  local team = M.get(v.ID)
+  assert(#team.roles>0,"Define at least one role")
+  return publish("teams",v.NAME,{roles=team.roles})
+end
+
+function M.guide(v)
+  return publish("projects",v.NAME,{instructions=text(v.TEXT)})
+end
+
+local function load_version(kind,key)
+  local path = uri(kind,key)
+  local entry = assert(remuda.vfs.stat(path))
+  assert(entry["local"] and entry.size<=32768 and #entry.conflicts==0,"Resolve Drive version first")
+  return json.decode(assert(remuda.vfs.read(path)))
+end
+
+function M.apply(v)
+  local pattern = load_version("teams",v.PATTERN)
+  local guide = load_version("projects",v.GUIDE)
+  return save(v.ID,{roles=pattern.roles,pattern=v.PATTERN,guide=v.GUIDE,instructions=text(guide.instructions)})
+end
+
+function M.versions(kind)
+  local keys = {}
+  for _,row in ipairs(assert(remuda.vfs.list("remuda:///.cluster/" .. kind .. "/"))) do
+    local key = row.path:match("/([%w_-]+)%.json$")
+    if key and row["local"] and #row.conflicts == 0 then keys[#keys+1]=key end
+  end
+  table.sort(keys,function(a,b) return a:sub(-26)>b:sub(-26) end)
+  while #keys>20 do table.remove(keys) end
+  return json.array(keys)
+end
+
+function M.role(id,role)
+  local team = M.get(id)
+  for _,item in ipairs(team.roles) do
+    if item.role==role then return item,team end
+  end
+  assert(#team.roles==0,"No such role in this team")
+  return nil,team
+end
+
+remuda.butler.task_team = M

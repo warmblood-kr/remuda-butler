@@ -167,6 +167,9 @@ local function browse(id, principal)
     end
   end
   return remuda.json.encode({id = id, title = name, state = head.state,
+    patterns = principal.tag == "operator" and remuda.butler.task_team.versions("teams") or nil,
+    guides = principal.tag == "operator" and remuda.butler.task_team.versions("projects") or nil,
+    team = principal.tag == "operator" and remuda.butler.task_team.get(id) or nil,
     bindings = remuda.json.array(bindings),
     executions = remuda.json.array(principal.tag == "operator" and execution.list(id) or {}),
     warnings = remuda.json.array(history.compare(path, reviewed)),
@@ -198,6 +201,10 @@ local function retire(v)
 end
 
 local actions = {
+  seat = open_role(remuda.butler.task_team.seat),
+  pattern = open_role(remuda.butler.task_team.pattern),
+  guide = open_role(remuda.butler.task_team.guide),
+  apply = open_role(remuda.butler.task_team.apply),
   retire = retire,
   isolate = open_role(execution.isolate),
   restore = open_role(execution.restore),
@@ -233,6 +240,10 @@ local function spec(about, ...)
 end
 
 M.spec = {name = "remuda butler task", verbs = {
+  seat = spec("Edit one role. Use - for no leader or peers", "ID","ROLE","KIND","MODEL","REPORT","PEERS","PROMPT"),
+  pattern = spec("Publish this role graph to Drive", "ID","NAME"),
+  guide = spec("Publish approved project guidance to Drive", "ID","NAME","TEXT"),
+  apply = spec("Bind independent pattern and guide versions", "ID","PATTERN","GUIDE"),
   isolate = spec("Create a dedicated detached worktree", "ID","ROLE","DIR","KIND","MODEL?"),
   retire = spec("Close a checked execution or archive its inactive dedicated worktree", "ID","ROLE","REVISION"),
   restore = spec("Move an archived worktree back", "ID","ROLE","REVISION"),
@@ -274,8 +285,9 @@ function M.cli(report, principal, stdin)
   if principal.tag ~= "operator" and principal.tag ~= "member" then
     return remuda.fail("Unknown Butler caller", 1)
   end
-  local operator = {isolate=true, retire=true, restore=true, prepare=true, preview=true, resume=true, note = true, offer = true, link = true, complete = true, reopen = true}
-  if operator[report.verb] and principal.tag ~= "operator" then
+  local shared = {create=true, list=true, mine=true, browse=true, show=true, recall=true,
+    save=true, context=true, accept=true}
+  if principal.tag ~= "operator" and not shared[report.verb] then
     return remuda.fail("This task action requires the local operator", 1)
   end
   local ok, result = pcall(actions[report.verb], report.values, principal, stdin)

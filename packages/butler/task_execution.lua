@@ -1,5 +1,6 @@
 -- Local execution is authorized by an operator preview, never by a Drive file.
 local M = {}
+local teams = remuda.butler.task_team
 local roles = remuda.butler.task_roles
 local json = remuda.json
 local function db()
@@ -54,6 +55,10 @@ local function save(v,c)
 end
 
 local function validate(v)
+  local seat = teams.role(v.ID,v.ROLE)
+  if seat then
+    v.KIND, v.MODEL = seat.kind, seat.model
+  end
   assert(v.ROLE:match("^[%w_-]+$") and #v.ROLE <= 48, "Expected a role slug")
   assert(({codex=true,claude=true,opencode=true})[v.KIND], "Choose codex, claude or opencode")
   assert(not active(latest(v.ID,v.ROLE)), "This role already has a live execution")
@@ -120,31 +125,52 @@ local function existing_member(row,c)
   end
 end
 
+local function approval(id,role,rev,team)
+  local row = roles.find(id,role)
+  local note = assert(db():query([[SELECT id FROM task_notes WHERE task=? AND role=?
+    ORDER BY rowid DESC LIMIT 1]], {id,role}))[1]
+  return table.concat({rev,team.version or "0",row and row.delivery or "0",note and note.id or "0"},".")
+end
+
+local function reporting(id,seat)
+  if not seat or seat.report == "-" then return "butler","operator" end
+  local lead = active(latest(id,seat.report))
+  if lead then return lead.session_name,"online" end
+  return "butler","pending"
+end
+
 function M.preview(v)
   local c, rev = config(v.ID,v.ROLE)
   assert(not c.archived, "Restore the archived worktree before resuming")
   local row = roles.find(v.ID,v.ROLE)
   assert(not row or row.pending == "", "Resolve the pending handoff first")
   local summary = row and roles.context(v,{tag="operator"}) or ""
+  local seat, team = teams.role(v.ID,v.ROLE)
+  local parent, route = reporting(v.ID,seat)
+  if seat then
+    assert(c.kind == seat.kind and c.model == seat.model, "Prepare this role with its changed agent settings")
+    summary = table.concat({seat.prompt, team.instructions or "", summary,
+      "Reports to: " .. seat.report .. " (" .. route .. "). Collaborators: " .. seat.peers}, "\n")
+  end
   local run = latest(v.ID,v.ROLE)
   local agent = active(run) or existing_member(row,c)
   if not agent then tree.check(c) end
   return {role=v.ROLE, workspace=c, summary=summary, session=agent and agent.session_name,
-    revision=rev, member=row and row.member or "", previous=run and run.id or ""}
+    revision=rev, approval=approval(v.ID,v.ROLE,rev,team), parent=parent, reporting=route, member=row and row.member or "", previous=run and run.id or ""}
 end
 
 function M.resume(v)
   local plan = M.preview(v)
-  assert(plan.revision == v.REVISION, "Review this workspace again")
+  assert(plan.approval == v.REVISION, "Review this workspace again")
   if plan.session then return plan.session end
   local c = plan.workspace
   local id = remuda._butler_new_ulid()
   local name = "task-" .. id:lower()
   assert(db():exec("INSERT INTO task_runs(id,task,role,rev,alias) VALUES(?,?,?,?,?)",
-    {id,v.ID,v.ROLE,v.REVISION,name}))
+    {id,v.ID,v.ROLE,plan.revision,name}))
   local brief = "Task " .. v.ID .. " / " .. v.ROLE .. "\n" .. plan.summary
   local model = c.model ~= "default" and c.model or nil
-  remuda._butler_launch_impl.launch_agent(c.kind,name,c.dir,model,"butler",brief)
+  remuda._butler_launch_impl.launch_agent(c.kind,name,c.dir,model,plan.parent,brief)
   local agent = remuda._butler_bus.agents[name]
   assert(live(agent), "Check the pending session before retrying: " .. name)
   assert(db():exec("UPDATE task_runs SET state='running',member=?,instance=? WHERE id=?",
@@ -152,7 +178,7 @@ function M.resume(v)
   local ok, stamp = pcall(tree.snapshot,c.dir)
   if ok and stamp ~= "" then
     c.generated = stamp
-    assert(db():exec("UPDATE task_execution SET config=? WHERE rev=?", {json.encode(c),v.REVISION}))
+    assert(db():exec("UPDATE task_execution SET config=? WHERE rev=?", {json.encode(c),plan.revision}))
   end
   return name
 end
@@ -166,13 +192,14 @@ function M.executor(member)
 end
 
 function M.list(id)
+  local team = teams.get(id)
   local result = {}
   for _,row in ipairs(assert(db():query("SELECT role,config,rev FROM task_execution WHERE task=? ORDER BY role",{id}))) do
     local run = latest(id,row.role)
     local known, agent = pcall(active,run)
     local status = not known and "check session" or agent and "running" or "inactive"
     result[#result+1] = {role=row.role, workspace=json.decode(row.config), revision=row.rev,
-      last=run and run.alias, status=status}
+      approval=approval(id,row.role,row.rev,team),last=run and run.alias, status=status}
   end
   return result
 end
