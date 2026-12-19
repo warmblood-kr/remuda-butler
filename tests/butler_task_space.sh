@@ -48,6 +48,18 @@ if member_task bob "'recall','$id','$msg'" >"$T/denied" 2>&1; then exit 1; fi
 if grep -F 'private brief' "$T/denied"; then exit 1; fi
 if member_task alice "'complete','$id'"; then exit 1; fi
 if task link "$id" developer "$second"; then exit 1; fi
+offer() { task offer "$id" developer bob "$instance" offer-1 "Approved brief"; }
+result=$(offer)
+[[ "$result" == "$(offer)" ]]
+pending=$(member_task bob "'mine'" | awk '/pending/ {print $NF}')
+[[ -n $pending && $result == *"$pending"* ]]
+member_task alice "'mine'" | grep -F "$msg"
+if member_task alice "'accept','$id','developer','$pending'"; then exit 1; fi
+member_task bob "'accept','$id','developer','$pending'"
+member_task bob "'accept','$id','developer','$pending'"
+member_task bob "'mine'" | grep -F "$pending"
+[[ -z $(member_task alice "'mine'") ]]
+task browse "$id" | grep -F "delivery $pending"
 first=$(printf 'v1' | task save "$id" notes.md -)
 [[ $(r vfs get "$first" --local) == v1 ]]
 if printf 'oops' | task save "$id" ../bad -; then exit 1; fi
@@ -73,6 +85,7 @@ for _ in $(seq 70); do [[ -S "$REMUDA_RUNTIME_DIR/remuda/$S.sock" ]] && break; s
 isolated_env_check_daemon
 task show "$id" | grep -F "$first"
 task show "$id" | grep -F "assignment $msg"
+task browse "$id" | grep -F "delivery $pending"
 task recall "$id" "$msg" | grep -F "private brief"
 if task recall "$second" "$msg"; then exit 1; fi
 [[ $(task show "$id" | grep -c '  completed$') == 1 ]]
