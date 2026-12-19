@@ -121,7 +121,9 @@ test("daemon reload observes Butler work even when source refresh is unavailable
   host.butler = { approval = { source_refresh_busy = function() return true end } }
   assert(module.daemon_reload_ready(state) == "an approval is pending")
   host.butler.approval = nil
+  host.butler.matrix = { relay = { instance = {} } }
   assert(module.daemon_reload_ready(state) == nil)
+  assert(module.source_refresh_ready(state) == "Matrix relay is active")
 end)
 
 test("failed main initialization can retry", function()

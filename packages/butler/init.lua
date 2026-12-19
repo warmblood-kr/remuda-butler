@@ -687,7 +687,7 @@ local function cancel_start_fallback()
 end
 
 -- The same active work must settle before either form of code replacement.
-local function reload_readiness(state)
+local function reload_readiness(state, source_refresh)
   if state.compaction_fleet_active then return "compaction is active" end
   for _, member in pairs(state.compaction_members or {}) do
     if member.compaction_in_progress or member.dialog_operation or member.restore_pending_attempt_active then
@@ -716,7 +716,7 @@ local function reload_readiness(state)
     if dialog.blocked or dialog.id or dialog.reporting then return "a managed dialog is active" end
   end
   local matrix = host.butler and host.butler.matrix
-  if matrix and matrix.relay and matrix.relay.instance then return "Matrix relay is active" end
+  if source_refresh and matrix and matrix.relay and matrix.relay.instance then return "Matrix relay is active" end
   local approval = host.butler and host.butler.approval
   if approval and type(approval.source_refresh_busy) == "function" and approval.source_refresh_busy() then
     return "an approval is pending"
@@ -730,7 +730,7 @@ return {
   daemon_reload_ready = reload_readiness,
   source_refresh_ready = function(state)
     if host._module_resume_supported ~= true then return "core lacks lifecycle resume; upgrade Remuda before source refresh" end
-    return reload_readiness(state)
+    return reload_readiness(state, true)
   end,
   -- Registers the CLI verbs only; `start` boots. Cores without the hook ignore this field.
   commands = function(state)
