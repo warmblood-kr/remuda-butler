@@ -331,7 +331,15 @@ end
 
 builders.opencode = function(spec)
   assert(type(spec.name) == "string", "OpenCode agent spec requires a string name")
-  if spec.native and spec.native.mode == "native" and type(spec.native.binding) == "string" then
+  local owned = spec.native and spec.native.mode == "native" and type(spec.native.binding) == "string"
+  if spec.resume_session ~= nil then
+    local provider = remuda.butler and remuda.butler.native_opencode
+    if not owned or spec.native.kind ~= "opencode" or not provider
+        or not provider.valid_conversation(spec.resume_session) then
+      error("OpenCode recovery requires an owned native launch and an exact conversation ID", 0)
+    end
+  end
+  if owned then
     -- Launch-owned fixed session: the core wrapper creates the server, the
     -- session and the TUI; Butler only supplies the private binding path.
     local argv = { "remuda", "_opencode_tui", "--binding", spec.native.binding, "--cwd", spec.cwd }
@@ -339,6 +347,9 @@ builders.opencode = function(spec)
       spec.telemetry.status_path = spec.telemetry.status_path or (os.tmpname() .. "." .. spec.name .. ".status")
       argv[#argv + 1] = "--status"
       argv[#argv + 1] = spec.telemetry.status_path
+    end
+    if spec.resume_session ~= nil then
+      argv[#argv + 1] = "--resume-session"; argv[#argv + 1] = spec.resume_session
     end
     return argv
   end

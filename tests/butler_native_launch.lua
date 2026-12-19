@@ -213,6 +213,19 @@ local coff = remuda._butler_agent_builders.codex({ name = "codexlead",
 assert(#coff == 4 and not table.concat(coff, " "):find("--binding", 1, true),
   "an off/old Codex launch keeps the old argv")
 
+dofile("packages/butler/native_codex.lua")
+local codex_saved = "74b34aa6-116b-4ace-81fd-e99bcaf2d07c"
+local resume_codex = { name = "codexlead", telemetry = { status_path = "/tmp/codex-status" },
+  native = codex_native_plan, resume_session = codex_saved }
+local resumed_codex = remuda._butler_agent_builders.codex(resume_codex)
+assert(table.concat(resumed_codex, " ") == table.concat(cargv, " ") .. " --resume-thread " .. codex_saved,
+  "Codex keeps the owned wrapper and selects exactly one saved thread")
+resume_codex.native = nil
+assert(not pcall(remuda._butler_agent_builders.codex, resume_codex),
+  "an exact resume must not fall back to an unbound Codex launch")
+resume_codex.native, resume_codex.resume_session = codex_native_plan, "--last"
+assert(not pcall(remuda._butler_agent_builders.codex, resume_codex))
+
 -- 6. The wrapper argv for a bound launch; PTY keeps the old command.
 remuda._butler_agent_builders, remuda._butler_agent_startup = {}, {}
 remuda._butler_telemetry_adapters = {}
@@ -223,6 +236,17 @@ assert(argv[1] == "remuda" and argv[2] == "_opencode_tui"
   and argv[3] == "--binding" and argv[4] == plan.binding
   and argv[5] == "--cwd" and argv[6] == "/work" and #argv == 6,
   "the native launch is the exact wrapper argv")
+dofile("packages/butler/native_opencode.lua")
+local opencode_saved = "ses_abcdef123456789ABCDEFGHI"
+local resume_open = { name = "lead", cwd = "/work", native = plan, resume_session = opencode_saved }
+local resumed_open = remuda._butler_agent_builders.opencode(resume_open)
+assert(table.concat(resumed_open, " ") == table.concat(argv, " ") .. " --resume-session " .. opencode_saved,
+  "OpenCode pins the owned project session without changing its working directory")
+resume_open.native = nil
+assert(not pcall(remuda._butler_agent_builders.opencode, resume_open),
+  "an exact resume must not fall back to the standalone CLI")
+resume_open.native, resume_open.resume_session = plan, "--continue"
+assert(not pcall(remuda._butler_agent_builders.opencode, resume_open))
 for _, value in ipairs(argv) do
   assert(not tostring(value):find("REMUDA_SESSION_ID", 1, true),
     "Butler never invents a session id")
