@@ -1313,12 +1313,17 @@ local function decode_recipient(row)
   row.recipient = row.recipient:gsub('%x%x', function(hex) return string.char(tonumber(hex, 16)) end)
 end
 
-local function recover_inline_pty(after, limit)
+local function recover_inline_pty(after)
   if not config.simple then return {} end
   local store, db = inline_store()
-  local rows, err = store.recover_inline_pty(db, after, limit)
+  local rows, err = store.recover_inline_pty(db, after)
   if rows then for _, row in ipairs(rows) do decode_recipient(row) end end
   return rows, err
+end
+
+local function set_inline_recheck(token, previous, due)
+  local store, db = inline_store()
+  return store.set_inline_recheck(db, token, previous, due)
 end
 
 local function record_inline_pty(attempt, session)
@@ -1350,9 +1355,9 @@ local function inline_offer_pending(name, id)
   return store.inline_offer_pending(db, file_component(name), id)
 end
 
-local function settle_inline_offer(name, id, instance)
+local function finish_inline_refusal(job, reason, token)
   local store, db = inline_store()
-  return store.settle_inline_offer(db, file_component(name), id, instance)
+  return store.finish_inline_refusal(db, file_component(job.recipient), job, reason, token)
 end
 
 local function claim_inline_offer(name, id, instance, token, digest, message)
@@ -1370,11 +1375,6 @@ local function inline_reserved(name, id)
   if not config.simple then return false end
   local store, db = inline_store()
   return store.inline_reserved(db, file_component(name), id)
-end
-
-local function release_inline(name, token)
-  local store, db = inline_store()
-  return store.release_inline(db, file_component(name), token)
 end
 
 local function defer_inline_offer(job, token, due_at)
@@ -1409,15 +1409,28 @@ local INPUT_STATUS = {
   queued = 'accepted by the agent input queue', submitted = 'input submitted',
   preview = 'preview presented', presented = 'input presented',
   unconfirmed = 'input outcome unconfirmed', unavailable = 'input result unavailable',
-  inbox_only = 'Inbox copy available',
+  inbox_only = 'automatic input status unavailable',
 }
 
-local function format_delivery_status(state)
+local INLINE_REFUSAL = {
+  no_route = 'no automatic input route was available',
+  session_unavailable = 'the selected session became unavailable',
+  message_format = 'the message needs to be opened from the Inbox',
+  retry_exhausted = 'no input was written (retry limit reached)',
+  host_prepare_exhausted = 'no input was written (retry limit reached after the session host refused preparation)',
+  not_written = 'input was refused before writing',
+}
+
+local function format_delivery_status(state, id)
   if type(state) ~= 'table' or (state.is_read ~= 0 and state.is_read ~= 1) then return end
   local input = INPUT_STATUS[state.input]
-  if input then
-    return 'Inbox stored; ' .. input .. '; ' .. (state.is_read == 1 and 'marked read' or 'unread')
+  if not input then return end
+  if state.input == 'inbox_only' then input = INLINE_REFUSAL[state.inline_refusal] or input end
+  local result = 'Inbox stored; ' .. input .. '; ' .. (state.is_read == 1 and 'marked read' or 'unread')
+  if id and state.is_read == 0 and (state.input == 'inbox_only' or state.input == 'unconfirmed') then
+    result = result .. '. Recipient can open the original: remuda butler inbox ' .. id
   end
+  return result
 end
 
 local function local_delivery_status(id, sender)
@@ -1433,7 +1446,7 @@ local function local_delivery_status(id, sender)
         local state = inline_delivery_status(recipient.id, id, 'local', sender)
         if state then
           lines[#lines + 1] = (recipient.alias or recipient.session or recipient.id) .. ': '
-            .. format_delivery_status(state)
+            .. format_delivery_status(state, id)
         end
       end
     end
@@ -1466,10 +1479,11 @@ remuda._butler_mail = { mailbox = mailbox, queue = queue, accept_delivery = acce
   operator_read = operator_read, operator_read_thread = operator_read_thread,
   inline_candidates = inline_candidates, reserve_inline = reserve_inline,
   inline_offers = inline_offers, inline_offer_pending = inline_offer_pending,
-  settle_inline_offer = settle_inline_offer, claim_inline_offer = claim_inline_offer,
-  record_inline_pty = record_inline_pty, recover_inline_pty = recover_inline_pty, clear_inline_pty = clear_inline_pty,
+  finish_inline_refusal = finish_inline_refusal, claim_inline_offer = claim_inline_offer,
+  record_inline_pty = record_inline_pty, recover_inline_pty = recover_inline_pty,
+  set_inline_recheck = set_inline_recheck, clear_inline_pty = clear_inline_pty,
   inline_attempt = inline_attempt, confirm_inline = confirm_inline,
-  inline_reserved = inline_reserved, release_inline = release_inline, defer_inline_offer = defer_inline_offer,
+  inline_reserved = inline_reserved, defer_inline_offer = defer_inline_offer,
   complete_inline_unread = complete_inline_unread,
   inline_delivery_status = inline_delivery_status, local_delivery_status = local_delivery_status,
   format_delivery_status = format_delivery_status, report_delivery = report_delivery,

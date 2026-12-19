@@ -110,7 +110,7 @@ function M.delivery_status(node, id, sender_id, recipient_id, accepted)
     if not answer and not why then return remuda.after(0.1, poll) end
     local decoded, state = pcall(remuda.json.decode, answer)
     local status = decoded and type(state) == 'table' and state.id == id
-      and mail.format_delivery_status(state) or nil
+      and mail.format_delivery_status(state, id) or nil
     return response:resolve(0, (status and (accepted .. '\n' .. status) or fallback) .. '\n', '')
   end
   remuda.after(0.1, poll)
