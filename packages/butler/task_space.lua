@@ -45,21 +45,53 @@ local function list()
   return table.concat(lines, "\n")
 end
 
-local function show(id)
+local history = remuda.butler.task_history
+local function existing(id)
   local path = root(id)
-  return title(check(remuda.vfs.read(path .. marker))) .. "\n" .. path .. "artifacts/"
+  local row = check(remuda.vfs.stat(path .. marker))
+  check(row.size <= 240 and #row.conflicts == 0, "Invalid or conflicting task")
+  return path, title(check(remuda.vfs.read(path .. marker)))
 end
 
-local actions = {create = create, list = list, show = show}
-M.usage = '  remuda butler task create "TITLE" | list | show ID'
-function M.cli(args, principal)
+local function show(id)
+  local path, name = existing(id)
+  local head, log = history.load(path)
+  local lines = {name .. "  [" .. head.state .. "]", path .. "artifacts/"}
+  for _, row in ipairs(check(remuda.vfs.list(path .. "artifacts/"))) do
+    lines[#lines + 1] = "remuda:///" .. row.path
+  end
+  for _, item in ipairs(log) do lines[#lines + 1] = item end
+  return table.concat(lines, "\n")
+end
+
+local function save(id, name, body)
+  local path = existing(id)
+  check(history.load(path).state == "open", "Reopen this task first")
+  check(name:match("^[^./\\][^/\\]*$") and not name:find("%c"), "Expected a file name")
+  check(body and #body <= 65536, "Supply up to 64 KiB on stdin")
+  local uri = path .. "artifacts/" .. remuda._butler_new_ulid() .. "/" .. name
+  write(uri, body)
+  return uri
+end
+
+local actions = {create = create, list = list, show = show, save = save,
+  complete = function(id) return history.transition(existing(id), "completed", write) end,
+  reopen = function(id) return history.transition(existing(id), "open", write) end}
+M.usage = '  remuda butler task create "TITLE" | list | show ID | save ID NAME - | complete ID | reopen ID'
+function M.cli(args, principal, stdin)
   local verb = args[2]
   if not verb or verb == "--help" then return M.usage end
   if principal.tag ~= "operator" and principal.tag ~= "member" then
     return remuda.fail("Unknown Butler caller", 1)
   end
-  if not actions[verb] or #args ~= (verb == "list" and 2 or 3) then return remuda.fail(M.usage, 1) end
-  local ok, result = pcall(actions[verb], args[3])
+  if (verb == "complete" or verb == "reopen") and principal.tag ~= "operator" then
+    return remuda.fail("Only the operator can change task state", 1)
+  end
+  local arity = {list = 2, save = 5}
+  if not actions[verb] or #args ~= (arity[verb] or 3) or (verb == "save" and args[5] ~= "-") then
+    return remuda.fail(M.usage, 1)
+  end
+  local ok, result = pcall(actions[verb], args[3], args[4], stdin)
   if not ok then return remuda.fail(tostring(result), 1) end
   return result
 end

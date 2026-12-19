@@ -732,7 +732,7 @@ command(22, "input-queue", "  remuda butler input-queue status [ID] | cancel ID 
   return feature.cli(rest, resolve_principal(caller))
 end)
 command(17.5, "task", '  remuda butler task --help', function(args, caller)
-  return remuda.butler.task_space.cli(args, resolve_principal(caller))
+  return remuda.butler.task_space.cli(args, resolve_principal(caller), caller and caller.stdin)
 end)
 command(18, "schedule", "  remuda butler schedule list\n"
   .. '  remuda butler schedule add <name> "<M H * * *>" <text> | - [--to SESSION] [--once]\n'
