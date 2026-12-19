@@ -15,6 +15,29 @@ local TRANSIENT_REFUSALS = {
 local function now() return (config.now or os.time)() end
 local M = {}
 local pending = {}
+local poll_pending, pending_timer
+
+local function stop_pending_timer()
+  if not pending_timer then return end
+  local timer = pending_timer
+  pending_timer = nil
+  timer:cancel()
+end
+
+local function ensure_pending_timer()
+  if pending_timer or type(remuda.every) ~= 'function' then return end
+  -- The daemon tick runs at one second even for subsecond schedules. Keep
+  -- the fast timer only while an input ticket needs polling, well within
+  -- the host's short preparation lease.
+  local ok, timer = pcall(remuda.every, 0.1, function()
+    if remuda._butler_inline_mail == M then
+      poll_pending()
+    else
+      stop_pending_timer()
+    end
+  end)
+  if ok then pending_timer = timer end
+end
 local recovery, recovery_cursor, next_recheck = nil, 0, 0
 
 local function member()
@@ -250,6 +273,7 @@ function M.present(agent, job)
   end
   if outcome == 'pending' and type(ticket) == 'table' then
     pending[recipient] = {job=job, ticket=ticket, finish=finish, token=attempt}
+    ensure_pending_timer()
     return 'pending'
   end
   return finish(outcome, detail)
@@ -341,9 +365,7 @@ local function poll_recovery()
   recovery = nil
 end
 
-function M.poll()
-  if remuda._butler_inline_mail ~= M then return end
-  if not pcall(poll_recovery) then config.trace('inline_recovery_error', 'poll_failed') end
+poll_pending = function()
   for recipient, attempt in pairs(pending) do
     local ok, status, reason = pcall(attempt.ticket.poll)
     if not ok then
@@ -353,9 +375,17 @@ function M.poll()
       finish_pending(recipient, attempt, status, reason)
     end
   end
+  if not next(pending) then stop_pending_timer() end
+end
+
+function M.poll()
+  if remuda._butler_inline_mail ~= M then return end
+  if not pcall(poll_recovery) then config.trace('inline_recovery_error', 'poll_failed') end
+  if not pending_timer then poll_pending() end
 end
 
 function M.stop()
+  stop_pending_timer()
   if recovery then recovery.ticket:cancel(); recovery = nil end
   recovery_cursor = 0
   for recipient, attempt in pairs(pending) do

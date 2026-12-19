@@ -99,11 +99,18 @@ SH
   r -e 'local target = assert(remuda._butler_bus.agents.writer)
     remuda._butler_mail.inbox(target.id)
     remuda._butler_inline_mail.tick = remuda._fixture_inline_tick' >/dev/null
+  # The general daemon ticker is only the fallback. The active input
+  # timer must finish admission even when this callback is delayed.
+  r -e 'assert(type(remuda.every) == "function")
+    remuda._fixture_inline_poll = remuda._butler_inline_mail.poll
+    remuda._butler_inline_mail.poll = function() end' >/dev/null
   r butler send writer 'private PTY overlap fixture' >/dev/null
   if ! wait_file "$T/first-byte"; then
     grep inline_offer "$XDG_CONFIG_HOME/remuda/session-trace.log" | tail -14 >&2 || true
     exit 1
   fi
+  r -e 'remuda._butler_inline_mail.poll = remuda._fixture_inline_poll
+    remuda._fixture_inline_poll = nil' >/dev/null
   pty_db=$(find "$XDG_STATE_HOME" -name inbox.db -type f -print)
   writer_attempt() {
     sqlite3 -cmd '.timeout 1000' "$pty_db" "SELECT p.attempt_id
