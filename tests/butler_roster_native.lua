@@ -125,4 +125,41 @@ assert(#adopt({ name = "lead", alive = true, instance_id = "instance-2" }) == 0)
 reset(nil, { remote_leader = remote, instance_id = "instance-2" })
 assert(M.rows()[1].remote_leader == nil, "a replacement cannot carry the former member's proof")
 
+
+-- An exact recovery reservation preserves the durable roster across reload
+-- without certifying any live caller for the retired execution.
+bus.agents, bus.tokens, bus.parked_agents = {}, {}, nil
+bus.identity_ids = { ["lead-id"] = { state = "running", alias = "lead" } }
+M.load = function()
+  return {
+    { alias = "lead", id = "lead-id", kind = "codex", model = "gpt-6.1-terra",
+      session_name = "lead", instance_id = "instance-1", cwd = "/work",
+      parent = "butler", parent_id = "root-id" },
+    { alias = "old", id = "old-id", kind = "opencode",
+      session_name = "old", instance_id = "previous-instance" },
+  }
+end
+local restored = M.adopt({}, {
+  lead = { name = "lead", id = "remuda-id", instance_id = "instance-1", phase = "stopped" },
+  old = { name = "old", id = "other-remuda-id", instance_id = "different", phase = "stopped" },
+})
+assert(#restored == 0 and next(bus.tokens) == nil)
+assert(not bus.agents.lead, "a stopped roster member must not become a live caller")
+assert(bus.parked_agents.lead and bus.parked_agents.lead.id == "lead-id")
+assert(not bus.parked_agents.old, "a recovery reservation for another execution proves nothing")
+local parked = assert(M.rows()[1])
+assert(parked.id == "lead-id" and parked.parent_id == "root-id"
+  and parked.instance_id == "instance-1" and parked.cwd == "/work")
+
+reset({ mode = "native", path = binding, nonce = string.rep("ab", 16) },
+  { children = { "child" }, cwd = "/work" })
+bus.parked_agents = {}
+local intent = { lead = { name = "lead", id = "remuda-id", instance_id = "instance-1", phase = "stopping" } }
+assert(not M.park("lead", "an-earlier-instance", intent))
+assert(not M.park("lead", "instance-1", {}))
+assert(M.park("lead", "instance-1", intent))
+bus.agents.lead = nil
+assert(bus.parked_agents.lead.children[1] == "child")
+assert(M.rows()[1].id == "lead-id")
+
 print("ok - native binding persists privately and adopts only the exact instance")

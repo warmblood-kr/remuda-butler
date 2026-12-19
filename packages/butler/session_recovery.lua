@@ -22,6 +22,22 @@ M.VERSION = 1
 local function refuse(code, text) return { code = code, text = text } end
 M.refuse = refuse
 
+-- An unsupported core has no recovery intents. An unavailable snapshot
+-- must stay distinguishable so startup does not end unresolved identities.
+function M.snapshot()
+  if type(remuda._agent_recovery_snapshot) ~= "function" then return {} end
+  local ok, rows = pcall(remuda._agent_recovery_snapshot)
+  if not ok or type(rows) ~= "table" then return nil end
+  local by_name = {}
+  for _, row in ipairs(rows) do
+    if type(row) ~= "table" or type(row.name) ~= "string" or type(row.instance_id) ~= "string"
+        or (row.phase ~= "stopping" and row.phase ~= "stopped" and row.phase ~= "starting")
+        or by_name[row.name] then return nil end
+    by_name[row.name] = row
+  end
+  return by_name
+end
+
 -- Every registry row for this name. After a crash the same name can appear
 -- twice; a duplicate is not a target, it is a stop: the operator must resolve
 -- which row they mean first.

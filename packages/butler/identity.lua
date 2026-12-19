@@ -124,7 +124,9 @@ if identity_path and not bus.identities_loaded then
     if session.alive then live[session.name] = true end
   end
   for id, record in pairs(bus.identity_ids) do
-    if not record.ended_at and record.alias ~= "butler" and not live[record.alias] then
+    local recovery = bus.recovery_snapshot
+    local held = recovery == nil or (bus.identities[record.alias] == record and recovery[record.alias])
+    if not held and not record.ended_at and record.alias ~= "butler" and not live[record.alias] then
       record.state, record.reason = "ended", "daemon_restart"
       record.ended_at = os.date("!%Y-%m-%dT%H:%M:%SZ")
       record.ended_at_estimate = true

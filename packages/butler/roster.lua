@@ -43,8 +43,27 @@ function M.rows()
         status_path = type(agent.telemetry) == "table" and agent.telemetry.status_path or nil }
     end
   end
+  for alias, parked in pairs(bus.parked_agents or {}) do
+    if not bus.agents[alias] then rows[#rows + 1] = parked.roster end
+  end
   table.sort(rows, function(a, b) return a.alias < b.alias end)
   return rows
+end
+
+function M.park(name, instance, recoveries)
+  local agent = bus.agents[name]
+  local intent = recoveries and recoveries[name]
+  if name == "butler" or not agent or not instance or not intent
+      or agent.instance_id ~= instance or intent.instance_id ~= instance then return false end
+  for _, row in ipairs(M.rows()) do
+    if row.alias == name and row.instance_id == instance then
+      bus.parked_agents = bus.parked_agents or {}
+      bus.parked_agents[name] = { id = row.id, parent = row.parent, parent_id = row.parent_id,
+        children = agent.children, roster = row, recovery = intent }
+      return true
+    end
+  end
+  return false
 end
 
 local last_text
@@ -93,7 +112,7 @@ end
 -- Each adopted row gets a fresh capability record that no bridge holds: an
 -- old MCP bridge's token died with the old image, while CLI callers are
 -- attributed by session and instance (remuda#800).
-function M.adopt(sessions)
+function M.adopt(sessions, recoveries)
   -- Any row at all means this image already knows its team (an in-image mod reload).
   if next(bus.agents) ~= nil then return {} end
   local live, live_id = {}, {}
@@ -104,10 +123,17 @@ function M.adopt(sessions)
     end
   end
   local adopted = {}
+  bus.parked_agents = {}
   for _, row in ipairs(M.load()) do
     local name = row.session_name or row.alias
     local identity = bus.identity_ids[row.id]
-    if live[name] == row.instance_id and identity and identity.state == "running"
+    local intent = recoveries and recoveries[name]
+    local parked = row.alias ~= "butler" and intent and intent.instance_id == row.instance_id
+      and (live[name] ~= row.instance_id or intent.phase ~= "stopping")
+    if parked and identity and identity.state == "running" and identity.alias == row.alias then
+      bus.parked_agents[row.alias] = { id = row.id, parent = row.parent, parent_id = row.parent_id,
+        children = {}, roster = row, recovery = intent }
+    elseif live[name] == row.instance_id and identity and identity.state == "running"
         and identity.alias == row.alias and not (bus.agents[row.alias] and bus.agents[row.alias].instance_id) then
       local agent = { kind = row.kind, model = row.model, parent = row.parent, parent_id = row.parent_id,
         children = {}, id = row.id, alias = row.alias, session_name = name,
@@ -155,21 +181,24 @@ end
 -- whose leader did not come back goes to the root, as when a lead exits (#230).
 function M.link_children(adopted)
   local root = bus.agents.butler
-  for _, alias in ipairs(adopted or {}) do
-    local agent = bus.agents[alias]
-    if agent and alias ~= "butler" and agent.parent then
-      local parent = bus.agents[agent.parent]
-      if not (parent and (agent.parent_id == nil or agent.parent_id == parent.id)) then
-        agent.parent, agent.parent_id, parent = root and "butler" or nil, root and root.id or nil, root
-      end
-      if parent then
-        parent.children = parent.children or {}
-        local present = false
-        for _, child in ipairs(parent.children) do present = present or child == alias end
-        if not present then parent.children[#parent.children + 1] = alias end
+  local parked = bus.parked_agents or {}
+  local function link(alias, agent)
+    if not agent or alias == "butler" or not agent.parent then return end
+    local parent = bus.agents[agent.parent] or parked[agent.parent]
+    if not (parent and (agent.parent_id == nil or agent.parent_id == parent.id)) then
+      agent.parent, agent.parent_id, parent = root and "butler" or nil, root and root.id or nil, root
+      if agent.roster then
+        agent.roster.parent, agent.roster.parent_id = agent.parent, agent.parent_id
       end
     end
+    if parent then
+      parent.children = parent.children or {}
+      for _, child in ipairs(parent.children) do if child == alias then return end end
+      parent.children[#parent.children + 1] = alias
+    end
   end
+  for _, alias in ipairs(adopted or {}) do link(alias, bus.agents[alias]) end
+  for alias, agent in pairs(parked) do link(alias, agent) end
 end
 
 remuda._butler_roster = M

@@ -613,6 +613,8 @@ end
 -- ULIDs, identity records and caller identity live in identity.lua.
 remuda._butler_identity_config = { bus = bus, current_agent = current_agent, data_home = data_home,
   json_quote = json_quote }
+remuda.exec("butler/session_recovery")
+bus.recovery_snapshot = remuda._butler_session_recovery.snapshot()
 remuda.exec("butler/identity")
 local identity = remuda._butler_identity
 local identity_path = identity.identity_path
@@ -1427,9 +1429,8 @@ end
 remuda._butler_roster_config = { bus = bus, data_home = data_home, new_ulid = remuda._butler_new_ulid,
   next_token = next_token }
 remuda.exec("butler/roster")
-remuda.exec("butler/session_recovery")
 local roster = remuda._butler_roster
-local adopted_ok, adopted_on_start = pcall(roster.adopt, remuda.ls())
+local adopted_ok, adopted_on_start = pcall(roster.adopt, remuda.ls(), bus.recovery_snapshot)
 if not adopted_ok then
   io.stderr:write("butler: roster adoption failed: " .. tostring(adopted_on_start) .. "\n")
   adopted_on_start = {}
@@ -2204,7 +2205,8 @@ function remuda._butler_session_exited(name, info)
     return
   end
   _butler_session_trace("session_exited", name)
-  local update_restart = bus.codex_update_relaunches[name]
+  local parked = roster.park(name, instance_id, remuda._butler_session_recovery.snapshot())
+  local update_restart = not parked and bus.codex_update_relaunches[name]
   local explicitly_closed = bus.close_requested and bus.close_requested[name]
   local reason = type(info) == "table" and info.reason or nil
   local exit_code = type(info) == "table" and tonumber(info.exit_code) or nil
@@ -2257,6 +2259,12 @@ function remuda._butler_session_exited(name, info)
   -- instance was dropped as stale above. A late exit of a replaced root while a launch is pending is skipped
   -- (that launch rotates anyway); one arriving after finish would revoke the new launch.
   if name == "butler" and not remuda._butler_launching then remuda._butler_revoke_root_capability() end
+  if parked then
+    bus.agents[name] = nil
+    if bus.close_requested then bus.close_requested[name] = nil end
+    remuda._butler_roster_save()
+    return
+  end
   if exited and name ~= "butler" then
     local ended = bus.identity_ids[exited.id] or exited
     ended.alias, ended.kind = exited.alias or name, exited.kind

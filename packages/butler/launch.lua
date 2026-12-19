@@ -140,6 +140,9 @@ local function launch_agent(kind, requested_name, cwd, model, parent, task, rela
   if bus.agents[name] then
     error("alias " .. name .. " is live as " .. tostring(bus.agents[name].id) .. "; pick another alias", 0)
   end
+  if bus.parked_agents and bus.parked_agents[name] then
+    error("alias " .. name .. " is reserved for agent recovery", 0)
+  end
   local parent_identity = parent and bus.agents[parent]
   local identity = relaunch_identity and (bus.identity_ids[relaunch_identity] or bus.identities[name])
     or register_identity(name, kind, parent_identity and parent_identity.id or "")
