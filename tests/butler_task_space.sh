@@ -35,7 +35,7 @@ msg=$(r butler send alice "private brief" | awk '/^queued / {print $2}')
 task link "$id" developer "$msg"
 # Use actual registered identities at the Lua action boundary.
 member_task() {
-  r -e "local a=remuda._butler_bus.agents.$1; local m=remuda.butler.task_space; return m.cli(remuda.cli.parse(m.spec,{$2}),{tag='member',id=a.id})"
+  r -e "local a=remuda._butler_bus.agents['$1']; local m=remuda.butler.task_space; return m.cli(remuda.cli.parse(m.spec,{$2}),{tag='member',id=a.id})"
 }
 instance=$(fixture selected)
 handoff() { r butler task-handoff "$1" bob --instance "$instance" --request-id old-1 --json "Read notes"; }
@@ -66,6 +66,26 @@ if member_task alice "'browse','$id'" | grep -F 'Check Windows'; then exit 1; fi
 task browse "$id" | grep -F "delivery $pending"
 member_task bob "'context','$id','developer'" | grep -F "Check Windows"
 if member_task alice "'context','$id','developer'"; then exit 1; fi
+repo="$T/work"
+git init -q "$repo"
+git -C "$repo" -c user.email=test@example.org -c user.name=Test commit --allow-empty -qm init
+own=$(task isolate "$second" reviewer "$repo" codex)
+task complete "$second"
+archived=$(task retire "$second" reviewer "$own")
+[[ -d "$archived" && -d "$repo" ]]
+task reopen "$second"
+restore_rev=$(task browse "$second" | sed -n 's/.*"revision":"\([^"]*\)".*/\1/p')
+task restore "$second" reviewer "$restore_rev"
+[[ ! -e "$archived" && -d "${archived%.archived}" ]]
+rev=$(task prepare "$id" developer "$repo" codex)
+task preview "$id" developer | grep 'Check Windows'
+touch "$repo/dirty"
+if task resume "$id" developer "$rev"; then exit 1; fi
+mv "$repo/dirty" "$T/untracked"
+run=$(task resume "$id" developer "$rev")
+[[ "$run" == task-* && "$run" == "$(task resume "$id" developer "$rev")" ]]
+task preview "$id" developer | grep -F "$run"
+member_task "$run" "'mine'" | grep -F "$id"
 first=$(printf 'v1' | task save "$id" notes.md -)
 [[ $(r vfs get "$first" --local) == v1 ]]
 if printf 'oops' | task save "$id" ../bad -; then exit 1; fi
@@ -78,6 +98,7 @@ printf 'changed' > "$T/change"
 r vfs put "$T/change" "$first" || [[ $? == 75 ]]
 [[ $(r vfs get "$first" --local) == changed ]]
 task browse "$id" | grep "Changed since review"
+if task retire "$id" developer "$rev"; then exit 1; fi
 task reopen "$id"
 latest=$(printf 'v2' | task save "$id" notes.md -)
 [[ "$first" != "$latest" && $(r vfs get "$first" --local) == changed ]]
@@ -91,6 +112,18 @@ ISOLATED_DAEMON_PID=$!
 for _ in $(seq 70); do [[ -S "$REMUDA_RUNTIME_DIR/remuda/$S.sock" ]] && break; sleep 0.1; done
 isolated_env_check_daemon
 task context "$id" developer | grep -F "Check Windows"
+task browse "$id" | grep -F 'inactive'
+r -e 'remuda._butler_agent_builders.codex = function() return {"/bin/sh","-c","sleep 150"} end' >/dev/null
+if [[ -f "$repo/.codex/config.toml" ]]; then
+  cp "$repo/.codex/config.toml" "$T/saved"
+  echo '# edit' >> "$repo/.codex/config.toml"
+  if task resume "$id" developer "$rev"; then exit 1; fi
+  cp "$T/saved" "$repo/.codex/config.toml"
+fi
+replacement=$(task resume "$id" developer "$rev")
+[[ "$replacement" == task-* && "$replacement" != "$run" ]]
+member_task "$replacement" "'mine'" | grep -F "$id"
+task preview "$id" developer | grep -F "$replacement"
 task show "$id" | grep -F "$first"
 task show "$id" | grep -F "assignment $msg"
 task browse "$id" | grep -F "delivery $pending"

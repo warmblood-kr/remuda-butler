@@ -76,3 +76,25 @@ Never substitute the Drive ID for the original message in legacy task-handoff.
 That command still sends mail alone. The local task context ID developer
 command shows the approved role summary to the operator and current assignee.
 Only share text that future occupants of the role should see.
+
+## Resume one role (local operator)
+
+    remuda butler task prepare ID developer /canonical/git/root codex
+    remuda butler task preview ID developer
+    remuda butler task resume ID developer REVISION
+
+Use isolate instead of prepare to create a dedicated detached Git worktree
+beside the repository. Choose an existing clean trusted repository with a commit.
+Review the approved note, path, commit and model before using the revision.
+An explicitly resumed worker gets the approved summary and its own new identity.
+The task role and its private mailbox are never cloned. A live matching run
+is reused. Check the actual session and its reply before assuming a result.
+An uncertain launch is fenced. Inspect the generated alias before intervening.
+
+Complete records the local artifact inventory. Use task retire ID ROLE REVISION
+to request a normal idle-only close. Once stopped, repeat to archive a dedicated
+clean worktree by moving it. Existing folders stay in place. Verify preservation
+independently before any deletion. Large inventories over 8 MiB of file contents,
+untracked work, ignored files and changed artifacts require manual review.
+After reopening, use task browse ID to see the current revision, then task
+restore ID ROLE REVISION. No operation removes a repository or resets a branch.

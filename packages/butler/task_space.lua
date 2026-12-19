@@ -65,6 +65,7 @@ local function list()
   return table.concat(lines, "\n")
 end
 
+local execution = remuda.butler.task_execution
 local roles = remuda.butler.task_roles
 local history = remuda.butler.task_history
 local function existing(id)
@@ -100,6 +101,7 @@ end
 local function mine(principal)
   check(principal.tag == "member", "Run task mine from a registered Butler member")
   local lines, linked = roles.mine(principal.id)
+  for _,line in ipairs(execution.executor(principal.id)) do lines[#lines+1] = line end
   for _, row in ipairs(check(remuda.vfs.list(prefix))) do
     local id, role, member, msg = row.path:match("^tasks/(%w+)/%.task/team/([%w_-]+)/(%w+)/(%w+)%.json$")
     if not linked[msg] and member == principal.id and remuda._butler_identity.is_ulid(id) and remuda._butler_identity.is_ulid(msg) then
@@ -166,6 +168,7 @@ local function browse(id, principal)
   end
   return remuda.json.encode({id = id, title = name, state = head.state,
     bindings = remuda.json.array(bindings),
+    executions = remuda.json.array(principal.tag == "operator" and execution.list(id) or {}),
     warnings = remuda.json.array(history.compare(path, reviewed)),
     files = remuda.json.array(files), roles = remuda.json.array(team(path))})
 end
@@ -178,7 +181,29 @@ local function open_role(fn)
   end
 end
 
+local function retire(v)
+  local path = existing(v.ID)
+  local head, _, reviewed = history.load(path)
+  check(head.state == "completed" and reviewed, "Complete the task first")
+  check(#history.compare(path, reviewed) == 0, "Resolve changes since review first")
+  local inventory = check(remuda.vfs.list(path .. "artifacts/"))
+  local bytes = 0
+  for _,file in ipairs(inventory) do
+    bytes = bytes + file.size
+    check(bytes <= 8 * 1024 * 1024, "Review larger artifacts outside the cleanup flow")
+    check(remuda.vfs.read("remuda:///" .. file.path), "Cannot read reviewed artifact")
+  end
+  check(#history.compare(path, reviewed) == 0, "Artifacts changed during review")
+  return execution.retire(v)
+end
+
 local actions = {
+  retire = retire,
+  isolate = open_role(execution.isolate),
+  restore = open_role(execution.restore),
+  prepare = open_role(execution.prepare),
+  preview = open_role(function(v) return remuda.json.encode(execution.preview(v)) end),
+  resume = open_role(execution.resume),
   note = open_role(roles.note),
   context = function(v,p) existing(v.ID); return roles.context(v,p) end,
   offer = open_role(roles.offer),
@@ -208,6 +233,12 @@ local function spec(about, ...)
 end
 
 M.spec = {name = "remuda butler task", verbs = {
+  isolate = spec("Create a dedicated detached worktree", "ID","ROLE","DIR","KIND","MODEL?"),
+  retire = spec("Close a checked execution or archive its inactive dedicated worktree", "ID","ROLE","REVISION"),
+  restore = spec("Move an archived worktree back", "ID","ROLE","REVISION"),
+  prepare = spec("Inspect a clean local Git worktree", "ID","ROLE","DIR","KIND","MODEL?"),
+  preview = spec("Check a role before launch", "ID","ROLE"),
+  resume = spec("Resume a previewed role", "ID","ROLE","REVISION"),
   note = spec("Share an approved summary with this role", "ID","ROLE","DECISION","NEXT"),
   context = spec("Read the last approved summary", "ID","ROLE"),
   offer = spec("Offer a linked role to a registered member", "ID","ROLE","SESSION","INSTANCE","REQUEST","BRIEF"),
@@ -243,7 +274,7 @@ function M.cli(report, principal, stdin)
   if principal.tag ~= "operator" and principal.tag ~= "member" then
     return remuda.fail("Unknown Butler caller", 1)
   end
-  local operator = {note = true, offer = true, link = true, complete = true, reopen = true}
+  local operator = {isolate=true, retire=true, restore=true, prepare=true, preview=true, resume=true, note = true, offer = true, link = true, complete = true, reopen = true}
   if operator[report.verb] and principal.tag ~= "operator" then
     return remuda.fail("This task action requires the local operator", 1)
   end
