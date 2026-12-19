@@ -23,6 +23,7 @@ fixture boot >/dev/null
 fixture launch >/dev/null
 for _ in $(seq 80); do if fixture selected >/dev/null 2>&1; then break; fi; sleep 0.1; done
 task() { r butler task "$@"; }
+task --help | grep -F "create"
 id=$(task create 'Windows setup' | awk '{print $1}')
 second=$(task create 'Windows setup' | awk '{print $1}')
 [[ -n $id && $id != "$second" ]]

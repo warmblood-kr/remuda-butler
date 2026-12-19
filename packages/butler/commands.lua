@@ -56,6 +56,7 @@ local USAGE_SECTIONS = {
       .. "  --headless    start without entering the Remuda TUI\n"
       .. "  An existing root keeps its kind." },
   { id = "mail", title = "Mail", verbs = { "send", "mail-status", "send-to-leader", "send-to-user", "inbox", "inbox-ready", "reply", "task-handoff", "new-topic", "forward" } },
+  { id = "tasks", title = "Tasks", verbs = { "task" } },
   { id = "sessions", title = "Sessions and teams",
     verbs = { "sessions", "agents", "launch", "topic", "team", "close", "compact" } },
   { id = "approvals", title = "Approvals", verbs = { "approvals", "approve", "deny", "request-text-approval", "approve-text" } },
@@ -734,6 +735,7 @@ end)
 local unpack_task_args = table.unpack or unpack
 command(17.5, "task", '  remuda butler task --help', function(args, caller)
   local task = remuda.butler.task_space
+  if not args[2] or args[2] == "--help" or args[2] == "-h" then return task.help() end
   local report = cli_parser(task.spec, {unpack_task_args(args, 2)})
   return task.cli(report, resolve_principal(caller), caller and caller.stdin)
 end)

@@ -196,6 +196,19 @@ M.spec = {name = "remuda butler task", verbs = {
   reopen = spec("Reopen without replaying messages", "ID"),
 }}
 
+function M.help()
+  local lines = {}
+  for verb, entry in pairs(M.spec.verbs) do
+    local words = {M.spec.name, verb}
+    for _, arg in ipairs(entry.args) do
+      words[#words + 1] = arg.required and arg.name or "[" .. arg.name .. "]"
+    end
+    lines[#lines + 1] = table.concat(words, " ") .. "  " .. entry.about
+  end
+  table.sort(lines)
+  return table.concat(lines, "\n")
+end
+
 function M.cli(report, principal, stdin)
   if report.kind == "help" then return report.text end
   if not report.ok then return remuda.fail(report.text, report.code) end
