@@ -157,7 +157,15 @@ local function browse(id, principal)
   for _, row in ipairs(check(remuda.vfs.list(path .. "artifacts/"))) do
     files[#files + 1] = "remuda:///" .. row.path
   end
+  local bindings = {}
+  for _,row in ipairs(roles.rows(id)) do
+    if principal.tag == "operator" or principal.id == row.member then
+      local summary = roles.context({ID=id, ROLE=row.role}, principal)
+      bindings[#bindings+1] = {role=row.role, member=row.member, summary=summary}
+    end
+  end
   return remuda.json.encode({id = id, title = name, state = head.state,
+    bindings = remuda.json.array(bindings),
     warnings = remuda.json.array(history.compare(path, reviewed)),
     files = remuda.json.array(files), roles = remuda.json.array(team(path))})
 end

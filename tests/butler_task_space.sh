@@ -52,6 +52,7 @@ offer() { task offer "$id" developer bob "$instance" offer-1 "Approved brief"; }
 task note "$id" developer "Reproduce on clean install" "Check Windows"
 result=$(offer)
 [[ "$result" == "$(offer)" ]]
+if task offer "$id" developer bob "$instance" offer-2 "Second"; then exit 1; fi
 pending=$(member_task bob "'mine'" | awk '/pending/ {print $NF}')
 [[ -n $pending && $result == *"$pending"* ]]
 member_task alice "'mine'" | grep -F "$msg"
@@ -59,6 +60,8 @@ if member_task alice "'accept','$id','developer','$pending'"; then exit 1; fi
 member_task bob "'accept','$id','developer','$pending'"
 member_task bob "'accept','$id','developer','$pending'"
 member_task bob "'mine'" | grep -F "$pending"
+if member_task alice "'browse','$id'" | grep -F 'Check Windows'; then exit 1; fi
+[[ "$result" == "$(offer)" ]]
 [[ -z $(member_task alice "'mine'") ]]
 task browse "$id" | grep -F "delivery $pending"
 member_task bob "'context','$id','developer'" | grep -F "Check Windows"
