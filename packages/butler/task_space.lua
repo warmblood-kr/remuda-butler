@@ -101,6 +101,7 @@ end
 local function mine(principal)
   check(principal.tag == "member", "Run task mine from a registered Butler member")
   local lines, linked = roles.mine(principal.id)
+  for _,line in ipairs(execution.executor(principal.id)) do lines[#lines+1] = line end
   for _, row in ipairs(check(remuda.vfs.list(prefix))) do
     local id, role, member, msg = row.path:match("^tasks/(%w+)/%.task/team/([%w_-]+)/(%w+)/(%w+)%.json$")
     if not linked[msg] and member == principal.id and remuda._butler_identity.is_ulid(id) and remuda._butler_identity.is_ulid(msg) then
@@ -185,9 +186,14 @@ local function retire(v)
   local head, _, reviewed = history.load(path)
   check(head.state == "completed" and reviewed, "Complete the task first")
   check(#history.compare(path, reviewed) == 0, "Resolve changes since review first")
-  for _,file in ipairs(reviewed) do
+  local inventory = check(remuda.vfs.list(path .. "artifacts/"))
+  local bytes = 0
+  for _,file in ipairs(inventory) do
+    bytes = bytes + file.size
+    check(bytes <= 8 * 1024 * 1024, "Review larger artifacts outside the cleanup flow")
     check(remuda.vfs.read("remuda:///" .. file.path), "Cannot read reviewed artifact")
   end
+  check(#history.compare(path, reviewed) == 0, "Artifacts changed during review")
   return execution.retire(v)
 end
 

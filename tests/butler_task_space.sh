@@ -35,7 +35,7 @@ msg=$(r butler send alice "private brief" | awk '/^queued / {print $2}')
 task link "$id" developer "$msg"
 # Use actual registered identities at the Lua action boundary.
 member_task() {
-  r -e "local a=remuda._butler_bus.agents.$1; local m=remuda.butler.task_space; return m.cli(remuda.cli.parse(m.spec,{$2}),{tag='member',id=a.id})"
+  r -e "local a=remuda._butler_bus.agents['$1']; local m=remuda.butler.task_space; return m.cli(remuda.cli.parse(m.spec,{$2}),{tag='member',id=a.id})"
 }
 instance=$(fixture selected)
 handoff() { r butler task-handoff "$1" bob --instance "$instance" --request-id old-1 --json "Read notes"; }
@@ -85,6 +85,7 @@ mv "$repo/dirty" "$T/untracked"
 run=$(task resume "$id" developer "$rev")
 [[ "$run" == task-* && "$run" == "$(task resume "$id" developer "$rev")" ]]
 task preview "$id" developer | grep -F "$run"
+member_task "$run" "'mine'" | grep -F "$id"
 first=$(printf 'v1' | task save "$id" notes.md -)
 [[ $(r vfs get "$first" --local) == v1 ]]
 if printf 'oops' | task save "$id" ../bad -; then exit 1; fi
@@ -111,6 +112,18 @@ ISOLATED_DAEMON_PID=$!
 for _ in $(seq 70); do [[ -S "$REMUDA_RUNTIME_DIR/remuda/$S.sock" ]] && break; sleep 0.1; done
 isolated_env_check_daemon
 task context "$id" developer | grep -F "Check Windows"
+task browse "$id" | grep -F 'inactive'
+r -e 'remuda._butler_agent_builders.codex = function() return {"/bin/sh","-c","sleep 150"} end' >/dev/null
+if [[ -f "$repo/.codex/config.toml" ]]; then
+  cp "$repo/.codex/config.toml" "$T/saved"
+  echo '# edit' >> "$repo/.codex/config.toml"
+  if task resume "$id" developer "$rev"; then exit 1; fi
+  cp "$T/saved" "$repo/.codex/config.toml"
+fi
+replacement=$(task resume "$id" developer "$rev")
+[[ "$replacement" == task-* && "$replacement" != "$run" ]]
+member_task "$replacement" "'mine'" | grep -F "$id"
+task preview "$id" developer | grep -F "$replacement"
 task show "$id" | grep -F "$first"
 task show "$id" | grep -F "assignment $msg"
 task browse "$id" | grep -F "delivery $pending"

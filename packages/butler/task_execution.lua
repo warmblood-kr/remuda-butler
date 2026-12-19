@@ -12,25 +12,7 @@ local function db()
   return store
 end
 
-local function git(dir, ...)
-  -- Explicit local operator action only. No shell, hooks, credential or prompt input.
-  local result = remuda.process.run({cwd=dir, timeout=0.8, env={GIT_TERMINAL_PROMPT="0",
-    GIT_OPTIONAL_LOCKS="0"}, argv={"git","-c","core.fsmonitor=false","-c","core.hooksPath=/dev/null",...}})
-  assert(result.code == 0 and not result.timed_out and not result.truncated,
-    "Cannot verify the local Git workspace. Check its path and permissions.")
-  return result.stdout:gsub("[\r\n]+$", "")
-end
-
-local function inspect(dir)
-  assert(dir and not dir:find("%c"), "Choose a workspace")
-  local paths = git(dir,"rev-parse","--show-toplevel","--absolute-git-dir")
-  local root, metadata = paths:match("^([^\r\n]+)\r?\n([^\r\n]+)$")
-  assert(root and root == dir, "Select the canonical Git worktree root")
-  local status = git(dir,"status","--porcelain=v2","--branch","--untracked-files=normal")
-  local head, branch = status:match("^# branch.oid (%x+)\r?\n# branch.head ([^\r\n]+)")
-  assert(head and not status:find("\n[^#]"), "Review uncommitted or untracked work first")
-  return {dir=root,git_dir=metadata,head=head,branch=branch}
-end
+local tree = remuda.butler.task_worktree
 
 local function config(id, role)
   local row = assert(db():query("SELECT config,rev FROM task_execution WHERE task=? AND role=?",
@@ -71,41 +53,30 @@ local function save(v,c)
   return rev
 end
 
-function M.prepare(v)
+local function validate(v)
   assert(v.ROLE:match("^[%w_-]+$") and #v.ROLE <= 48, "Expected a role slug")
   assert(({codex=true,claude=true,opencode=true})[v.KIND], "Choose codex, claude or opencode")
   assert(not active(latest(v.ID,v.ROLE)), "This role already has a live execution")
-  local c = inspect(v.DIR)
+  assert(not v.MODEL or v.MODEL:match("^[%w_./:%-]+$"), "Invalid model")
+end
+
+function M.prepare(v)
+  validate(v)
+  local c = tree.inspect(v.DIR)
   c.kind, c.model = v.KIND, v.MODEL or "default"
   return save(v,c)
 end
 
 function M.isolate(v)
-  local origin = inspect(v.DIR)
+  validate(v)
+  local origin = tree.inspect(v.DIR)
   local dir = origin.dir .. ".remuda-" .. remuda._butler_new_ulid()
   assert(not active(latest(v.ID,v.ROLE)), "Execution already active")
-  git(origin.dir,"worktree","add","--detach",dir,origin.head)
-  v.DIR = dir
-  M.prepare(v)
-  local c = config(v.ID,v.ROLE)
+  tree.git(origin.dir,"worktree","add","--detach",dir,origin.head)
+  local c = tree.inspect(dir)
+  c.kind, c.model = v.KIND, v.MODEL or "default"
   c.owned, c.origin = true, origin.dir
   return save(v,c)
-end
-
-local function check_workspace(c)
-  local now = inspect(c.dir)
-  assert(c.head == now.head and c.branch == now.branch and c.git_dir == now.git_dir,
-    "Workspace changed since preview. Review and prepare again.")
-end
-
-local function exclusive(c, run)
-  for _,agent in pairs(remuda._butler_bus.agents) do
-    if not run or agent.id ~= run.member then
-      local dir = agent.cwd or ""
-      assert(dir ~= c.dir and dir:sub(1,#c.dir+1) ~= c.dir .. "/", "Shared workspace")
-    end
-  end
-  assert(git(c.dir,"status","--porcelain","--ignored") == "", "Preserve ignored files first")
 end
 
 function M.retire(v)
@@ -114,8 +85,8 @@ function M.retire(v)
   if c.archived then return c.dir end
   local run = latest(v.ID,v.ROLE)
   local agent = active(run)
-  check_workspace(c)
-  exclusive(c,run)
+  tree.check(c)
+  tree.exclusive(c,run)
   if agent then
     assert(run.rev == rev and agent.cwd == c.dir, "Unexpected session workspace")
     assert(not next(agent.children or {}), "Close descendants first")
@@ -123,7 +94,7 @@ function M.retire(v)
   end
   if not c.owned then return "Kept existing workspace: " .. c.dir end
   local archived = c.dir .. ".archived"
-  git(c.origin,"worktree","move",c.dir,archived)
+  tree.git(c.origin,"worktree","move",c.dir,archived)
   c.dir, c.archived = archived, true
   save(v,c)
   return archived
@@ -132,11 +103,21 @@ end
 function M.restore(v)
   local c, rev = config(v.ID,v.ROLE)
   assert(c.owned and c.archived and rev == v.REVISION, "Select the archived worktree")
-  check_workspace(c)
+  tree.check(c)
   local dir = assert(c.dir:match("^(.*)%.archived$"))
-  git(c.origin,"worktree","move",c.dir,dir)
+  tree.git(c.origin,"worktree","move",c.dir,dir)
   c.dir, c.archived = dir, nil
   return save(v,c)
+end
+
+local function existing_member(row,c)
+  if not row then return end
+  for _,agent in pairs(remuda._butler_bus.agents) do
+    if agent.id == row.member and agent.cwd == c.dir and agent.kind == c.kind then
+      assert(live(agent), "Cannot verify the assigned session")
+      return agent
+    end
+  end
 end
 
 function M.preview(v)
@@ -146,16 +127,16 @@ function M.preview(v)
   assert(not row or row.pending == "", "Resolve the pending handoff first")
   local summary = row and roles.context(v,{tag="operator"}) or ""
   local run = latest(v.ID,v.ROLE)
-  local agent = active(run)
-  if not agent then check_workspace(c) end
+  local agent = active(run) or existing_member(row,c)
+  if not agent then tree.check(c) end
   return {role=v.ROLE, workspace=c, summary=summary, session=agent and agent.session_name,
     revision=rev, member=row and row.member or "", previous=run and run.id or ""}
 end
 
 function M.resume(v)
   local plan = M.preview(v)
-  if plan.session then return plan.session end
   assert(plan.revision == v.REVISION, "Review this workspace again")
+  if plan.session then return plan.session end
   local c = plan.workspace
   local id = remuda._butler_new_ulid()
   local name = "task-" .. id:lower()
@@ -168,15 +149,30 @@ function M.resume(v)
   assert(live(agent), "Check the pending session before retrying: " .. name)
   assert(db():exec("UPDATE task_runs SET state='running',member=?,instance=? WHERE id=?",
     {agent.id,agent.instance_id,id}))
+  local ok, stamp = pcall(tree.snapshot,c.dir)
+  if ok and stamp ~= "" then
+    c.generated = stamp
+    assert(db():exec("UPDATE task_execution SET config=? WHERE rev=?", {json.encode(c),v.REVISION}))
+  end
   return name
+end
+
+function M.executor(member)
+  local lines = {}
+  for _,row in ipairs(assert(db():query("SELECT * FROM task_runs WHERE member=? AND state='running'", {member}))) do
+    if active(row) then lines[#lines+1] = row.task .. "  " .. row.role .. "  execution " .. row.alias end
+  end
+  return lines
 end
 
 function M.list(id)
   local result = {}
   for _,row in ipairs(assert(db():query("SELECT role,config,rev FROM task_execution WHERE task=? ORDER BY role",{id}))) do
     local run = latest(id,row.role)
+    local known, agent = pcall(active,run)
+    local status = not known and "check session" or agent and "running" or "inactive"
     result[#result+1] = {role=row.role, workspace=json.decode(row.config), revision=row.rev,
-      last=run and run.alias, status=run and run.state}
+      last=run and run.alias, status=status}
   end
   return result
 end
