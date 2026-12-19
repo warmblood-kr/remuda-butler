@@ -381,7 +381,7 @@ end
 function M.poll()
   if remuda._butler_inline_mail ~= M then return end
   if not pcall(poll_recovery) then config.trace('inline_recovery_error', 'poll_failed') end
-  if not pending_timer then poll_pending() end
+  poll_pending()
 end
 
 function M.stop()
