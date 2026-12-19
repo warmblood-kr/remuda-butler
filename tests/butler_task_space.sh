@@ -89,14 +89,19 @@ archived=$(task retire "$second" reviewer "$own")
 task reopen "$second"
 restore_rev=$(task browse "$second" | sed -n 's/.*"revision":"\([^"]*\)".*/\1/p')
 task restore "$second" reviewer "$restore_rev"
+task preview "$second" reviewer | grep -F 'Only product B'
 [[ ! -e "$archived" && -d "${archived%.archived}" ]]
 rev=$(task prepare "$id" developer "$repo" codex)
+approval() { task preview "$1" "$2" | sed -n 's/.*"approval":"\([^"]*\)".*/\1/p'; }
+token=$(approval "$id" developer)
 task preview "$id" developer | grep 'Check Windows'
-touch "$repo/dirty"
+task preview "$id" developer | grep '"reporting":"pending"'
 if task resume "$id" developer "$rev"; then exit 1; fi
+touch "$repo/dirty"
+if task resume "$id" developer "$token"; then exit 1; fi
 mv "$repo/dirty" "$T/untracked"
-run=$(task resume "$id" developer "$rev")
-[[ "$run" == task-* && "$run" == "$(task resume "$id" developer "$rev")" ]]
+run=$(task resume "$id" developer "$token")
+[[ "$run" == task-* && "$run" == "$(task resume "$id" developer "$token")" ]]
 task preview "$id" developer | grep -F "$run"
 member_task "$run" "'mine'" | grep -F "$id"
 first=$(printf 'v1' | task save "$id" notes.md -)
@@ -130,13 +135,15 @@ r -e 'remuda._butler_agent_builders.codex = function() return {"/bin/sh","-c","s
 if [[ -f "$repo/.codex/config.toml" ]]; then
   cp "$repo/.codex/config.toml" "$T/saved"
   echo '# edit' >> "$repo/.codex/config.toml"
-  if task resume "$id" developer "$rev"; then exit 1; fi
+  if task resume "$id" developer "$token"; then exit 1; fi
   cp "$T/saved" "$repo/.codex/config.toml"
 fi
-replacement=$(task resume "$id" developer "$rev")
+replacement=$(task resume "$id" developer "$token")
 [[ "$replacement" == task-* && "$replacement" != "$run" ]]
 member_task "$replacement" "'mine'" | grep -F "$id"
 task preview "$id" developer | grep -F "$replacement"
+task preview "$id" developer | grep -F 'Only product A'
+[[ $(r ls --json | grep -o 'task-[a-z0-9]*' | sort -u | wc -l) -eq 1 ]]
 task show "$id" | grep -F "$first"
 task show "$id" | grep -F "assignment $msg"
 task browse "$id" | grep -F "delivery $pending"
