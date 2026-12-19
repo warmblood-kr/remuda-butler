@@ -49,6 +49,7 @@ if grep -F 'private brief' "$T/denied"; then exit 1; fi
 if member_task alice "'complete','$id'"; then exit 1; fi
 if task link "$id" developer "$second"; then exit 1; fi
 offer() { task offer "$id" developer bob "$instance" offer-1 "Approved brief"; }
+task note "$id" developer "Reproduce on clean install" "Check Windows"
 result=$(offer)
 [[ "$result" == "$(offer)" ]]
 pending=$(member_task bob "'mine'" | awk '/pending/ {print $NF}')
@@ -60,6 +61,8 @@ member_task bob "'accept','$id','developer','$pending'"
 member_task bob "'mine'" | grep -F "$pending"
 [[ -z $(member_task alice "'mine'") ]]
 task browse "$id" | grep -F "delivery $pending"
+member_task bob "'context','$id','developer'" | grep -F "Check Windows"
+if member_task alice "'context','$id','developer'"; then exit 1; fi
 first=$(printf 'v1' | task save "$id" notes.md -)
 [[ $(r vfs get "$first" --local) == v1 ]]
 if printf 'oops' | task save "$id" ../bad -; then exit 1; fi
@@ -71,6 +74,7 @@ task browse "$id" | grep -F "completed"
 printf 'changed' > "$T/change"
 r vfs put "$T/change" "$first" || [[ $? == 75 ]]
 [[ $(r vfs get "$first" --local) == changed ]]
+task browse "$id" | grep "Changed since review"
 task reopen "$id"
 latest=$(printf 'v2' | task save "$id" notes.md -)
 [[ "$first" != "$latest" && $(r vfs get "$first" --local) == changed ]]
@@ -83,6 +87,7 @@ r daemon >"$T/restart.log" 2>&1 &
 ISOLATED_DAEMON_PID=$!
 for _ in $(seq 70); do [[ -S "$REMUDA_RUNTIME_DIR/remuda/$S.sock" ]] && break; sleep 0.1; done
 isolated_env_check_daemon
+task context "$id" developer | grep -F "Check Windows"
 task show "$id" | grep -F "$first"
 task show "$id" | grep -F "assignment $msg"
 task browse "$id" | grep -F "delivery $pending"

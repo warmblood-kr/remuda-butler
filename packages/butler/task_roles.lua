@@ -8,6 +8,8 @@ local function db()
     pending TEXT DEFAULT '', candidate TEXT DEFAULT '', request TEXT DEFAULT '', PRIMARY KEY(task,role))]], {}))
   assert(store:exec([[CREATE TABLE IF NOT EXISTS task_offers (
     request TEXT PRIMARY KEY, delivery TEXT UNIQUE, task TEXT, role TEXT, recipient TEXT)]], {}))
+  assert(store:exec([[CREATE TABLE IF NOT EXISTS task_notes (
+    id TEXT PRIMARY KEY, task TEXT, role TEXT, decision TEXT, next_action TEXT)]], {}))
   return store
 end
 
@@ -51,6 +53,23 @@ function M.accept(v, principal)
   assert(db():exec([[UPDATE task_roles SET member=candidate,delivery=pending,pending='',candidate=''
     WHERE task=? AND role=? AND pending=? AND candidate=?]], {v.ID,v.ROLE,v.MESSAGE,principal.id}))
   return "Accepted " .. v.ROLE
+end
+
+function M.note(v)
+  assert(M.find(v.ID,v.ROLE), "Unknown role")
+  assert(#v.DECISION + #v.NEXT <= 8192, "Use a short approved summary")
+  local id = remuda._butler_new_ulid()
+  assert(db():exec("INSERT INTO task_notes VALUES(?,?,?,?,?)", {id,v.ID,v.ROLE,v.DECISION,v.NEXT}))
+  return id
+end
+
+function M.context(v, principal)
+  local row = assert(M.find(v.ID,v.ROLE), "Unknown role")
+  assert(principal.tag == "operator" or row.member == principal.id, "Not the current assignee")
+  local notes = assert(db():query([[SELECT decision,next_action FROM task_notes
+    WHERE task=? AND role=? ORDER BY rowid DESC LIMIT 1]], {v.ID,v.ROLE}))
+  if not notes[1] then return "" end
+  return "Decision: " .. notes[1].decision .. "\nNext: " .. notes[1].next_action
 end
 
 function M.describe(id)

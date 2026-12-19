@@ -26,15 +26,16 @@ function M.load(path)
     next_event[event.parent], count = event, count + 1
   end
   local head = {id = "root", state = "open"}
-  local history = {}
+  local history, reviewed = {}, nil
   while next_event[head.id] do
     local event = next_event[head.id]
     assert(event.state == (head.state == "open" and "completed" or "open"), "Invalid transition")
+    reviewed = event.files or reviewed
     history[#history + 1] = event.id .. "  " .. event.state
     next_event[head.id], head, count = nil, event, count - 1
   end
   assert(count == 0, "Incomplete task history; wait for Drive sync")
-  return head, history
+  return head, history, reviewed
 end
 
 local function inventory(path)
@@ -44,6 +45,25 @@ local function inventory(path)
     files[#files + 1] = {path = row.path, version = row.version, sha256 = row.sha256}
   end
   return files
+end
+
+function M.compare(path, reviewed)
+  local changes = {}
+  if not reviewed then return changes end
+  local current = {}
+  for _, row in ipairs(assert(remuda.vfs.list(path .. "artifacts/"))) do current[row.path] = row end
+  for _, saved in ipairs(reviewed) do
+    local row = current[saved.path]
+    if not row or not row["local"] or #row.conflicts > 0 then
+      changes[#changes+1] = "Unavailable since review: " .. saved.path
+    elseif row.sha256 ~= saved.sha256 or row.version ~= saved.version then
+      changes[#changes+1] = "Changed since review: " .. saved.path
+    end
+    current[saved.path] = nil
+  end
+  for name in pairs(current) do changes[#changes+1] = "Added since review: " .. name end
+  table.sort(changes)
+  return changes
 end
 
 function M.transition(path, state, write)
