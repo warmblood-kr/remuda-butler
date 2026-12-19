@@ -27,10 +27,20 @@ id=$(task create 'Windows setup' | awk '{print $1}')
 second=$(task create 'Windows setup' | awk '{print $1}')
 [[ -n $id && $id != "$second" ]]
 task list | grep -F "$id  Windows setup"
+task browse | grep -F "Windows setup"
 task show "$id" | grep -F "remuda:///tasks/$id/artifacts/"
 if task show '../bad'; then exit 1; fi
 msg=$(r butler send alice "private brief" | awk '/^queued / {print $2}')
 task link "$id" developer "$msg"
+# Use actual registered identities at the Lua action boundary.
+member_task() {
+  r -e "local a=remuda._butler_bus.agents.$1; local m=remuda.butler.task_space; return m.cli(remuda.cli.parse(m.spec,{$2}),{tag='member',id=a.id})"
+}
+member_task alice "'mine'" | grep -F "$msg"
+member_task alice "'recall','$id','$msg'" | grep -F 'private brief'
+if member_task bob "'recall','$id','$msg'" >"$T/denied" 2>&1; then exit 1; fi
+if grep -F 'private brief' "$T/denied"; then exit 1; fi
+if member_task alice "'complete','$id'"; then exit 1; fi
 if task link "$id" developer "$second"; then exit 1; fi
 first=$(printf 'v1' | task save "$id" notes.md -)
 [[ $(r vfs get "$first" --local) == v1 ]]
@@ -39,6 +49,7 @@ task complete "$id"
 task complete "$id"
 if printf 'oops' | task save "$id" notes.md -; then exit 1; fi
 task show "$id" | grep -F '[completed]'
+task browse "$id" | grep -F "completed"
 task reopen "$id"
 latest=$(printf 'v2' | task save "$id" notes.md -)
 [[ "$first" != "$latest" && $(r vfs get "$first" --local) == v1 ]]
@@ -53,6 +64,8 @@ for _ in $(seq 70); do [[ -S "$REMUDA_RUNTIME_DIR/remuda/$S.sock" ]] && break; s
 isolated_env_check_daemon
 task show "$id" | grep -F "$first"
 task show "$id" | grep -F "assignment $msg"
+task recall "$id" "$msg" | grep -F "private brief"
+if task recall "$second" "$msg"; then exit 1; fi
 [[ $(task show "$id" | grep -c '  completed$') == 1 ]]
 fork=01ARZ3NDEKTSV4RRFFQ69G5FAW
 printf '{"id":"%s","parent":"root","state":"completed"}' "$fork" >"$T/fork"

@@ -731,8 +731,11 @@ command(22, "input-queue", "  remuda butler input-queue status [ID] | cancel ID 
   if not feature then return remuda.fail("Durable input queue unavailable.",1) end
   return feature.cli(rest, resolve_principal(caller))
 end)
+local unpack_task_args = table.unpack or unpack
 command(17.5, "task", '  remuda butler task --help', function(args, caller)
-  return remuda.butler.task_space.cli(args, resolve_principal(caller), caller and caller.stdin)
+  local task = remuda.butler.task_space
+  local report = cli_parser(task.spec, {unpack_task_args(args, 2)})
+  return task.cli(report, resolve_principal(caller), caller and caller.stdin)
 end)
 command(18, "schedule", "  remuda butler schedule list\n"
   .. '  remuda butler schedule add <name> "<M H * * *>" <text> | - [--to SESSION] [--once]\n'

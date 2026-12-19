@@ -554,6 +554,13 @@ function M.task_recipient(id)
   return recipient
 end
 
+-- A read-only page from the local operator mailbox, never from the Drive.
+function M.task_history(id, before)
+  local from = owner()
+  original_assignment(from, message_id(id))
+  return history(from, {thread_id = id, before_seq = before or math.maxinteger})
+end
+
 local function handoff_receipt(message)
   local recipient = message.to[1]
   return remuda.json.encode({
