@@ -84,12 +84,14 @@ function M.last_due(rule, now, fields)
   end
 end
 
-M.VERSION = 2
+M.VERSION = 3
+local ONCE_VERSION = 2
 M.LEGACY_VERSION = 1
 -- path -> occurrence key -> { slot, message }: one-shot deliveries whose send
 -- succeeded but whose file save failed. Process-lifetime only.
 local once_latch = {}
-M.MAX_SCHEDULES = 16
+local LEGACY_LIMIT = 16
+M.MAX_SCHEDULES = 50
 M.MAX_TEXT_BYTES = 2048
 local MAX_FILE_BYTES = 256 * 1024
 local MAX_MINUTE = 4223371679 -- 9999-12-31T23:59 as epoch minutes
@@ -228,7 +230,7 @@ function M.load(path, raw)
     local decoded, value = pcall(remuda.json.decode, bytes)
     doc = decoded and value
     if type(doc) ~= "table" or type(doc.schedules) ~= "table" then problem = "file is not a schedule record"
-    elseif doc.version ~= M.LEGACY_VERSION and doc.version ~= M.VERSION then
+    elseif doc.version ~= M.LEGACY_VERSION and doc.version ~= ONCE_VERSION and doc.version ~= M.VERSION then
       problem = "unknown version " .. M.safe(doc.version, 40)
     else version = doc.version end
   end
@@ -240,7 +242,7 @@ function M.load(path, raw)
   for _, entry in ipairs(doc.schedules) do
     local valid, err = M.check(entry)
     if valid and version == M.LEGACY_VERSION and (entry.once ~= nil or entry.once_fired ~= nil) then
-      valid, err = nil, "once requires version " .. M.VERSION
+      valid, err = nil, "once requires version " .. ONCE_VERSION
     end
     if valid and M.find(list, entry.name) then valid, err = nil, "duplicate name" end
     if valid and #list >= M.MAX_SCHEDULES then valid, err = nil, "over the schedule limit" end
@@ -256,12 +258,13 @@ end
 -- save(path, list) -> true | nil, err
 function M.save(path, list)
   if not path then return nil, "no mail root" end
-  -- A file with a one-shot entry is version 2. An older Butler sees an unknown
-  -- version and loads no schedules at all, rather than replaying a pending
-  -- one-shot as a recurring entry. Recurring-only files stay version 1.
-  local version = M.LEGACY_VERSION
-  for _, entry in ipairs(list) do
-    if entry.once then version = M.VERSION; break end
+  -- Older readers would drop rows after their capacity limit on the next
+  -- save. Mark larger files so those readers leave the whole store alone.
+  local version = #list > LEGACY_LIMIT and M.VERSION or M.LEGACY_VERSION
+  if version == M.LEGACY_VERSION then
+    for _, entry in ipairs(list) do
+      if entry.once then version = ONCE_VERSION; break end
+    end
   end
   local encoded, text = pcall(remuda.json.encode, { version = version, schedules = remuda.json.array(list) })
   if not encoded then return nil, text end
@@ -355,6 +358,29 @@ function M.fire(env, list, entry, slot)
   return id, saved == true, true
 end
 
+-- Use a durable end record, not a failed delivery or a missing live session.
+-- The host owns the identity lookup so the scheduler can use it for all rows,
+-- including disabled entries and one-shots whose next slot is far away.
+local function prune_ended(env, list, trace)
+  if not env.recipient_ended then return list end
+  local kept, removed = {}, {}
+  for _, entry in ipairs(list) do
+    local ended = env.recipient_ended(entry)
+    local group = ended and removed or kept
+    group[#group + 1] = entry
+  end
+  if #removed == 0 then return list end
+  local saved, err = M.save(env.path, kept)
+  if not saved then
+    trace("schedule_save_failed", "ended recipients: " .. tostring(err))
+    return nil
+  end
+  for _, entry in ipairs(removed) do
+    env.trace("schedule_recipient_ended", M.safe(entry.name .. " -> " .. entry.target))
+  end
+  return kept
+end
+
 -- tick(env, now) -> number fired. Reads the file each time, so a reload or a
 -- restart holds no state; a load problem is traced once, not every tick.
 function M.tick(env, now)
@@ -371,6 +397,10 @@ function M.tick(env, now)
   -- Return without firing, saving, or pruning: the latch must outlive a
   -- transient read error, or the pending file would resend on recovery.
   if problem then return 0 end
+  if dropped == 0 then
+    list = prune_ended(env, list, once)
+    if not list then return 0 end
+  end
   -- A successful one-shot send whose save failed must not send again while this
   -- module image lives. The latch is keyed by store path and occurrence_id, retries
   -- only the save, and is cleared once the file records the delivery. A module

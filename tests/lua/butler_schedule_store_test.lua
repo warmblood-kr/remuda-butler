@@ -79,3 +79,39 @@ T.test("butler_schedule_load_drops_hostile_stored_values_in_real_lua", function(
     return table.concat(out, ' ')
   ]=]), "kept=1:good problem=nil dropped=4 version=0:true clean=true listing=true huge=true bound=true")
 end)
+
+T.test("schedule tick releases slots only for recipients with a confirmed exit", function()
+  T.eval([=[
+    remuda._butler_test_mode = "lifecycle"
+    remuda.exec("butler")
+  ]=])
+  T.eq(T.eval([=[
+    local env, bus = assert(remuda._butler_schedule_env), assert(remuda._butler_bus)
+    local schedule = remuda.butler.schedule
+    env.path = os.getenv("XDG_DATA_HOME") .. "/prune/schedules.json"
+    local function identity(alias, id, estimated)
+      local record = {alias = alias, id = id, state = "ended", ended_at = "2026-12-02T00:00:00Z", ended_at_estimate = estimated}
+      bus.identities[alias], bus.identity_ids[id] = record, record
+    end
+    identity("ended", "first", false)
+    identity("closed", "second", false)
+    identity("estimated", "third", true)
+    identity("restarting", "fourth", false)
+    bus.agents.ended = {id = "replacement"}
+    bus.codex_update_relaunches.restarting = true
+    local function reminder(alias, id, name)
+      return {name = name or alias, target = alias, recipient_id = id, created_by = "operator",
+        created_at = "2026-12-01T00:00:00Z", last_fired = 0, enabled = false, spec = "7 * * * *", text = "reminder"}
+    end
+    local entries = {
+      reminder("ended", "first"), reminder("closed"), reminder("estimated", "third"),
+      reminder("restarting", "fourth"), reminder("unreachable", "fifth"), reminder("ended", nil, "legacy-live"),
+    }
+    assert(schedule.save(env.path, entries))
+    remuda._butler_schedule_tick()
+    local remaining = {}
+    for i, entry in ipairs(schedule.load(env.path)) do remaining[i] = entry.name end
+    bus.agents.ended, bus.codex_update_relaunches.restarting = nil, nil
+    return table.concat(remaining, ",")
+  ]=]), "estimated,restarting,unreachable,legacy-live")
+end)

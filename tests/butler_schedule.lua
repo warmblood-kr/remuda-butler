@@ -197,7 +197,7 @@ eq("newlines and quotes survive", schedule.load(path, trace)[1].text, multi.text
 -- A corrupt, oversized or foreign-version file loads as an empty list and says why.
 for label, contents in pairs({
   corrupt = "{{{ not a record", empty = "", wrong_shape = "{[\"version\"]=1}",
-  newer = "{[\"version\"]=3,[\"schedules\"]={}}",
+  newer = "{[\"version\"]=4,[\"schedules\"]={}}",
   oversized = "{[\"version\"]=1,[\"schedules\"]={},[\"pad\"]=\"" .. ("x"):rep(300 * 1024) .. "\"}",
 }) do
   put(contents)
@@ -285,10 +285,15 @@ ok("a duplicate name is refused", not schedule.add(list, entry("a")))
 local with_tab = entry("tabbed")
 with_tab.spec = "7\t*\t*\t*\t*"
 ok("an invalid spec is refused", not schedule.add(list, with_tab))
-for i = 2, 16 do ok("add " .. i, schedule.add(list, entry("s" .. i))) end
-local over, why = schedule.add(list, entry("seventeen"))
-ok("the 17th schedule is refused", not over and why:find("16"))
-ok("remove returns true", schedule.remove(list, "a") and #list == 15)
+for i = 2, 50 do ok("add " .. i, schedule.add(list, entry("s" .. i))) end
+local over, why = schedule.add(list, entry("fifty-one"))
+ok("the 51st schedule is refused", not over and why:find("50"))
+assert(schedule.save(path, list))
+local large_store = assert(io.open(path))
+eq("large stores signal their format to older readers", remuda.json.decode(large_store:read("*a")).version, 3)
+large_store:close()
+eq("all fifty entries survive a reload", #schedule.load(path, trace), 50)
+ok("remove returns true", schedule.remove(list, "a") and #list == 49)
 ok("remove of an absent name is nil", not schedule.remove(list, "a"))
 
 -- Firing, with an injected clock and mail stubs.
