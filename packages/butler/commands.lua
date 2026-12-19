@@ -950,14 +950,14 @@ command(40, "send", '  remuda butler send <to> <message...> | <to> - | --file PA
 end)
 command(41, "mail-status", "  remuda butler mail-status MESSAGE_ID", function(args, caller)
   if args[2] == "--help" then
-    return "Usage: remuda butler mail-status MESSAGE_ID\nCheck whether your remote mail is queued, accepted or rejected."
+    return "Usage: remuda butler mail-status MESSAGE_ID\nCheck inbox storage, input delivery, and read state for your sent mail."
   end
   local id = args[2]
   if #args ~= 2 or not remuda._butler_identity.is_ulid(id) then return nil end
   return cli_result(function()
     local member = current_agent(caller)
     if not member then return remuda._butler_operator_inbox.cli_mail_status(id) end
-    return remuda._butler_peer_outbox.report(id, remuda._butler_identity.mail_id(member, false))
+    return remuda._butler_mail.report_delivery(id, remuda._butler_identity.mail_id(member, false))
   end)
 end)
 local SEND_TO_LEADER_CLI_SPEC = {

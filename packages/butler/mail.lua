@@ -1313,12 +1313,17 @@ local function decode_recipient(row)
   row.recipient = row.recipient:gsub('%x%x', function(hex) return string.char(tonumber(hex, 16)) end)
 end
 
-local function recover_inline_pty(after, limit)
+local function recover_inline_pty(after)
   if not config.simple then return {} end
   local store, db = inline_store()
-  local rows, err = store.recover_inline_pty(db, after, limit)
+  local rows, err = store.recover_inline_pty(db, after)
   if rows then for _, row in ipairs(rows) do decode_recipient(row) end end
   return rows, err
+end
+
+local function set_inline_recheck(token, previous, due)
+  local store, db = inline_store()
+  return store.set_inline_recheck(db, token, previous, due)
 end
 
 local function record_inline_pty(attempt, session)
@@ -1331,10 +1336,14 @@ local function clear_inline_pty(attempt)
   return store.clear_inline_pty(db, attempt)
 end
 
-local function inline_offers(limit)
+local function inline_offers(limit, pending, now)
   if not config.simple then return {} end
   local store, db = inline_store()
-  local rows, err = store.inline_offers(db, limit)
+  local excluded = remuda.json.array({})
+  for recipient in pairs(pending or {}) do
+    excluded[#excluded + 1] = file_component(recipient)
+  end
+  local rows, err = store.inline_offers(db, limit, remuda.json.encode(excluded), now)
   if not rows then return nil, err end
   for _, row in ipairs(rows) do decode_recipient(row) end
   return rows
@@ -1346,9 +1355,9 @@ local function inline_offer_pending(name, id)
   return store.inline_offer_pending(db, file_component(name), id)
 end
 
-local function settle_inline_offer(name, id, instance)
+local function finish_inline_refusal(job, reason, token)
   local store, db = inline_store()
-  return store.settle_inline_offer(db, file_component(name), id, instance)
+  return store.finish_inline_refusal(db, file_component(job.recipient), job, reason, token)
 end
 
 local function claim_inline_offer(name, id, instance, token, digest, message)
@@ -1368,23 +1377,86 @@ local function inline_reserved(name, id)
   return store.inline_reserved(db, file_component(name), id)
 end
 
-local function release_inline(name, token)
+local function defer_inline_offer(job, token, due_at)
   local store, db = inline_store()
-  return store.release_inline(db, file_component(name), token)
+  return store.defer_inline_offer(db, file_component(job.recipient), job, token, due_at)
 end
 
-local function complete_inline_unread(name, token)
+local function complete_inline_unread(name, token, outcome)
   local store, db = inline_store()
-  return store.complete_inline_unread(db, file_component(name), token)
+  return store.complete_inline_unread(db, file_component(name), token, outcome)
 end
 
-local function confirm_inline(name, token, attempt)
+local function confirm_inline(name, token, attempt, outcome)
   local store, db = inline_store()
   local receipt_id = attempt.receipt == 1 and message_id() or nil
-  local ok, err = store.confirm_inline(db, file_component(name), token, attempt, receipt_id)
+  local ok, err = store.confirm_inline(db, file_component(name), token, attempt, receipt_id, outcome)
   if not ok then return nil, err end
   cache_read(name, attempt.message_id)
   return true
+end
+
+local function inline_delivery_status(recipient, id, host, sender)
+  if not config.simple then return end
+  local store, db = inline_store()
+  local value, err = store.inline_delivery_status(db, file_component(recipient), id, host, sender)
+  if err then error('cannot read mail delivery status: ' .. tostring(err), 0) end
+  return value
+end
+
+local INPUT_STATUS = {
+  waiting = 'input queued', retry = 'input retry scheduled',
+  queued = 'accepted by the agent input queue', submitted = 'input submitted',
+  preview = 'preview presented', presented = 'input presented',
+  unconfirmed = 'input outcome unconfirmed', unavailable = 'input result unavailable',
+  inbox_only = 'automatic input status unavailable',
+}
+
+local INLINE_REFUSAL = {
+  no_route = 'no automatic input route was available',
+  session_unavailable = 'the selected session became unavailable',
+  message_format = 'the message needs to be opened from the Inbox',
+  retry_exhausted = 'no input was written (retry limit reached)',
+  host_inline_unsupported = 'the session host does not support guarded input',
+  host_prepare_exhausted = 'no input was written (retry limit reached after the session host refused preparation)',
+  not_written = 'input was refused before writing',
+}
+
+local function format_delivery_status(state, id)
+  if type(state) ~= 'table' or (state.is_read ~= 0 and state.is_read ~= 1) then return end
+  local input = INPUT_STATUS[state.input]
+  if not input then return end
+  if state.input == 'inbox_only' then input = INLINE_REFUSAL[state.inline_refusal] or input end
+  local result = 'Inbox stored; ' .. input .. '; ' .. (state.is_read == 1 and 'marked read' or 'unread')
+  if id and state.is_read == 0 and (state.input == 'inbox_only' or state.input == 'unconfirmed') then
+    result = result .. '. Recipient can open the original: remuda butler inbox ' .. id
+  end
+  return result
+end
+
+local function local_delivery_status(id, sender)
+  if not config.simple then return end
+  local row, err = config.simple.store.logical_message(config.simple.db, id)
+  if err then error('cannot read sent mail: ' .. tostring(err), 0) end
+  local message = row and remuda.json.decode(row.envelope) or find_message(id)
+  if not message or not message.from or message.from.host ~= 'local' or message.from.id ~= sender then return end
+  local lines = {}
+  for _, recipients in ipairs({message.to or {}, message.cc or {}}) do
+    for _, recipient in ipairs(recipients) do
+      if recipient.host == 'local' and type(recipient.id) == 'string' and recipient.id ~= '' then
+        local state = inline_delivery_status(recipient.id, id, 'local', sender)
+        if state then
+          lines[#lines + 1] = (recipient.alias or recipient.session or recipient.id) .. ': '
+            .. format_delivery_status(state, id)
+        end
+      end
+    end
+  end
+  if #lines > 0 then return id .. '\n' .. table.concat(lines, '\n') end
+end
+
+local function report_delivery(id, sender)
+  return local_delivery_status(id, sender) or remuda._butler_peer_outbox.report(id, sender)
 end
 
 -- Accept an ordinary delivery into the recipient's mailbox. The caller owns
@@ -1408,10 +1480,14 @@ remuda._butler_mail = { mailbox = mailbox, queue = queue, accept_delivery = acce
   operator_read = operator_read, operator_read_thread = operator_read_thread,
   inline_candidates = inline_candidates, reserve_inline = reserve_inline,
   inline_offers = inline_offers, inline_offer_pending = inline_offer_pending,
-  settle_inline_offer = settle_inline_offer, claim_inline_offer = claim_inline_offer,
-  record_inline_pty = record_inline_pty, recover_inline_pty = recover_inline_pty, clear_inline_pty = clear_inline_pty,
+  finish_inline_refusal = finish_inline_refusal, claim_inline_offer = claim_inline_offer,
+  record_inline_pty = record_inline_pty, recover_inline_pty = recover_inline_pty,
+  set_inline_recheck = set_inline_recheck, clear_inline_pty = clear_inline_pty,
   inline_attempt = inline_attempt, confirm_inline = confirm_inline,
-  inline_reserved = inline_reserved, release_inline = release_inline, complete_inline_unread = complete_inline_unread,
+  inline_reserved = inline_reserved, defer_inline_offer = defer_inline_offer,
+  complete_inline_unread = complete_inline_unread,
+  inline_delivery_status = inline_delivery_status, local_delivery_status = local_delivery_status,
+  format_delivery_status = format_delivery_status, report_delivery = report_delivery,
   operator_request = operator_request,
   has_tunnel_receipt = has_tunnel_receipt,
   peer_delivery = peer_delivery, stage_peer_outbox = stage_peer_outbox, storage_key = file_component,
