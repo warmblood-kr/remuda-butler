@@ -1,6 +1,6 @@
 -- `remuda butler status-hook STATUS_PATH`: the target of Claude Code's
--- UserPromptSubmit/Stop/Notification hooks. It reads the hook JSON on stdin and
--- writes `<word> <unix time>` to `STATUS_PATH.state`; hook text is never kept.
+-- lifecycle hooks. It reads hook JSON on stdin and writes a status word
+-- or the exact conversation locator. Hook text and transcript paths are never kept.
 -- The path rule is statusline's: absolute and ending in `.status`.
 local M = {}
 local STATUS_HOOK_CLI_SPEC = {
@@ -14,6 +14,18 @@ local STATUS_HOOK_CLI_SPEC = {
 
 local NOTIFICATION = { permission_prompt = "needs you", elicitation_dialog = "needs you", idle_prompt = "idle" }
 local EVENTS = { UserPromptSubmit = "working", Stop = "idle" }
+local UUID = "^" .. ("%x"):rep(8) .. ("%-" .. ("%x"):rep(4)):rep(3) .. "%-" .. ("%x"):rep(12) .. "$"
+
+function M.conversation_id(value)
+  if type(value) == "string" and value:match(UUID) then return value:lower() end
+end
+
+local function remember_conversation(path, event)
+  if event.hook_event_name ~= "SessionStart" and not EVENTS[event.hook_event_name] then return end
+  local id = M.conversation_id(event.session_id)
+  if id then pcall(remuda.fs.write_atomic, path .. ".conversation", id .. "\n", { private = true }) end
+end
+
 local ATTENTION = {
   permission_prompt = "permission",
   elicitation_dialog = "question",
@@ -61,7 +73,10 @@ function M.run(args, caller)
   local plain = absolute and not ("/" .. path:gsub("\\", "/") .. "/"):find("/%.%.?/")
   if plain and path == principal.status_path and path:match("%.status$") and type(input) == "string" then
     local decoded_ok, decoded = pcall(remuda.json.decode, input)
-    if decoded_ok and type(decoded) == "table" then publish_attention(decoded) end
+    if decoded_ok and type(decoded) == "table" then
+      publish_attention(decoded)
+      if principal.kind == "claude" and principal.instance_id then remember_conversation(path, decoded) end
+    end
     local word = decoded_ok and M.word(decoded)
     if word then
       pcall(remuda.fs.write_atomic, path .. ".state", word .. " " .. string.format("%d", os.time()) .. "\n",

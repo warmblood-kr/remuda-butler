@@ -74,7 +74,8 @@ function M.resolve(caller)
   if matches ~= 1 or not found or type(found.agent.id) ~= "string" or found.agent.id == "" then
     return unidentified("managed session has no unique Butler registration")
   end
-  if M.enforcing(found.agent) then
+  local enforcing = M.enforcing(found.agent)
+  if enforcing then
     if caller.instance_id ~= found.agent.instance_id then return unidentified("session instance is not the bound instance") end
   elseif M.strict() then
     return unidentified("strict instance binding: this member is not enforced")
@@ -85,6 +86,7 @@ function M.resolve(caller)
     alias = found.agent.alias or found.alias,
     kind = found.agent.kind,
     session_name = found.agent.session_name,
+    instance_id = enforcing and found.agent.instance_id or nil,
     status_path = type(found.agent.telemetry) == "table" and found.agent.telemetry.status_path or nil,
   }
 end
