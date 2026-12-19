@@ -548,6 +548,12 @@ local function original_assignment(from, id)
   return original, recipient.id
 end
 
+-- Expose only identifiers from a verified operator-owned Inbox assignment.
+function M.task_recipient(id)
+  local _, recipient = original_assignment(owner(), message_id(id))
+  return recipient
+end
+
 local function handoff_receipt(message)
   local recipient = message.to[1]
   return remuda.json.encode({

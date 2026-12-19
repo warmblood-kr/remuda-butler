@@ -17,6 +17,11 @@ ISOLATED_DAEMON_PID=$!
 for _ in $(seq 70); do [[ -S "$REMUDA_RUNTIME_DIR/remuda/$S.sock" ]] && break; sleep 0.1; done
 isolated_env_check_daemon
 r cluster init --no-listen
+printf '#!/bin/sh\nsleep 150\n' >"$T/member.sh"
+fixture() { r -e "return (assert(loadfile([[$REPO/tests/fixtures/task_handoff.lua]])))('$1')"; }
+fixture boot >/dev/null
+fixture launch >/dev/null
+for _ in $(seq 80); do if fixture selected >/dev/null 2>&1; then break; fi; sleep 0.1; done
 task() { r butler task "$@"; }
 id=$(task create 'Windows setup' | awk '{print $1}')
 second=$(task create 'Windows setup' | awk '{print $1}')
@@ -24,6 +29,9 @@ second=$(task create 'Windows setup' | awk '{print $1}')
 task list | grep -F "$id  Windows setup"
 task show "$id" | grep -F "remuda:///tasks/$id/artifacts/"
 if task show '../bad'; then exit 1; fi
+msg=$(r butler send alice "private brief" | awk '/^queued / {print $2}')
+task link "$id" developer "$msg"
+if task link "$id" developer "$second"; then exit 1; fi
 first=$(printf 'v1' | task save "$id" notes.md -)
 [[ $(r vfs get "$first" --local) == v1 ]]
 if printf 'oops' | task save "$id" ../bad -; then exit 1; fi
@@ -36,6 +44,7 @@ latest=$(printf 'v2' | task save "$id" notes.md -)
 [[ "$first" != "$latest" && $(r vfs get "$first" --local) == v1 ]]
 task show "$id" | grep -F "$latest"
 task show "$second" | grep -F '[open]'
+r -e 'remuda._butler_reconcile = function() end; for _, s in ipairs(remuda.ls()) do pcall(remuda.close, s.name) end'
 r stop -f
 wait "$ISOLATED_DAEMON_PID" || true
 r daemon >"$T/restart.log" 2>&1 &
@@ -43,6 +52,7 @@ ISOLATED_DAEMON_PID=$!
 for _ in $(seq 70); do [[ -S "$REMUDA_RUNTIME_DIR/remuda/$S.sock" ]] && break; sleep 0.1; done
 isolated_env_check_daemon
 task show "$id" | grep -F "$first"
+task show "$id" | grep -F "assignment $msg"
 [[ $(task show "$id" | grep -c '  completed$') == 1 ]]
 fork=01ARZ3NDEKTSV4RRFFQ69G5FAW
 printf '{"id":"%s","parent":"root","state":"completed"}' "$fork" >"$T/fork"
