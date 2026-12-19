@@ -765,9 +765,12 @@ local function automatic_inline_cases()
   assert(schedule.save(env.path, {{
     name='inline-check', target=agent.alias, recipient_id=agent.id, spec='*/5 * * * *',
     text=body, enabled=true, once=true, last_fired=0, created_by='operator',
+    occurrence_id='workspace-' .. string.rep('a', 32),
   }}))
   remuda._butler_schedule_tick()
-  local schedule_id=assert(schedule.load(env.path))[1].last_message
+  local remaining, problem, _, receipts = schedule.load(env.path)
+  assert(not problem and #remaining == 0, 'a delivered one-shot must free its slot')
+  local schedule_id=assert(receipts[1]).last_message
   assert(schedule_id and mail.inline_offer_pending(agent.id,schedule_id))
   inline.tick()
   remuda._butler_schedule_tick()

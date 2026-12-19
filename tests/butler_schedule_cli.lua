@@ -200,12 +200,6 @@ local first = listing:match("^[^\n]*")
 ok("a line carries name, spec, target, state and last_fired",
   first:find("^self%-service  7 %* %* %* %*  %-> dev%-1  on  last %d%d%d%d%-%d%d%-%d%d %d%d:%d%d  hello$"))
 ok("a pending one-shot is marked in list", listing:find("once-pending", 1, true) ~= nil)
-local latest_once = schedule.load(path)
-local delivered_once = select(2, schedule.find(latest_once, "once-job"))
-delivered_once.once_fired = true
-delivered_once.enabled = false
-assert(schedule.save(path, latest_once))
-ok("a delivered one-shot is marked done in list", cli.cli(words("list")):find("once-done", 1, true) ~= nil)
 eq("one line per schedule", select(2, listing:gsub("\n", "\n")) + 1, 50)
 local long = schedule.load(path)
 long[1].text = ("a"):rep(200)
@@ -353,6 +347,27 @@ do
   local saved = writes
   eq("replaying the same creation lists one entry", #workspace(input).entries, 1)
   eq("retry does not rewrite the schedule", writes, saved)
+  local env = remuda._butler_schedule_env
+  local live_list = schedule.load(workspace_path)
+  local delivered = 0
+  local tick = setmetatable({
+    send = function() delivered = delivered + 1; return "sent", "test-mail" end,
+  }, { __index = env })
+  assert(schedule.fire(tick, live_list, live_list[1], math.floor(os.time() / 60) + 1))
+  eq("the fired schedule is gone from the workspace", #workspace({kind = "list"}).entries, 0)
+  eq("the fired schedule is gone from CLI", cli.cli(words("list")), "no schedules")
+  local _, problem, _, completed = schedule.load(workspace_path)
+  eq("completion receipts round trip through the store", problem, nil)
+  eq("the receipt keeps the original request", completed[1].text, input.text)
+  saved = writes
+  eq("retry after delivery does not recreate it", #workspace(input).entries, 0)
+  eq("retry after delivery does not try another send", delivered, 1)
+  eq("retry after delivery also avoids a write", writes, saved)
+  local new_input = {kind = "create", creation_id = string.rep("b", 32), name = input.name,
+    target = input.target, spec = input.spec, text = "New schedule", once = true}
+  eq("a new request can reuse the completed name", #workspace(new_input).entries, 1)
+  saved = writes
+  eq("the old retry leaves the reused name attached to the new request", workspace(input).entries[1].preview, "New schedule")
   input.text = "Different message"
   ok("changed payload does not match successful replay", not pcall(workspace, input))
   input.name, input.target = "wrong-recipient", "not-live"
