@@ -95,6 +95,9 @@ rev=$(task prepare "$id" developer "$repo" codex)
 approval() { task preview "$1" "$2" | sed -n 's/.*"approval":"\([^"]*\)".*/\1/p'; }
 token=$(approval "$id" developer)
 task preview "$id" developer | grep 'Check Windows'
+task seat "$id" writer opencode default lead reviewer "Update the changelog"
+if task resume "$id" developer "$token"; then exit 1; fi
+token=$(approval "$id" developer)
 task preview "$id" developer | grep '"reporting":"pending"'
 if task resume "$id" developer "$rev"; then exit 1; fi
 touch "$repo/dirty"

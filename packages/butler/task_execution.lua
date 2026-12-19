@@ -125,8 +125,7 @@ local function existing_member(row,c)
   end
 end
 
-local function approval(id,role,rev)
-  local team = teams.get(id)
+local function approval(id,role,rev,team)
   local row = roles.find(id,role)
   local note = assert(db():query([[SELECT id FROM task_notes WHERE task=? AND role=?
     ORDER BY rowid DESC LIMIT 1]], {id,role}))[1]
@@ -157,7 +156,7 @@ function M.preview(v)
   local agent = active(run) or existing_member(row,c)
   if not agent then tree.check(c) end
   return {role=v.ROLE, workspace=c, summary=summary, session=agent and agent.session_name,
-    revision=rev, approval=approval(v.ID,v.ROLE,rev), parent=parent, reporting=route, member=row and row.member or "", previous=run and run.id or ""}
+    revision=rev, approval=approval(v.ID,v.ROLE,rev,team), parent=parent, reporting=route, member=row and row.member or "", previous=run and run.id or ""}
 end
 
 function M.resume(v)
@@ -193,13 +192,14 @@ function M.executor(member)
 end
 
 function M.list(id)
+  local team = teams.get(id)
   local result = {}
   for _,row in ipairs(assert(db():query("SELECT role,config,rev FROM task_execution WHERE task=? ORDER BY role",{id}))) do
     local run = latest(id,row.role)
     local known, agent = pcall(active,run)
     local status = not known and "check session" or agent and "running" or "inactive"
     result[#result+1] = {role=row.role, workspace=json.decode(row.config), revision=row.rev,
-      approval=approval(id,row.role,row.rev),last=run and run.alias, status=status}
+      approval=approval(id,row.role,row.rev,team),last=run and run.alias, status=status}
   end
   return result
 end

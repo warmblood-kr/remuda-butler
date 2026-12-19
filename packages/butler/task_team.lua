@@ -9,14 +9,27 @@ local function db()
   return store
 end
 
-local function name(s)
-  assert(type(s)=="string" and #s <= 48 and s:match("^[%w_][%w_-]*$"), "Use a short name without spaces")
+local function name(s,limit)
+  assert(type(s)=="string" and #s <= (limit or 48) and s:match("^[%w_][%w_-]*$"), "Use a short name without spaces")
   return s
 end
 
 local function text(s)
   assert(type(s)=="string" and #s <= 4096 and s:match("%S") and not s:find("%z"), "Provide a short instruction")
   return s
+end
+
+local function edges(r,index)
+  local at, seen = r, {}
+  while at.report ~= "-" do
+    assert(not seen[at.role], "Reporting cycle")
+    seen[at.role] = true
+    at = assert(index[at.report], "Unknown reporting role")
+  end
+  assert(type(r.peers)=="string" and #r.peers<=800,"Invalid collaborators")
+  for peer in r.peers:gmatch("[^,]+") do
+    assert(peer=="-" or (peer~=r.role and index[peer]),"Unknown collaborator")
+  end
 end
 
 local function validate(team)
@@ -30,16 +43,7 @@ local function validate(team)
     index[r.role] = r
   end
   for _,r in ipairs(team.roles) do
-    local at, seen = r, {}
-    while at.report ~= "-" do
-      assert(not seen[at.role], "Reporting cycle")
-      seen[at.role] = true
-      at = assert(index[at.report], "Unknown reporting role")
-    end
-    assert(type(r.peers)=="string" and #r.peers<=800,"Invalid collaborators")
-    for peer in r.peers:gmatch("[^,]+") do
-      assert(peer=="-" or (peer~=r.role and index[peer]),"Unknown collaborator")
-    end
+    edges(r,index)
   end
   return team
 end
@@ -67,7 +71,7 @@ function M.seat(v)
 end
 
 local function uri(kind,key)
-  return "remuda:///.cluster/" .. kind .. "/" .. name(key) .. ".json"
+  return "remuda:///.cluster/" .. kind .. "/" .. name(key,75) .. ".json"
 end
 
 local function publish(kind,label,value)
@@ -100,6 +104,17 @@ function M.apply(v)
   local pattern = load_version("teams",v.PATTERN)
   local guide = load_version("projects",v.GUIDE)
   return save(v.ID,{roles=pattern.roles,pattern=v.PATTERN,guide=v.GUIDE,instructions=text(guide.instructions)})
+end
+
+function M.versions(kind)
+  local keys = {}
+  for _,row in ipairs(assert(remuda.vfs.list("remuda:///.cluster/" .. kind .. "/"))) do
+    local key = row.path:match("/([%w_-]+)%.json$")
+    if key and row["local"] and #row.conflicts == 0 then keys[#keys+1]=key end
+  end
+  table.sort(keys,function(a,b) return a:sub(-26)>b:sub(-26) end)
+  while #keys>20 do table.remove(keys) end
+  return json.array(keys)
 end
 
 function M.role(id,role)
