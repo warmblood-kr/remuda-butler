@@ -188,7 +188,8 @@ local function choose(candidates, opts, done)
       end
       if type(argv) == "table" and argv[1] == executable then argv[1] = found end
     end
-    local ok, name, instance_id = pcall(remuda.new, opts.name, argv, opts.cwd,
+    local open = opts.spawn or remuda.new
+    local ok, name, instance_id = pcall(open, opts.name, argv, opts.cwd,
       opts.env(id, spec), { remote_input_disabled = opts.remote_input_disabled == true })
     if not ok then
       attempt.reason, attempt.detail = "spawn_error", one_line(name)
@@ -235,7 +236,7 @@ local function choose(candidates, opts, done)
       and remuda._butler_agent_builders[id] ~= BUILTIN_AGENT_BUILDERS[id]
     local force_test_probe = type(remuda._butler_test_force_launch_probe) == "table"
       and remuda._butler_test_force_launch_probe[opts.name] == true
-    if opts.skip_probe or (test_builder and not force_test_probe) then
+    if not opts.recovering and (opts.skip_probe or (test_builder and not force_test_probe)) then
       attempt.reason, attempt.session = "ready", name
       callback(name, id)
       state = nil
@@ -245,15 +246,19 @@ local function choose(candidates, opts, done)
     -- live instance. Transport/binding publication is handled by native
     -- availability (a typed binding_missing), and the first task is already
     -- durable mail. Never wait for a composer, screen or startup modal.
-    if type(spec) == "table" and type(spec.native) == "table"
+    if not opts.composer_ready and type(spec) == "table" and type(spec.native) == "table"
         and spec.native.mode == "native" then
       state.native_pending = true
+      state.native_spec = spec.native
       if register_native then register_native() end
     end
   end
   register_native = function()
     if not state or not state.native_pending then return false end
     if not (state.instance_id and alive(state.name, state.instance_id)) then return false end
+    if opts.resume_ready and not opts.resume_ready(state.native_spec, state.name, state.instance_id) then
+      return false
+    end
     state.attempt.reason, state.attempt.session = "native_transport_pending", state.name
     local registered_name, registered_kind = state.name, state.id
     callback(registered_name, registered_kind)
@@ -276,6 +281,12 @@ local function choose(candidates, opts, done)
     end
     if register_native() then return end
     if not alive(state.name, state.instance_id) then fail_candidate("exited", "session exited before prompt became ready"); return end
+    if opts.resume_ready and state.native_pending then
+      if os.time() - state.started >= state.timeout then
+        fail_candidate("spawn_error", "provider did not verify the saved conversation")
+      end
+      return
+    end
     local captured, screen = pcall(remuda.capture, state.name)
     if not captured then
       state.last_capture_error = sanitize_row(screen)
@@ -310,6 +321,7 @@ local function choose(candidates, opts, done)
     for _, dialog in ipairs(dialogs) do
       if ready and dialog.title and choice_modal_present(dialog, screen) then ready = false end
     end
+    if ready and opts.composer_ready then ready = opts.composer_ready() end
     if ready then state.attempt.reason, state.attempt.session = "ready", state.name; callback(state.name, id); return end
     local known = false
     -- Detect + defer only, BEFORE any handler (trust included) can send a key.
