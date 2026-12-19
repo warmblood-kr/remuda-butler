@@ -18,6 +18,26 @@ Starting with the browser would tie routing to a transient alias. Establish the
 persistent path first. Team shutdown and removal of disposable worktrees require
 separate local ownership and preservation checks even after completion.
 
+## Start with a local folder
+
+In the local Browser choose **Drive → Tasks → New**. Use a short, shareable
+title. Choose **Start work here**, select a trusted folder, check the agent
+and replace the suggested request if necessary. Confirm once. The folder
+can be an ordinary directory. The assistant receives the request in its
+Butler Inbox. The title and artifact paths are shared on Drive.
+
+The equivalent operator command is
+
+    remuda butler task start ID /absolute/folder codex "Check yesterday’s notes"
+
+Repeating the same request while the assistant is live reuses its delivery.
+A different request cannot replace it. Check the actual reply before assuming
+the task succeeded. **Continue** uses the verified local session or starts
+the selected role with its approved context. It never replays the original
+request or transfers its mailbox. If startup was interrupted, choose
+**Check interrupted start**. This can clear an absent attempt only. Inspect
+a still-registered or running session before taking further action.
+
 ## Try it on a single node
 
 Start Butler with a configured Drive. For a new local cluster, use
@@ -59,3 +79,70 @@ argument for older messages. No mailbox is transferred to a replacement agent.
 Reserved paths are conventions. The existing trusted guidance loader remains
 unchanged. Linked members can have other duties. Completing work does not
 terminate sessions, remove folders or launch a replacement team.
+
+## Confirm a local role change
+
+Re-link a legacy role to its original assignment once to establish local
+authority. The operator can then use these commands with the current session
+instance from remuda ls --json. Quote the brief as one argument.
+
+    remuda butler task note ID developer "Last decision" "Next action"
+    remuda butler task offer ID developer bob INSTANCE REQUEST "Approved brief"
+
+Bob uses task mine and then task accept ID developer MESSAGE with the pending
+message ID. Until acceptance Alice remains assigned. The original operator
+can retry the identical request with the same REQUEST if the result was lost.
+Never substitute the Drive ID for the original message in legacy task-handoff.
+That command still sends mail alone. The local task context ID developer
+command shows the approved role summary to the operator and current assignee.
+Only share text that future occupants of the role should see.
+
+## Resume one role (local operator)
+
+    remuda butler task prepare ID developer /canonical/git/root codex
+    remuda butler task preview ID developer
+    remuda butler task resume ID developer APPROVAL
+
+Use isolate instead of prepare to create a dedicated detached Git worktree
+beside the repository. Choose an existing clean trusted repository with a commit.
+Review the approved note, path, commit and model before using the approval value from preview. Recheck if the assignment, note, team or workspace changes.
+An explicitly resumed worker gets the approved summary and its own new identity.
+The task role and its private mailbox are never cloned. A live matching run
+is reused. Check the actual session and its reply before assuming a result.
+An uncertain launch is fenced. Inspect the generated alias before intervening.
+
+Complete verifies copies of the current artifacts under
+`tasks/ID/.task/reviews/EVENT/` before committing the transition. The local
+limit is 128 files, 8 MiB in total and a 64 KiB inventory. A failed review
+can leave unreferenced copies. Completion confirms local readback only.
+It does not guarantee peer replication. Browser lists the latest reviewed
+copies alongside the working files. Reopen and complete older inventory-only
+reviews before retiring work with artifacts.
+Use task retire ID ROLE REVISION
+to request a normal idle-only close. Once stopped, repeat to archive a dedicated
+clean worktree by moving it. Existing folders stay in place. Verify preservation
+independently before any deletion. Large inventories over 8 MiB of file contents,
+untracked work, ignored files and changed artifacts require manual review.
+After reopening, use task browse ID to see the current revision, then task
+restore ID ROLE REVISION. No operation removes a repository or resets a branch.
+
+## Reuse a team for another product
+
+    remuda butler task seat ID lead codex default - - "Coordinate the release"
+    remuda butler task seat ID reviewer claude default lead - "Review the patch"
+    remuda butler task pattern ID release
+    remuda butler task guide ID desktop "Verify the desktop installer"
+    remuda butler task apply ID PATTERN_KEY GUIDE_KEY
+
+The two publish commands write shared Drive documents under .cluster/teams/
+and .cluster/projects/. Do not publish secrets. Apply snapshots those versions
+into the local task and starts nothing. Seat edits one role. Add leaders before
+reports. Use comma-separated existing role names for collaborators. Mutual
+collaboration is valid. A reporting cycle is refused.
+
+Prepare a workspace for each role you intend to start. Its team agent and model
+take precedence. Preview shows the approved brief. Resume only the selected role.
+If its reporting role has no running execution, the preview marks reporting
+pending and the root Butler supervises the new session. Reassigning that route
+later is manual. The approval covers the team, current assignment, note and
+workspace, and is checked again at launch.
