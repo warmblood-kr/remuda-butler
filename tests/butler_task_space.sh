@@ -125,6 +125,22 @@ latest=$(printf 'v2' | task save "$id" notes.md -)
 [[ "$first" != "$latest" && $(r vfs get "$first" --local) == changed ]]
 task show "$id" | grep -F "$latest"
 task show "$second" | grep -F '[open]'
+# All four use the fixture builder. Never launch an installed agent.
+git clone -q --local "$repo" "$T/team-source"
+team=$(task create 'Resume review alone' | awk '{print $1}')
+for role in lead dev review docs; do
+  boss=lead
+  if [[ $role == lead ]]; then boss=-; fi
+  task seat "$team" "$role" codex default "$boss" - "Check $role"
+done
+for role in lead dev review docs; do
+  task isolate "$team" "$role" "$T/team-source" codex >"$T/$role.rev"
+  task resume "$team" "$role" "$(approval "$team" "$role")"
+done
+[[ $(task browse "$team" | grep -o '"status":"running"' | wc -l) -eq 4 ]]
+printf reviewed | task save "$team" review.md -
+task complete "$team"
+if task retire "$team" lead "$(cat "$T/lead.rev")"; then exit 1; fi
 r -e 'remuda._butler_reconcile = function() end; for _, s in ipairs(remuda.ls()) do pcall(remuda.close, s.name) end'
 r stop -f
 wait "$ISOLATED_DAEMON_PID" || true
@@ -152,6 +168,17 @@ task show "$id" | grep -F "assignment $msg"
 task browse "$id" | grep -F "delivery $pending"
 task recall "$id" "$msg" | grep -F "private brief"
 if task recall "$second" "$msg"; then exit 1; fi
+for role in lead dev review docs; do
+  task retire "$team" "$role" "$(cat "$T/$role.rev")"
+done
+task reopen "$team"
+restore=$(r -e "local rows=remuda.butler.task_execution.list('$team')
+  for _,item in ipairs(rows) do if item.role=='review' then return item.revision end end")
+task restore "$team" review "$restore"
+task resume "$team" review "$(approval "$team" review)"
+task preview "$team" review | grep '"reporting":"pending"'
+[[ $(task browse "$team" | grep -o '"status":"running"' | wc -l) -eq 1 ]]
+task browse "$team" | grep 'review.md' | grep -F '"warnings":[]'
 [[ $(task show "$id" | grep -c '  completed$') == 1 ]]
 fork=01ARZ3NDEKTSV4RRFFQ69G5FAW
 printf '{"id":"%s","parent":"root","state":"completed"}' "$fork" >"$T/fork"

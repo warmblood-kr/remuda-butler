@@ -124,7 +124,8 @@ jobs:
 
   sqlite-contract:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    # Includes the pinned Core build, full task relaunch and relay migration.
+    timeout-minutes: 5
     env:
       REMUDA_SQL_CORE_REF: 0f0e5898361abbb2112ae2390a3596c069e49403
       REMUDA_REQUIRE_CONVERSATION: "1"
