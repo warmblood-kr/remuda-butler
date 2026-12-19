@@ -37,6 +37,11 @@ task link "$id" developer "$msg"
 member_task() {
   r -e "local a=remuda._butler_bus.agents.$1; local m=remuda.butler.task_space; return m.cli(remuda.cli.parse(m.spec,{$2}),{tag='member',id=a.id})"
 }
+instance=$(fixture selected)
+handoff() { r butler task-handoff "$1" bob --instance "$instance" --request-id old-1 --json "Read notes"; }
+if handoff "$id"; then exit 1; fi
+receipt=$(handoff "$msg")
+[[ "$receipt" == "$(handoff "$msg")" && "$receipt" == *committed* ]]
 member_task alice "'mine'" | grep -F "$msg"
 member_task alice "'recall','$id','$msg'" | grep -F 'private brief'
 if member_task bob "'recall','$id','$msg'" >"$T/denied" 2>&1; then exit 1; fi
@@ -51,9 +56,12 @@ task complete "$id"
 if printf 'oops' | task save "$id" notes.md -; then exit 1; fi
 task show "$id" | grep -F '[completed]'
 task browse "$id" | grep -F "completed"
+printf 'changed' > "$T/change"
+r vfs put "$T/change" "$first" || [[ $? == 75 ]]
+[[ $(r vfs get "$first" --local) == changed ]]
 task reopen "$id"
 latest=$(printf 'v2' | task save "$id" notes.md -)
-[[ "$first" != "$latest" && $(r vfs get "$first" --local) == v1 ]]
+[[ "$first" != "$latest" && $(r vfs get "$first" --local) == changed ]]
 task show "$id" | grep -F "$latest"
 task show "$second" | grep -F '[open]'
 r -e 'remuda._butler_reconcile = function() end; for _, s in ipairs(remuda.ls()) do pcall(remuda.close, s.name) end'
