@@ -339,20 +339,30 @@ function outbox.reply(sender, message_id, text)
   return {id=stage(sender, recipient, wire, references, node), peer_reply=true}
 end
 
-function outbox.status(message_id, sender_id)
+local function sent_record(message_id, sender_id)
   local store, db = outbox_store()
-  local saved, err = store.peer_outbox_outcome(db, message_id, sender_id and config.mail.storage_key(sender_id))
+  local sender = sender_id and config.mail.storage_key(sender_id)
+  local saved, err = store.peer_outbox_outcome(db, message_id, sender)
   if err then error("cannot read peer outbox status: " .. tostring(err), 0) end
   if not saved then error("message is not in your peer outbox", 0) end
+  return saved, sender, store, db
+end
+
+function outbox.status(message_id, sender_id)
+  local saved = sent_record(message_id, sender_id)
   if saved.rejection then return "rejected", saved.rejection end
   return saved.recipient_id and "accepted" or "queued"
 end
 
 function outbox.report(message_id, sender_id)
-  local state, reason = outbox.status(message_id, sender_id)
-  if state == "accepted" then return "accepted " .. message_id .. " by the recipient inbox" end
-  if state == "rejected" then return "rejected " .. message_id .. ": " .. reason end
-  return "queued " .. message_id .. "; recipient storage is unconfirmed"
+  local saved, sender, store, db = sent_record(message_id, sender_id)
+  if saved.rejection then return "rejected " .. message_id .. ": " .. saved.rejection end
+  if not saved.recipient_id then return "queued " .. message_id .. "; recipient storage is unconfirmed" end
+  local accepted = "accepted " .. message_id .. " by the recipient inbox"
+  if store.peer_has_read_receipt(db, sender, message_id, "cluster:" .. saved.node, saved.recipient_id) then
+    accepted = accepted .. "; recipient read receipt recorded"
+  end
+  return remuda._butler_cluster_mail.delivery_status(saved.node, message_id, sender_id, saved.recipient_id, accepted)
 end
 
 local function retry(store, db, job, now)

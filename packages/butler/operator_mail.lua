@@ -626,7 +626,7 @@ function M.cli_inbox(id)
 end
 
 function M.cli_mail_status(id)
-  return remuda._butler_peer_outbox.report(id, owner().id)
+  return config.mail.report_delivery(id, owner().id)
 end
 
 function M.cli_reply(id, text, author_only)

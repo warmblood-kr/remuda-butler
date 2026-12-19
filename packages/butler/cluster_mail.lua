@@ -97,10 +97,45 @@ function M.send(from, node, to, text)
   return reply
 end
 
+-- Inbox acceptance is already durable at the sender. An unavailable or
+-- older peer only limits the evidence we can add to that acceptance.
+function M.delivery_status(node, id, sender_id, recipient_id, accepted)
+  local fallback = accepted .. '; current input and read status unavailable'
+  local started, job = pcall(start, node,
+    {delivery_status=1, id=id, sender_id=sender_id, recipient_id=recipient_id})
+  if not started then return fallback end
+  local response = remuda.pending({timeout=20})
+  local function poll()
+    local answer, why = remuda.cluster._butler_mail_poll(job)
+    if not answer and not why then return remuda.after(0.1, poll) end
+    local decoded, state = pcall(remuda.json.decode, answer)
+    local status = decoded and type(state) == 'table' and state.id == id
+      and mail.format_delivery_status(state) or nil
+    return response:resolve(0, (status and (accepted .. '\n' .. status) or fallback) .. '\n', '')
+  end
+  remuda.after(0.1, poll)
+  return response
+end
+
+local function received_status(source, request)
+  if not identifier(request.id) or not identifier(request.sender_id)
+      or not identifier(request.recipient_id) then return end
+  local delivered, err = mail.peer_delivery(source, request.id)
+  if err then error(err, 0) end
+  if not delivered or delivered.recipient_id ~= request.recipient_id then return end
+  local state = mail.inline_delivery_status(request.recipient_id, request.id, 'cluster:' .. source, request.sender_id)
+  if not state then return end
+  state.id = request.id
+  return state
+end
+
 function M.receive(source, serialized)
   local e = remuda.json.decode(serialized)
   if type(source) ~= "string" or not source:match("^SHA256:[A-Za-z0-9+/=_-]+$") or type(e) ~= "table" then
     error("invalid Butler cluster mail envelope", 0)
+  end
+  if e.delivery_status == 1 then
+    return remuda.json.encode(received_status(source, e) or remuda.json.object({}))
   end
   if e.resolve == 1 and label(e.to) and e.text == nil then
     return remuda.json.encode(remuda._butler_peer_outbox.resolve(e.to))

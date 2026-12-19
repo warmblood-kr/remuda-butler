@@ -1,8 +1,17 @@
--- A committed message has one automatic offer to its selected
--- session. Registered harnesses can also pull unclaimed inbox messages.
+-- A committed message has an automatic offer for its selected session.
+-- Only a certified pre-write refusal may reopen it for that same instance.
 local config = assert(remuda._butler_inline_mail_config)
 local principal, mail = config.principal, config.mail
 local BODY_BYTES = 2 * 1024
+local RETRY_DELAYS = {2, 8, 30}
+local TRANSIENT_REFUSALS = {
+  binding_starting = true,
+  host_prepare_refused = true,
+  host_refused = true, -- The host rejected admission before starting the PTY write.
+  human_attached = true,
+  input_observer_busy = true,
+}
+local function now() return (config.now or os.time)() end
 local M = {}
 local pending = {}
 local recovery, recovery_cursor = nil, 0
@@ -139,23 +148,40 @@ local function owns_reservation(recipient, id)
   return not ok or reserved ~= false
 end
 
+local function current(agent, job)
+  return agent and config.bus.agents[agent.alias] == agent
+    and agent.id == job.recipient and agent.instance_id == job.instance_id
+    and principal.enforcing(agent) and principal.live(agent)
+end
+
+local function finish_refusal(agent, job, attempt, reason)
+  local delay = RETRY_DELAYS[job.retry_count + 1]
+  if delay and TRANSIENT_REFUSALS[reason] and current(agent, job) then
+    local staged = mail.defer_inline_offer(job, attempt, now() + delay)
+    if staged == 1 then return 'retry_scheduled', reason end
+    if staged == 0 then return nil, 'already_read_or_missing' end
+    return 'uncertain', 'retry_persist_failed'
+  end
+  if mail.release_inline(job.recipient, attempt) ~= 1 then return 'uncertain', reason end
+  return nil, reason or 'not_written'
+end
+
 local function finish_offer(agent, job, attempt, digest, mode, outcome, detail)
-  local recipient, alias, instance = job.recipient, agent.alias, job.instance_id
+  local recipient, instance = job.recipient, job.instance_id
   if outcome == 'definitely_not_written' then
-    return mail.release_inline(recipient, attempt) ~= 1 and 'uncertain' or nil, detail or 'not_written'
+    return finish_refusal(agent, job, attempt, detail)
   end
   if outcome == 'submitted' or outcome == 'queued' then
-    if mail.complete_inline_unread(recipient, attempt) == 1 then return outcome end
+    if mail.complete_inline_unread(recipient, attempt, outcome) == 1 then return outcome end
     return 'uncertain'
   end
-  if outcome == 'presented' and config.bus.agents[alias] == agent
-      and agent.instance_id == instance and principal.live(agent) then
+  if outcome == 'presented' and current(agent, job) then
     if mode == 'preview' then
-      if mail.complete_inline_unread(recipient, attempt) == 1 then return 'presented' end
+      if mail.complete_inline_unread(recipient, attempt, 'preview') == 1 then return 'presented' end
     elseif mode == 'full' and digest ~= '' then
       local record = mail.inline_attempt(recipient, attempt)
       if record and record.instance_id == instance and record.digest == digest
-          and mail.confirm_inline(recipient, attempt, record) then return 'presented' end
+          and mail.confirm_inline(recipient, attempt, record, 'presented') then return 'presented' end
     end
   end
   return 'uncertain', detail
@@ -214,11 +240,6 @@ function M.present(agent, job)
   return finish(outcome, detail)
 end
 
-local function current(agent, job)
-  return agent and agent.id == job.recipient and agent.instance_id == job.instance_id
-    and principal.enforcing(agent) and principal.live(agent)
-end
-
 local function run_offer(job)
   local identity = config.bus.identity_ids[job.recipient]
   local agent = identity and config.bus.agents[identity.alias]
@@ -238,7 +259,7 @@ end
 function M.tick()
   -- Keep the next offer durable while this mailbox's previous input settles.
   -- Other mailboxes remain eligible in the same scan.
-  local ok, jobs, err = pcall(mail.inline_offers, 1, pending)
+  local ok, jobs, err = pcall(mail.inline_offers, 1, pending, now())
   if not ok or not jobs then
     config.trace('inline_offer_list_error', tostring(ok and err or jobs))
     return
@@ -275,7 +296,7 @@ local function poll_recovery()
   local status = ticket:poll()
   if status == 'awaiting' then return end
   if status == 'submitted' then
-    if mail.complete_inline_unread(row.recipient, row.attempt_id) == nil then return end
+    if mail.complete_inline_unread(row.recipient, row.attempt_id, 'submitted') == nil then return end
   elseif status == 'definitely_not_written' then
     if mail.release_inline(row.recipient, row.attempt_id) == nil then return end
   end
