@@ -686,45 +686,51 @@ local function cancel_start_fallback()
   host._butler_start_fallback = nil
 end
 
+-- The same active work must settle before either form of code replacement.
+local function reload_readiness(state)
+  if state.compaction_fleet_active then return "compaction is active" end
+  for _, member in pairs(state.compaction_members or {}) do
+    if member.compaction_in_progress or member.dialog_operation or member.restore_pending_attempt_active then
+      return "compaction or model restoration is active"
+    end
+  end
+  if dialogs and dialogs.source_refresh_busy and dialogs.source_refresh_busy() then return "input recovery is active" end
+  if next(state.active_choosers or {}) then return "a launch chooser is active" end
+  local controls = host.butler and host.butler.startup_controls
+  if controls and type(controls.active_count) == "function" and controls.active_count() > 0 then
+    return "a Codex startup control is active"
+  end
+  if host._butler_launching or host._butler_start_pending then return "Butler is starting" end
+  local bus = host._butler_bus or {}
+  -- A reload replaces the Lua image. Do not drop a native publication
+  -- watcher or an in-flight native dispatch mid-delivery; the message is
+  -- already durable mail, so waiting one refresh costs nothing.
+  if next(bus.notice_native_watchers or {}) then
+    return "native publication is waiting"
+  end
+  if next(bus.notice_native_dispatching or {}) then
+    return "native delivery is in flight"
+  end
+  if next(bus.pending_tasks or {}) then return "mail delivery is pending" end
+  for _, dialog in pairs(bus.dialog_states or {}) do
+    if dialog.blocked or dialog.id or dialog.reporting then return "a managed dialog is active" end
+  end
+  local matrix = host.butler and host.butler.matrix
+  if matrix and matrix.relay and matrix.relay.instance then return "Matrix relay is active" end
+  local approval = host.butler and host.butler.approval
+  if approval and type(approval.source_refresh_busy) == "function" and approval.source_refresh_busy() then
+    return "an approval is pending"
+  end
+end
+
 return {
   api = "remuda-module-v1",
   state_version = 1,
   initialize = function() return { compaction_enabled = false, active_choosers = {}, next_chooser_id = 0 } end,
+  daemon_reload_ready = reload_readiness,
   source_refresh_ready = function(state)
     if host._module_resume_supported ~= true then return "core lacks lifecycle resume; upgrade Remuda before source refresh" end
-    if state.compaction_fleet_active then return "compaction is active" end
-    for _, member in pairs(state.compaction_members or {}) do
-      if member.compaction_in_progress or member.dialog_operation or member.restore_pending_attempt_active then
-        return "compaction or model restoration is active"
-      end
-    end
-    if dialogs and dialogs.source_refresh_busy and dialogs.source_refresh_busy() then return "input recovery is active" end
-    if next(state.active_choosers or {}) then return "a launch chooser is active" end
-    local controls = host.butler and host.butler.startup_controls
-    if controls and type(controls.active_count) == "function" and controls.active_count() > 0 then
-      return "a Codex startup control is active"
-    end
-    if host._butler_launching or host._butler_start_pending then return "Butler is starting" end
-    local bus = host._butler_bus or {}
-    -- A reload replaces the Lua image. Do not drop a native publication
-    -- watcher or an in-flight native dispatch mid-delivery; the message is
-    -- already durable mail, so waiting one refresh costs nothing.
-    if next(bus.notice_native_watchers or {}) then
-      return "native publication is waiting"
-    end
-    if next(bus.notice_native_dispatching or {}) then
-      return "native delivery is in flight"
-    end
-    if next(bus.pending_tasks or {}) then return "mail delivery is pending" end
-    for _, dialog in pairs(bus.dialog_states or {}) do
-      if dialog.blocked or dialog.id or dialog.reporting then return "a managed dialog is active" end
-    end
-    local matrix = host.butler and host.butler.matrix
-    if matrix and matrix.relay and matrix.relay.instance then return "Matrix relay is active" end
-    local approval = host.butler and host.butler.approval
-    if approval and type(approval.source_refresh_busy) == "function" and approval.source_refresh_busy() then
-      return "an approval is pending"
-    end
+    return reload_readiness(state)
   end,
   -- Registers the CLI verbs only; `start` boots. Cores without the hook ignore this field.
   commands = function(state)
