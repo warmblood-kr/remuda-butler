@@ -69,6 +69,14 @@ if member_task alice "'context','$id','developer'"; then exit 1; fi
 repo="$T/work"
 git init -q "$repo"
 git -C "$repo" -c user.email=test@example.org -c user.name=Test commit --allow-empty -qm init
+own=$(task isolate "$second" reviewer "$repo" codex)
+task complete "$second"
+archived=$(task retire "$second" reviewer "$own")
+[[ -d "$archived" && -d "$repo" ]]
+task reopen "$second"
+restore_rev=$(task browse "$second" | sed -n 's/.*"revision":"\([^"]*\)".*/\1/p')
+task restore "$second" reviewer "$restore_rev"
+[[ ! -e "$archived" && -d "${archived%.archived}" ]]
 rev=$(task prepare "$id" developer "$repo" codex)
 task preview "$id" developer | grep 'Check Windows'
 touch "$repo/dirty"
@@ -89,6 +97,7 @@ printf 'changed' > "$T/change"
 r vfs put "$T/change" "$first" || [[ $? == 75 ]]
 [[ $(r vfs get "$first" --local) == changed ]]
 task browse "$id" | grep "Changed since review"
+if task retire "$id" developer "$rev"; then exit 1; fi
 task reopen "$id"
 latest=$(printf 'v2' | task save "$id" notes.md -)
 [[ "$first" != "$latest" && $(r vfs get "$first" --local) == changed ]]

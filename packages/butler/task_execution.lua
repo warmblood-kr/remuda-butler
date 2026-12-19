@@ -64,16 +64,32 @@ local function active(run)
   return agent
 end
 
+local function save(v,c)
+  local rev = remuda._butler_new_ulid()
+  assert(db():exec("INSERT OR REPLACE INTO task_execution VALUES(?,?,?,?)",
+    {v.ID,v.ROLE,rev,json.encode(c)}))
+  return rev
+end
+
 function M.prepare(v)
   assert(v.ROLE:match("^[%w_-]+$") and #v.ROLE <= 48, "Expected a role slug")
   assert(({codex=true,claude=true,opencode=true})[v.KIND], "Choose codex, claude or opencode")
   assert(not active(latest(v.ID,v.ROLE)), "This role already has a live execution")
   local c = inspect(v.DIR)
   c.kind, c.model = v.KIND, v.MODEL or "default"
-  local rev = remuda._butler_new_ulid()
-  assert(db():exec("INSERT OR REPLACE INTO task_execution VALUES(?,?,?,?)",
-    {v.ID,v.ROLE,rev,json.encode(c)}))
-  return rev
+  return save(v,c)
+end
+
+function M.isolate(v)
+  local origin = inspect(v.DIR)
+  local dir = origin.dir .. ".remuda-" .. remuda._butler_new_ulid()
+  assert(not active(latest(v.ID,v.ROLE)), "Execution already active")
+  git(origin.dir,"worktree","add","--detach",dir,origin.head)
+  v.DIR = dir
+  M.prepare(v)
+  local c = config(v.ID,v.ROLE)
+  c.owned, c.origin = true, origin.dir
+  return save(v,c)
 end
 
 local function check_workspace(c)
@@ -82,8 +98,50 @@ local function check_workspace(c)
     "Workspace changed since preview. Review and prepare again.")
 end
 
+local function exclusive(c, run)
+  for _,agent in pairs(remuda._butler_bus.agents) do
+    if not run or agent.id ~= run.member then
+      local dir = agent.cwd or ""
+      assert(dir ~= c.dir and dir:sub(1,#c.dir+1) ~= c.dir .. "/", "Shared workspace")
+    end
+  end
+  assert(git(c.dir,"status","--porcelain","--ignored") == "", "Preserve ignored files first")
+end
+
+function M.retire(v)
+  local c, rev = config(v.ID,v.ROLE)
+  assert(rev == v.REVISION, "Review the workspace before retiring it")
+  if c.archived then return c.dir end
+  local run = latest(v.ID,v.ROLE)
+  local agent = active(run)
+  check_workspace(c)
+  exclusive(c,run)
+  if agent then
+    assert(run.rev == rev and agent.cwd == c.dir, "Unexpected session workspace")
+    assert(not next(agent.children or {}), "Close descendants first")
+    return remuda._butler_close_member(run.alias,"butler",false,true)
+  end
+  if not c.owned then return "Kept existing workspace: " .. c.dir end
+  local archived = c.dir .. ".archived"
+  git(c.origin,"worktree","move",c.dir,archived)
+  c.dir, c.archived = archived, true
+  save(v,c)
+  return archived
+end
+
+function M.restore(v)
+  local c, rev = config(v.ID,v.ROLE)
+  assert(c.owned and c.archived and rev == v.REVISION, "Select the archived worktree")
+  check_workspace(c)
+  local dir = assert(c.dir:match("^(.*)%.archived$"))
+  git(c.origin,"worktree","move",c.dir,dir)
+  c.dir, c.archived = dir, nil
+  return save(v,c)
+end
+
 function M.preview(v)
   local c, rev = config(v.ID,v.ROLE)
+  assert(not c.archived, "Restore the archived worktree before resuming")
   local row = roles.find(v.ID,v.ROLE)
   assert(not row or row.pending == "", "Resolve the pending handoff first")
   local summary = row and roles.context(v,{tag="operator"}) or ""

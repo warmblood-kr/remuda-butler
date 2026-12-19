@@ -180,7 +180,21 @@ local function open_role(fn)
   end
 end
 
+local function retire(v)
+  local path = existing(v.ID)
+  local head, _, reviewed = history.load(path)
+  check(head.state == "completed" and reviewed, "Complete the task first")
+  check(#history.compare(path, reviewed) == 0, "Resolve changes since review first")
+  for _,file in ipairs(reviewed) do
+    check(remuda.vfs.read("remuda:///" .. file.path), "Cannot read reviewed artifact")
+  end
+  return execution.retire(v)
+end
+
 local actions = {
+  retire = retire,
+  isolate = open_role(execution.isolate),
+  restore = open_role(execution.restore),
   prepare = open_role(execution.prepare),
   preview = open_role(function(v) return remuda.json.encode(execution.preview(v)) end),
   resume = open_role(execution.resume),
@@ -213,6 +227,9 @@ local function spec(about, ...)
 end
 
 M.spec = {name = "remuda butler task", verbs = {
+  isolate = spec("Create a dedicated detached worktree", "ID","ROLE","DIR","KIND","MODEL?"),
+  retire = spec("Close a checked execution or archive its inactive dedicated worktree", "ID","ROLE","REVISION"),
+  restore = spec("Move an archived worktree back", "ID","ROLE","REVISION"),
   prepare = spec("Inspect a clean local Git worktree", "ID","ROLE","DIR","KIND","MODEL?"),
   preview = spec("Check a role before launch", "ID","ROLE"),
   resume = spec("Resume a previewed role", "ID","ROLE","REVISION"),
@@ -251,7 +268,7 @@ function M.cli(report, principal, stdin)
   if principal.tag ~= "operator" and principal.tag ~= "member" then
     return remuda.fail("Unknown Butler caller", 1)
   end
-  local operator = {prepare=true, preview=true, resume=true, note = true, offer = true, link = true, complete = true, reopen = true}
+  local operator = {isolate=true, retire=true, restore=true, prepare=true, preview=true, resume=true, note = true, offer = true, link = true, complete = true, reopen = true}
   if operator[report.verb] and principal.tag ~= "operator" then
     return remuda.fail("This task action requires the local operator", 1)
   end
