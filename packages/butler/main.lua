@@ -1440,6 +1440,41 @@ if bus.agents.butler and bus.agents.butler.adopted then
   -- launch_butler then adopts the live root instead of replacing it.
   remuda._butler_selected_agent, remuda._butler_name = bus.agents.butler.kind, "butler"
 end
+-- The native operator binding owns admission and the requested exact
+-- process. Butler owns provider history and the durable member roster.
+function remuda._butler_agent_recovery(action, target)
+  if type(target) ~= "table" or type(target.name) ~= "string" or target.name == "butler"
+      or type(target.id) ~= "string" or type(target.instance_id) ~= "string" then
+    error("agent recovery requires an exact managed member session", 0)
+  end
+  if action == "stop" then
+    local agent = bus.agents[target.name]
+    if not agent or agent.instance_id ~= target.instance_id or not caller_principal.bound(agent) then
+      error("agent execution has changed", 0)
+    end
+    local conversation = remuda._butler_session_recovery.capture_conversation(agent.kind, target, agent)
+    if not conversation then error("the agent has no verifiable owned provider conversation", 0) end
+    local saved, why = roster.save()
+    if not saved then error("could not preserve the agent roster: " .. tostring(why), 0) end
+    if not remuda._agent_recovery_stop(target.name, target.id, target.instance_id, agent.kind, conversation) then
+      error("the exact execution could not be stopped", 0)
+    end
+    return "stopping"
+  end
+  if action ~= "resume" then error("unknown agent recovery action", 0) end
+  local parked = bus.parked_agents and bus.parked_agents[target.name]
+  if not parked or parked.recovery.instance_id ~= target.instance_id
+      or parked.recovery.id ~= target.id then error("the matching stopped member is unavailable", 0) end
+  local provider, conversation = remuda._agent_recovery_saved(target)
+  local row = parked.roster
+  if not conversation or provider ~= row.kind or type(row.cwd) ~= "string" then
+    error("the stopped member has no verified launch plan", 0)
+  end
+  local profile = (row.sandbox or row.writable) and { sandbox = row.sandbox, writable = row.writable } or nil
+  return launch_agent(provider, target.name, row.cwd, row.model, row.parent, nil,
+    row.id, nil, profile, { recovery = { parked = parked, target = target, conversation = conversation } })
+end
+
 function remuda._butler_roster_save()
   local ok, saved, why = pcall(roster.save)
   if not (ok and saved) and _butler_session_trace then

@@ -38,6 +38,46 @@ function M.snapshot()
   return by_name
 end
 
+-- Resolve only a provider ID from the manifest the owning host launched.
+-- The Core helper never returns endpoints, authentication or transcript data.
+function M.native_conversation(kind, target, path, nonce)
+  if type(path) ~= "string" or (kind ~= "claude" and type(nonce) ~= "string") then return nil end
+  local validators = remuda.butler or {}
+  local valid = kind == "codex" and validators.native_codex and validators.native_codex.valid_thread
+    or kind == "opencode" and validators.native_opencode and validators.native_opencode.valid_conversation
+    or kind == "claude" and validators.status_hook and validators.status_hook.conversation_id
+  if not valid then return nil end
+  local done, result = pcall(remuda.process.run, {
+    argv = { "remuda", "_agent_recovery_locator" },
+    stdin = remuda.json.encode({ provider = kind, binding = path, nonce = nonce, session = target.id }),
+    timeout = 3,
+  })
+  if not done or type(result) ~= "table" or result.timed_out or result.code ~= 0 then return nil end
+  local decoded, response = pcall(remuda.json.decode, result.stdout)
+  if decoded and type(response) == "table" and valid(response.conversation) then
+    return response.conversation
+  end
+end
+
+local function owned_conversation(kind, target)
+  local owned, path, nonce = pcall(remuda._agent_recovery_owned_binding, target, kind)
+  if owned then return M.native_conversation(kind, target, path, nonce) end
+end
+
+local capture = {
+  codex = owned_conversation,
+  opencode = owned_conversation,
+  claude = function(kind, target, agent)
+    local status = agent and agent.telemetry and agent.telemetry.status_path
+    if type(status) == "string" then return M.native_conversation(kind, target, status .. ".conversation") end
+  end,
+}
+
+function M.capture_conversation(kind, target, agent)
+  local get = capture[kind]
+  if get then return get(kind, target, agent) end
+end
+
 -- Every registry row for this name. After a crash the same name can appear
 -- twice; a duplicate is not a target, it is a stop: the operator must resolve
 -- which row they mean first.
