@@ -90,7 +90,6 @@ local function build(env, request, list, creator, recipient_id)
     entry.occurrence_id = (type(remuda._butler_new_ulid) == "function" and remuda._butler_new_ulid())
       or (tostring(os.time()) .. "-" .. tostring(math.random(100000, 999999)))
   end
-  if recipient_id then entry.recipient_id = recipient_id end
   local candidate = {}
   for i, existing in ipairs(list) do candidate[i] = existing end
   local ok, err = schedule.add(candidate, entry)
@@ -99,6 +98,11 @@ local function build(env, request, list, creator, recipient_id)
   if not resolved or alias ~= request.target then
     return nil, "no live session named " .. request.target .. "; the target must be a session alias"
   end
+  local id = env.resolve_id(alias)
+  if type(id) ~= "string" or id == "" or (recipient_id and recipient_id ~= id) then
+    return nil, "the target session changed or has no known identity; nothing was added"
+  end
+  entry.recipient_id = id
   return entry
 end
 
@@ -184,7 +188,7 @@ local function add(request, env, principal)
     return message .. ". " .. warning
   end
   return confirm("Type yes to add schedule " .. entry.name .. ".", warning, function()
-    return persist_add(env, request, "operator")
+    return persist_add(env, request, "operator", entry.recipient_id)
   end)
 end
 

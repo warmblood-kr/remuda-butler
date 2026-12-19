@@ -16,6 +16,7 @@ local path = os.tmpname()
 os.remove(path)
 local traces, prompts, writes = {}, {}, 0
 local live = { butler = true, ["dev-1"] = true }
+local identities = { butler = "01HROOT", ["dev-1"] = "01HALICE" }
 local matrix = {}
 remuda = {
   json = dofile("tests/support/literal_json.lua"),
@@ -50,6 +51,7 @@ remuda = {
   end,
   _butler_schedule_env = {
     path = path,
+    resolve_id = function(alias) return identities[alias] end,
     trace = function(event, detail) traces[#traces + 1] = event .. " " .. tostring(detail) end,
     resolve = function(target)
       if not live[target] then error("unknown member: " .. target, 0) end
@@ -110,12 +112,23 @@ eq("stored spec", entry.spec, "7 * * * *")
 eq("target defaults to butler", entry.target, "butler")
 eq("stored text", entry.text, "North Star check")
 eq("created by the operator", entry.created_by, "operator")
-eq("operator schedule keeps alias target semantics", entry.recipient_id, nil)
+eq("operator schedule pins the selected identity", entry.recipient_id, "01HROOT")
 eq("enabled", entry.enabled, true)
 ok("created_at is set", entry.created_at:find("^%d%d%d%d%-%d%d%-%d%dT"))
 ok("a new schedule starts at the current minute, not at an old slot",
   math.abs(entry.last_fired - os.time() / 60) <= 1)
 ok("the add is traced", traces[#traces]:find("^schedule_added north%-star 7 %* %* %* %* %-> butler"))
+
+-- An operator confirmation still applies to the identity shown before the prompt.
+do
+  prompts = {}
+  local reply = cli.cli(words("add", "reused-target", "7 * * * *", "hello", "--to", "dev-1"))
+  identities["dev-1"] = "01HNEWID"
+  prompts[1].callback("yes")
+  eq("an alias reused during confirmation is refused", reply.result.code, 1)
+  eq("the replacement gets no schedule", schedule.find(stored(), "reused-target"), nil)
+  identities["dev-1"] = alice.id
+end
 
 -- --once stores a one-shot entry and says it delivers only once.
 local once_added, once_prompt = add(words("add", "once-job", "7 * * * *", "one shot", "--once"), "yes")
@@ -173,12 +186,12 @@ ok("usage is shown", usage:find("Usage: remuda butler schedule add", 1, true))
 ok("a bare schedule shows usage", cli.cli(words()).error:find("Usage:", 1, true))
 ok("an unknown verb shows usage", cli.cli(words("rename")).error:find("Usage:", 1, true))
 
--- The 16-schedule cap.
-for i = 1, 16 - #stored() do
+-- The 50-schedule cap.
+for i = 1, 50 - #stored() do
   eq("fill " .. i, add(words("add", "fill-" .. i, "7 * * * *", "t"), "yes").code, 0)
 end
-eq("the store holds 16", #stored(), 16)
-ok("the 17th is refused", rejected("a 17th schedule", words("add", "one-more", "7 * * * *", "t")):find("16"))
+eq("the store holds 50", #stored(), 50)
+ok("the 51st is refused", rejected("a 51st schedule", words("add", "one-more", "7 * * * *", "t")):find("50"))
 
 -- list: open to everyone, one line per schedule, text cut at 80 bytes and made terminal safe.
 local listing = cli.cli(words("list"), "01HABC")
@@ -193,7 +206,7 @@ delivered_once.once_fired = true
 delivered_once.enabled = false
 assert(schedule.save(path, latest_once))
 ok("a delivered one-shot is marked done in list", cli.cli(words("list")):find("once-done", 1, true) ~= nil)
-eq("one line per schedule", select(2, listing:gsub("\n", "\n")) + 1, 16)
+eq("one line per schedule", select(2, listing:gsub("\n", "\n")) + 1, 50)
 local long = schedule.load(path)
 long[1].text = ("a"):rep(200)
 long[2].text = "x\nred"

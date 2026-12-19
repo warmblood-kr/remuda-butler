@@ -2071,6 +2071,19 @@ remuda._butler_schedule_env = {
   trace = _butler_trace,
   resolve = resolve,
   resolve_id = function(alias) local agent = bus.agents[alias]; return agent and agent.id end,
+  recipient_ended = function(entry)
+    local alias, id = entry.target, entry.recipient_id
+    if bus.codex_update_relaunches[alias]
+        or (remuda._butler_relaunching and remuda._butler_relaunching[alias]) then return false end
+    local live = bus.agents[alias]
+    if live and (not id or live.id == id) then return false end
+    local record = id and bus.identity_ids[id] or bus.identities[alias]
+    if not record or record.alias ~= alias or (id and record.id ~= id)
+        or record.state ~= "ended" or record.ended_at_estimate then return false end
+    -- Legacy alias-only reminders can be matched only to a known exit
+    -- that happened after this reminder was registered.
+    return id ~= nil or (entry.created_at and record.ended_at and record.ended_at >= entry.created_at)
+  end,
   unread = function(alias, message_id) return mail.is_unread(mail_id(alias, false), message_id) end,
 }
 
