@@ -205,6 +205,13 @@ local function peer_thread_cases()
   local followup=assert(mail.operator_message(agent.id,continued.id))
   local envelope=remuda.json.decode(followup.envelope)
   assert(envelope.in_reply_to==root_id and envelope.references[1]==root_id and followup.body==continued.text)
+  assert(mail.finish_inline_refusal({
+    recipient=agent.id, message_id=continued.id, instance_id=agent.instance_id,
+  },'no_route')==1)
+  probe.id=continued.id
+  local terminal=peer_status(peer_a)
+  assert(terminal.input=='inbox_only' and terminal.inline_refusal=='no_route' and terminal.body==nil)
+  assert(peer_status(peer_b).inline_refusal==nil, 'an unrelated peer saw the refusal reason')
 
   local owner=config.configured_owner()
   local parent_id=mail.new_message_id()
@@ -580,9 +587,60 @@ local function inline_retry_case(sender_agent, waiting_agent, other_agent)
   end
   assert(calls[uncertain] == 1 and mail.inline_reserved(waiting_agent.id, uncertain), 'uncertain write was retried')
   status(uncertain, 'input outcome unconfirmed; unread')
+  status(uncertain, 'Recipient can open the original: remuda butler inbox ' .. uncertain)
   assert(calls[exhausted] == 4 and not mail.inline_offer_pending(waiting_agent.id, exhausted)
     and mail.is_unread(waiting_agent.id, exhausted), 'retry budget must end with one unread Inbox copy')
+  status(exhausted, 'no input was written (retry limit reached)')
+  assert(mail.inbox(waiting_agent.id, {only=exhausted}):find('Always refused before writing',1,true))
+  status(exhausted, 'marked read')
   config.receiver, config.now = receiver, clock
+end
+
+local function inline_observation_case(sender, target)
+  local inline, config = remuda._butler_inline_mail, remuda._butler_inline_mail_config
+  local receiver, recover, clock = config.receiver, remuda._inline_input_recover, config.now
+  local epoch, writes, checks = os.time(), {}, {}
+  local report, verdict
+  config.now = function() return epoch end
+  for _ = 1, 12 do inline.poll() end
+  config.receiver = {offer=function(_, _, id, render, reserve, _, still_unread)
+    if id ~= report then return 'definitely_not_written' end
+    local token = assert(reserve(render(2048)))
+    assert(still_unread(target.session_name), 'test could not record the original PTY admission')
+    assert(not writes[id], 'a disputed write was offered again')
+    writes[id] = token
+    return 'pending', 'full', nil, {poll=function() return 'uncertain' end}
+  end}
+  remuda._inline_input_recover = function(session, instance, token)
+    assert(session == target.session_name and instance == target.instance_id and token == writes[report],
+      'late observation must reuse the original host token and instance')
+    checks[token] = (checks[token] or 0) + 1
+    return {poll=function() return verdict end}
+  end
+  for _, outcome in ipairs({'submitted', 'definitely_not_written', 'uncertain'}) do
+    verdict = outcome
+    report = assert(remuda._butler_send(sender.alias, target.alias,
+      'observe lost response ' .. outcome):match('^queued (%S+)'))
+    inline.tick()
+    inline.poll()
+    assert(mail.inline_reserved(target.id, report))
+    local token = assert(writes[report])
+    assert(checks[token] == nil, 'a late check should wait for the host result')
+    epoch = epoch + 60
+    for _ = 1, 6 do inline.poll(); inline.tick() end
+    assert(checks[token] == 1, 'an uncertain response must get one read-only host check')
+    assert(mail.is_unread(target.id, report), 'host observation guessed an Inbox read')
+    local status = assert(mail.local_delivery_status(report, sender.id))
+    if outcome == 'submitted' then
+      assert(status:find('input submitted; unread',1,true), status)
+    elseif outcome == 'definitely_not_written' then
+      assert(not mail.inline_reserved(target.id, report), 'a certified refusal must allow safe Inbox retrieval')
+      assert(status:find('input was refused before writing',1,true), status)
+    else
+      assert(mail.inline_reserved(target.id, report) and status:find('input outcome unconfirmed',1,true), status)
+    end
+  end
+  config.receiver, remuda._inline_input_recover, config.now = receiver, recover, clock
 end
 
 local function group_mail_cases()
@@ -606,6 +664,7 @@ local function group_mail_cases()
   assert(a.instance_id and b.instance_id and c.instance_id,'group fixture needs exact registrations')
   inline_burst_case(c, a, b)
   inline_retry_case(c, a, b)
+  inline_observation_case(c, a)
   local recipients=remuda.json.array({
     {role='to',session=a.session_name,instance_id=a.instance_id},
     {role='cc',session=b.session_name,instance_id=b.instance_id},

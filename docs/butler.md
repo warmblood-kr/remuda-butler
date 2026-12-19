@@ -465,9 +465,12 @@ the sender can still see a stored acceptance or read receipt. Terminal
 submission leaves the Inbox copy unread until there is a read observation.
 
 Butler retries a confirmed, temporary refusal before writing to the same
-session. It keeps mail in the Inbox if retries are exhausted or the write
-cannot be confirmed. Messages queued for the same remote session by the same
-sender are accepted in order, while sends to other recipients can continue.
+session. If it stops trying, the sender's `mail-status` shows the observed
+reason and tells the recipient how to open the original Inbox message.
+When a hosted terminal outcome is unclear, Butler can check the same host
+receipt once more. An inconclusive check leaves the original Inbox message
+available and never sends the input again. Sends from one sender to the same
+remote session are accepted in order while other recipients can continue.
 Operators can use the same commands from a local terminal. The first supported
 remote send creates the local operator mailbox if needed.
 

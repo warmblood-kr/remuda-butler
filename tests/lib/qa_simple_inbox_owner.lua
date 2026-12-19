@@ -85,6 +85,21 @@ local function check_inline_claims(index, db)
   assert(index.defer_inline_offer(write_fails, retry.recipient, retry, 'retry', 100) == nil)
   assert(index.inline_reserved(db, retry.recipient, retry.message_id), 'failed restage deleted the existing fence')
   assert(index.defer_inline_offer(db, retry.recipient, retry, 'retry', 100) == 1)
+  assert(index.record_inline_pty(db, 'attempt', 'direct-session') == 1)
+  assert(index.set_inline_recheck(db, 'attempt', 0, 150) == 1)
+  assert(index.set_inline_recheck(db, 'attempt', 0, 151) == 0, 'pending check must keep its original deadline')
+
+  local refusal = {message_id='refused', instance_id='same'}
+  local envelope = '{"from":{"host":"local","id":"sender"}}'
+  assert(index.deliver(db, '6161', refusal.message_id, envelope, 'durable body', '{}', nil, nil, refusal.instance_id))
+  assert(index.claim_inline_offer(db, '6161', refusal.message_id, refusal.instance_id, 'refusal', '', false) == 1)
+  local status_fails = {exec=function(_, sql, args)
+    if sql:match('^UPDATE simple_inbox SET inline_refusal') then return nil, 'status update refused' end
+    return db:exec(sql, args)
+  end}
+  assert(index.finish_inline_refusal(status_fails, '6161', refusal, 'retry_exhausted', 'refusal') == nil)
+  assert(index.inline_reserved(db, '6161', refusal.message_id), 'failed status write must preserve the attempt fence')
+  assert(index.finish_inline_refusal(db, '6161', refusal, 'retry_exhausted', 'refusal') == 1)
 end
 
 local function check_peer_outbox_order(index, db)
@@ -132,6 +147,9 @@ return {api='remuda-module-v1',state_version=1,
    assert(state.db:exec('ALTER TABLE inline_mail_pending DROP COLUMN due_at', {}))
    assert(index.prepare_inline_attempts(state.db))
    assert(state.db:exec('ALTER TABLE inline_mail_attempts DROP COLUMN outcome', {}))
+   assert(state.db:exec('DROP INDEX inline_pty_recheck_due', {}))
+   assert(state.db:exec('ALTER TABLE inline_pty_admissions DROP COLUMN recheck_at', {}))
+   assert(state.db:exec('ALTER TABLE simple_inbox DROP COLUMN inline_refusal', {}))
    assert(state.db:close())
    state.db=assert(host.db.open('inbox',{migrations=true}))
    assert(index.import(state.db,root,files,host.json))
@@ -146,6 +164,14 @@ return {api='remuda-module-v1',state_version=1,
      'restart lost the retry budget or changed the intended session')
    assert(index.claim_inline_offer(state.db, '6161', 'peer', 'replacement', 'replacement', '', false) == 0,
      'a new instance must not be allowed to claim the old offer')
+   local scheduled = assert(index.recover_inline_pty(state.db))[1]
+   assert(scheduled.recheck_at == 150 and scheduled.attempt_id == 'attempt'
+     and scheduled.instance_id == 'direct-1', 'reopen lost the scheduled check or its host token')
+   assert(index.set_inline_recheck(state.db, 'attempt', 150, 0) == 1)
+   assert(#assert(index.recover_inline_pty(state.db)) == 0, 'consumed observations must not be scheduled again')
+   local refused = assert(index.inline_delivery_status(state.db, '6161', 'refused', 'local', 'sender'))
+   assert(refused.input == 'inbox_only' and refused.inline_refusal == 'retry_exhausted' and refused.is_read == 0)
+   assert(not index.inline_reserved(state.db, '6161', 'refused'))
    check_peer_outbox_order(index, state.db)
    return 'simple SQLite import, read, and inline offer storage ok'
  end,

@@ -4,6 +4,7 @@ local config = assert(remuda._butler_inline_mail_config)
 local principal, mail = config.principal, config.mail
 local BODY_BYTES = 2 * 1024
 local RETRY_DELAYS = {2, 8, 30}
+local RECHECK_DELAY = 2
 local TRANSIENT_REFUSALS = {
   binding_starting = true,
   host_prepare_refused = true,
@@ -14,7 +15,7 @@ local TRANSIENT_REFUSALS = {
 local function now() return (config.now or os.time)() end
 local M = {}
 local pending = {}
-local recovery, recovery_cursor = nil, 0
+local recovery, recovery_cursor, next_recheck = nil, 0, 0
 
 local function member()
   local caller = principal.core_caller()
@@ -154,6 +155,15 @@ local function current(agent, job)
     and principal.enforcing(agent) and principal.live(agent)
 end
 
+local REFUSAL_KIND = {
+  no_route = 'no_route',
+  pty_unavailable = 'no_route',
+  session_unavailable = 'session_unavailable',
+  session_changed = 'session_unavailable',
+  session_replaced = 'session_unavailable',
+  input_not_renderable = 'message_format',
+}
+
 local function finish_refusal(agent, job, attempt, reason)
   local delay = RETRY_DELAYS[job.retry_count + 1]
   if delay and TRANSIENT_REFUSALS[reason] and current(agent, job) then
@@ -162,7 +172,11 @@ local function finish_refusal(agent, job, attempt, reason)
     if staged == 0 then return nil, 'already_read_or_missing' end
     return 'uncertain', 'retry_persist_failed'
   end
-  if mail.release_inline(job.recipient, attempt) ~= 1 then return 'uncertain', reason end
+  local disposition = REFUSAL_KIND[reason] or 'not_written'
+  if TRANSIENT_REFUSALS[reason] and not delay then
+    disposition = reason == 'host_prepare_refused' and 'host_prepare_exhausted' or 'retry_exhausted'
+  end
+  if mail.finish_inline_refusal(job, disposition, attempt) ~= 1 then return 'uncertain', reason end
   return nil, reason or 'not_written'
 end
 
@@ -234,7 +248,7 @@ function M.present(agent, job)
     return result, detail
   end
   if outcome == 'pending' and type(ticket) == 'table' then
-    pending[recipient] = {job=job, ticket=ticket, finish=finish}
+    pending[recipient] = {job=job, ticket=ticket, finish=finish, token=attempt}
     return 'pending'
   end
   return finish(outcome, detail)
@@ -251,7 +265,7 @@ local function run_offer(job)
     reason = "session_unavailable"
   end
   if result then trace_offer(job, result, reason); return end
-  local settled, err = mail.settle_inline_offer(job.recipient, job.message_id, job.instance_id)
+  local settled, err = mail.finish_inline_refusal(job, REFUSAL_KIND[reason] or 'not_written')
   if settled == nil then db_error('settle', err) end
   trace_offer(job, 'left_in_inbox', reason)
 end
@@ -273,38 +287,57 @@ end
 local function finish_pending(recipient, attempt, status, reason)
   pending[recipient] = nil
   local ok, result, detail = pcall(attempt.finish, status, reason)
-  if not ok then trace_offer(attempt.job, 'uncertain', 'settlement_failed'); return end
+  if not ok then result, detail = 'uncertain', 'settlement_failed' end
+  if result == 'uncertain' then
+    local due = now() + RECHECK_DELAY
+    local saved, changed = pcall(mail.set_inline_recheck, attempt.token, 0, due)
+    if saved and changed == 1 then next_recheck = math.min(next_recheck or due, due) end
+  end
   trace_offer(attempt.job, result or 'left_in_inbox', detail)
 end
 
--- A new image can observe an original host token. There is no path from
--- recovery to prepare or commit, even if the host no longer has a receipt.
+-- Recovery only observes an existing host token. The startup scan handles
+-- inherited attempts, then the worker wakes only for scheduled late checks.
+local function start_recovery(recover)
+  local after, time = recovery_cursor, now()
+  if not after and (not next_recheck or time < next_recheck) then return end
+  local rows = mail.recover_inline_pty(after)
+  if not rows then return end
+  local row = rows[1]
+  if not after then next_recheck = row and row.recheck_at or nil end
+  recovery_cursor = after and row and row.cursor or nil
+  if not row or time < row.recheck_at then return end
+  local active = pending[row.recipient]
+  if active and active.token == row.attempt_id then return end
+  if row.recheck_at > 0 and mail.set_inline_recheck(row.attempt_id, row.recheck_at, 0) ~= 1 then return end
+  local ok, ticket = pcall(recover, row.session_name, row.instance_id, row.attempt_id)
+  if ok and ticket then recovery = {row=row, ticket=ticket} end
+end
+
+local RECEIPT_SETTLEMENT = {
+  submitted = function(row)
+    return mail.complete_inline_unread(row.recipient, row.attempt_id, 'submitted')
+  end,
+  definitely_not_written = function(row)
+    return mail.finish_inline_refusal(row, 'not_written', row.attempt_id)
+  end,
+}
+
 local function poll_recovery()
   local recover = remuda._inline_input_recover
-  if type(recover) ~= 'function' or recovery_cursor == nil then return end
-  if not recovery then
-    local rows = mail.recover_inline_pty(recovery_cursor, 1)
-    if not rows then return end
-    local row = rows[1]
-    if not row then recovery_cursor = nil; return end
-    if pending[row.recipient] then recovery_cursor = row.cursor; return end
-    local ok, ticket = pcall(recover, row.session_name, row.instance_id, row.attempt_id)
-    if ok and ticket then recovery = {row=row, ticket=ticket} end
-    return
-  end
+  if type(recover) ~= 'function' then return end
+  if not recovery then return start_recovery(recover) end
   local row, ticket = recovery.row, recovery.ticket
-  local status = ticket:poll()
+  local ok, status = pcall(ticket.poll, ticket)
+  if not ok or type(status) ~= 'string' then status = 'uncertain' end
   if status == 'awaiting' then return end
-  if status == 'submitted' then
-    if mail.complete_inline_unread(row.recipient, row.attempt_id, 'submitted') == nil then return end
-  elseif status == 'definitely_not_written' then
-    if mail.release_inline(row.recipient, row.attempt_id) == nil then return end
-  end
-  if status == 'submitted' or status == 'definitely_not_written' then
+  local settle = RECEIPT_SETTLEMENT[status]
+  if settle then
+    if settle(row) == nil then return end
     mail.clear_inline_pty(row.attempt_id)
   end
   trace_offer(row, 'recovered_' .. status)
-  recovery, recovery_cursor = nil, row.cursor
+  recovery = nil
 end
 
 function M.poll()
