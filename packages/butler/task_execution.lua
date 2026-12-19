@@ -90,8 +90,12 @@ function M.retire(v)
   if c.archived then return c.dir end
   local run = latest(v.ID,v.ROLE)
   local agent = active(run)
-  tree.check(c)
-  tree.exclusive(c,run)
+  if c.folder then
+    assert(remuda.fs.realpath(c.dir .. "/.") == c.dir, "Original folder unavailable")
+  else
+    tree.check(c)
+    tree.exclusive(c,run)
+  end
   if agent then
     assert(run.rev == rev and agent.cwd == c.dir, "Unexpected session workspace")
     assert(not next(agent.children or {}), "Close descendants first")
@@ -154,12 +158,14 @@ function M.preview(v)
   end
   local run = latest(v.ID,v.ROLE)
   local agent = active(run) or existing_member(row,c)
-  if not agent then tree.check(c) end
+  if c.folder then
+    assert(remuda.fs.realpath(c.dir .. "/.") == c.dir, "Choose the original folder again")
+  elseif not agent then tree.check(c) end
   return {role=v.ROLE, workspace=c, summary=summary, session=agent and agent.session_name,
     revision=rev, approval=approval(v.ID,v.ROLE,rev,team), parent=parent, reporting=route, member=row and row.member or "", previous=run and run.id or ""}
 end
 
-function M.resume(v)
+local function resume(v, first)
   local plan = M.preview(v)
   assert(plan.approval == v.REVISION, "Review this workspace again")
   if plan.session then return plan.session end
@@ -170,17 +176,61 @@ function M.resume(v)
     {id,v.ID,v.ROLE,plan.revision,name}))
   local brief = "Task " .. v.ID .. " / " .. v.ROLE .. "\n" .. plan.summary
   local model = c.model ~= "default" and c.model or nil
+  if first then brief = nil end
   remuda._butler_launch_impl.launch_agent(c.kind,name,c.dir,model,plan.parent,brief)
   local agent = remuda._butler_bus.agents[name]
   assert(live(agent), "Check the pending session before retrying: " .. name)
   assert(db():exec("UPDATE task_runs SET state='running',member=?,instance=? WHERE id=?",
     {agent.id,agent.instance_id,id}))
+  if c.folder then return name end
   local ok, stamp = pcall(tree.snapshot,c.dir)
   if ok and stamp ~= "" then
     c.generated = stamp
     assert(db():exec("UPDATE task_execution SET config=? WHERE rev=?", {json.encode(c),plan.revision}))
   end
   return name
+end
+
+function M.resume(v)
+  return resume(v, false)
+end
+
+-- Keep the original request in the local operator Inbox. Never infer a launch
+-- command from the shared task title, or send a second copy through the PTY.
+function M.start(v)
+  v.ROLE = "assistant"
+  assert(v.TEXT:match("%S") and #v.TEXT <= 4096, "Describe the work in up to 4096 bytes")
+  local dir = assert(remuda.fs.realpath(v.DIR .. "/."), "Choose an existing local folder")
+  local prior = latest(v.ID,v.ROLE)
+  if not prior or prior.state=="closed" then
+    assert((prior or #M.list(v.ID)==0) and #roles.rows(v.ID)==0, "Use the existing team")
+    validate(v)
+    save(v,{folder=true,dir=dir,kind=v.KIND,model="default",branch="Local folder",head="Kept on this computer"})
+  end
+  local plan = M.preview(v)
+  assert(plan.workspace.folder and plan.workspace.dir==dir and plan.workspace.kind==v.KIND,
+    "Review the original workspace")
+  assert(not prior or prior.state=="closed" or plan.session, "Continue the previous task instead")
+  v.REVISION = plan.approval
+  local alias = resume(v,true)
+  local run = latest(v.ID,v.ROLE)
+  assert(run.alias == alias and active(run), "Check the original execution")
+  local sent = remuda._butler_operator_inbox.run({kind="send",session=alias,instance_id=run.instance,
+    request_id="task_start_" .. v.ID, text=v.TEXT})
+  return sent.message_id
+end
+
+-- An interrupted launch is never replayed. A separate operator decision
+-- can retire only an absent attempt, never adopt a name-matched process.
+function M.reconcile(v)
+  local run = assert(latest(v.ID,v.ROLE), "No attempt to check")
+  assert(run.id==v.ATTEMPT and run.state=="starting", "Refresh the task before checking")
+  assert(not remuda._butler_bus.agents[run.alias], "Inspect the registered session first")
+  for _,session in ipairs(remuda.session.list()) do
+    assert(session.name~=run.alias or not session.alive, "The session is still live")
+  end
+  assert(db():exec("UPDATE task_runs SET state='closed' WHERE id=? AND state='starting'", {run.id}))
+  return "No active session. Review the workspace before continuing."
 end
 
 function M.executor(member)
@@ -196,10 +246,15 @@ function M.list(id)
   local result = {}
   for _,row in ipairs(assert(db():query("SELECT role,config,rev FROM task_execution WHERE task=? ORDER BY role",{id}))) do
     local run = latest(id,row.role)
-    local known, agent = pcall(active,run)
+    local workspace = json.decode(row.config)
+    local known, agent = pcall(function()
+      return active(run) or existing_member(roles.find(id,row.role),workspace)
+    end)
     local status = not known and "check session" or agent and "running" or "inactive"
-    result[#result+1] = {role=row.role, workspace=json.decode(row.config), revision=row.rev,
-      approval=approval(id,row.role,row.rev,team),last=run and run.alias, status=status}
+    result[#result+1] = {role=row.role, workspace=workspace, revision=row.rev,
+      approval=approval(id,row.role,row.rev,team),last=known and agent and agent.session_name or run and run.alias, status=status,
+      attempt=run and run.state=="starting" and run.id or nil,
+      instance=known and agent and agent.instance_id or nil, executor=known and agent and agent.id or nil}
   end
   return result
 end

@@ -9,6 +9,20 @@ local function checked(db, method, sql, args)
   return result
 end
 
+-- Only static schema names and declarations from this module are supplied.
+local function ensure_columns(db, table_name, definitions)
+  local existing = {}
+  for _, column in ipairs(checked(db, 'query', 'PRAGMA table_info(' .. table_name .. ')')) do
+    existing[column.name] = true
+  end
+  for _, definition in ipairs(definitions) do
+    if not existing[definition[1]] then
+      checked(db, 'exec', 'ALTER TABLE ' .. table_name .. ' ADD COLUMN '
+        .. definition[1] .. ' ' .. definition[2])
+    end
+  end
+end
+
 local function read_file(path, optional)
   local f, err, code = io.open(path, 'rb')
   if not f then
@@ -48,6 +62,7 @@ end
 -- New multi-recipient messages share one immutable payload. Existing rows
 -- continue to carry their payload inline, so historic mail needs no backfill.
 function M.prepare_logical(db)
+  ensure_columns(db, 'simple_inbox', {{'inline_refusal', 'TEXT'}})
   checked(db, 'exec', [[CREATE INDEX IF NOT EXISTS simple_inbox_recipient_seq
     ON simple_inbox (recipient, seq)]])
   checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS simple_messages (
@@ -87,8 +102,12 @@ function M.prepare_logical(db)
   checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS inline_mail_pending (
     recipient TEXT NOT NULL, message_id TEXT NOT NULL,
     instance_id TEXT NOT NULL CHECK (instance_id <> ''),
+    retry_count INTEGER NOT NULL DEFAULT 0, due_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (recipient, message_id),
     FOREIGN KEY (recipient, message_id) REFERENCES simple_inbox (recipient, message_id))]])
+  ensure_columns(db, 'inline_mail_pending', {
+    {'retry_count', 'INTEGER NOT NULL DEFAULT 0'}, {'due_at', 'INTEGER NOT NULL DEFAULT 0'},
+  })
 end
 
 -- The inbox directory uses hex-encoded recipient names. Import all logs once;
@@ -381,14 +400,11 @@ function M.prepare_peer_outbox(db)
       next_attempt INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, recipient_id TEXT,
       FOREIGN KEY (sender, message_id) REFERENCES simple_inbox (recipient, message_id)
     )]])
-    local columns = checked(db, 'query', 'PRAGMA table_info(peer_inbox_outbox)')
-    local has_rejection = false
-    for _, column in ipairs(columns) do
-      if column.name == 'rejection' then has_rejection = true end
-    end
-    if not has_rejection then checked(db, 'exec', 'ALTER TABLE peer_inbox_outbox ADD COLUMN rejection TEXT') end
+    ensure_columns(db, 'peer_inbox_outbox', {{'rejection', 'TEXT'}})
     checked(db, 'exec', [[CREATE INDEX IF NOT EXISTS peer_inbox_outbox_due
       ON peer_inbox_outbox (next_attempt) WHERE recipient_id IS NULL]])
+    checked(db, 'exec', [[CREATE INDEX IF NOT EXISTS peer_inbox_outbox_sender_due
+      ON peer_inbox_outbox (sender, node) WHERE recipient_id IS NULL AND rejection IS NULL]])
   end)
 end
 
@@ -403,9 +419,20 @@ function M.stage_peer_outbox(db, sender, id, envelope, body, delivery, node, pay
 end
 
 function M.due_peer_outbox(db, now, limit)
-  return db:query([[SELECT message_id, node, payload, attempts FROM peer_inbox_outbox
-    WHERE recipient_id IS NULL AND rejection IS NULL AND next_attempt <= ?
-    ORDER BY next_attempt, rowid LIMIT ?]], {now, limit})
+  -- Multiple requests to one exact recipient can be accepted out of order
+  -- on the network. Wait for the head's Inbox acknowledgement, even if it
+  -- is backing off, without holding requests to other recipients.
+  return db:query([[SELECT item.message_id, item.node, item.payload, item.attempts
+    FROM peer_inbox_outbox AS item
+    WHERE item.recipient_id IS NULL AND item.rejection IS NULL AND item.next_attempt <= ?
+      AND NOT EXISTS (
+        SELECT 1 FROM peer_inbox_outbox AS prior
+        WHERE prior.sender = item.sender AND prior.node = item.node AND prior.rowid < item.rowid
+          AND prior.recipient_id IS NULL AND prior.rejection IS NULL
+          AND json_extract(prior.payload, '$.to.kind') = json_extract(item.payload, '$.to.kind')
+          AND COALESCE(json_extract(prior.payload, '$.to.instance_id'), json_extract(prior.payload, '$.to.id'))
+            = COALESCE(json_extract(item.payload, '$.to.instance_id'), json_extract(item.payload, '$.to.id')))
+    ORDER BY item.next_attempt, item.rowid LIMIT ?]], {now, limit})
 end
 
 function M.peer_outbox_outcome(db, id, sender)
@@ -413,6 +440,15 @@ function M.peer_outbox_outcome(db, id, sender)
     WHERE message_id = ?1 AND (?2 = '' OR sender = ?2)]], {id, sender or ''})
   if not rows then return nil, err end
   return rows[1]
+end
+
+function M.peer_has_read_receipt(db, sender, id, host, recipient_id)
+  local rows, err = db:query([[SELECT 1 FROM readable_inbox
+    WHERE recipient = ? AND json_extract(envelope, '$.receipt_of') = ?
+      AND json_extract(envelope, '$.from.host') = ?
+      AND json_extract(envelope, '$.from.id') = ? LIMIT 1]], {sender, id, host, recipient_id})
+  if not rows then return nil, err end
+  return rows[1] ~= nil
 end
 
 function M.reject_peer_outbox(db, id, reason)
@@ -674,18 +710,21 @@ end
 -- A ready pull is reserved on the same inbox connection before its payload
 -- can leave the Lua FIFO. A lost result never makes the same delivery due.
 function M.prepare_inline_attempts(db)
-  local ok, err = db:exec([[CREATE TABLE IF NOT EXISTS inline_mail_attempts (
-    recipient TEXT NOT NULL, message_id TEXT NOT NULL, instance_id TEXT NOT NULL,
-    attempt_id TEXT NOT NULL UNIQUE, digest TEXT NOT NULL, receipt INTEGER NOT NULL,
-    confirmed INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (recipient, message_id),
-    FOREIGN KEY (recipient, message_id) REFERENCES simple_inbox (recipient, message_id)
-  )]], {})
-  if not ok then return nil, err end
-  return db:exec([[CREATE TABLE IF NOT EXISTS inline_pty_admissions (
-    attempt_id TEXT PRIMARY KEY, session_name TEXT NOT NULL,
-    FOREIGN KEY (attempt_id) REFERENCES inline_mail_attempts (attempt_id) ON DELETE CASCADE
-  )]], {})
+  return transaction(db, function()
+    checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS inline_mail_attempts (
+      recipient TEXT NOT NULL, message_id TEXT NOT NULL, instance_id TEXT NOT NULL,
+      attempt_id TEXT NOT NULL UNIQUE, digest TEXT NOT NULL, receipt INTEGER NOT NULL,
+      confirmed INTEGER NOT NULL DEFAULT 0, outcome TEXT,
+      PRIMARY KEY (recipient, message_id),
+      FOREIGN KEY (recipient, message_id) REFERENCES simple_inbox (recipient, message_id))]])
+    ensure_columns(db, 'inline_mail_attempts', {{'outcome', 'TEXT'}})
+    checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS inline_pty_admissions (
+      attempt_id TEXT PRIMARY KEY, session_name TEXT NOT NULL, recheck_at INTEGER NOT NULL DEFAULT 0,
+      FOREIGN KEY (attempt_id) REFERENCES inline_mail_attempts (attempt_id) ON DELETE CASCADE)]])
+    ensure_columns(db, 'inline_pty_admissions', {{'recheck_at', 'INTEGER NOT NULL DEFAULT 0'}})
+    checked(db, 'exec', [[CREATE INDEX IF NOT EXISTS inline_pty_recheck_due
+      ON inline_pty_admissions (recheck_at) WHERE recheck_at > 0]])
+  end)
 end
 
 function M.record_inline_pty(db, attempt, session)
@@ -693,11 +732,23 @@ function M.record_inline_pty(db, attempt, session)
     VALUES (?, ?)]], {attempt, session})
 end
 
-function M.recover_inline_pty(db, after, limit)
-  return db:query([[SELECT p.rowid AS cursor, p.attempt_id, p.session_name,
-    a.recipient, a.instance_id, a.message_id
-    FROM inline_pty_admissions AS p JOIN inline_mail_attempts AS a USING (attempt_id)
-    WHERE p.rowid > ? AND a.confirmed = 0 ORDER BY p.rowid LIMIT ?]], {after, limit})
+local recover_inline_pty = [[SELECT p.rowid AS cursor, p.attempt_id, p.session_name, p.recheck_at,
+  a.recipient, a.instance_id, a.message_id
+  FROM inline_pty_admissions AS p JOIN inline_mail_attempts AS a USING (attempt_id)
+  WHERE a.confirmed = 0]]
+
+function M.recover_inline_pty(db, after)
+  if after then
+    return db:query(recover_inline_pty .. ' AND p.rowid > ? ORDER BY p.rowid LIMIT 1', {after})
+  end
+  return db:query(recover_inline_pty .. ' AND p.recheck_at > 0 ORDER BY p.recheck_at, p.rowid LIMIT 1', {})
+end
+
+function M.set_inline_recheck(db, token, previous, due)
+  return db:exec([[UPDATE inline_pty_admissions SET recheck_at = ?
+    WHERE attempt_id = ? AND recheck_at = ?
+      AND EXISTS (SELECT 1 FROM inline_mail_attempts WHERE attempt_id = ? AND confirmed = 0)]],
+    {due, token, previous, token})
 end
 
 function M.clear_inline_pty(db, attempt)
@@ -706,9 +757,18 @@ end
 
 -- Pending offers point at the canonical inbox row. Reserving a first write
 -- consumes the offer, leaving the attempt fence even if no result returns.
-function M.inline_offers(db, limit)
-  return db:query([[SELECT recipient, message_id, instance_id FROM inline_mail_pending
-    ORDER BY rowid LIMIT ?]], {limit})
+function M.inline_offers(db, limit, excluded, now)
+  -- A future retry holds its mailbox's later unread offers, while other
+  -- mailboxes and already-read rows can still make progress.
+  return db:query([[SELECT offer.recipient, offer.message_id, offer.instance_id, offer.retry_count
+    FROM inline_mail_pending AS offer JOIN simple_inbox AS inbox USING (recipient, message_id)
+    WHERE offer.recipient NOT IN (SELECT value FROM json_each(?))
+      AND (inbox.is_read <> 0 OR (offer.due_at <= ?2 AND NOT EXISTS (
+        SELECT 1 FROM inline_mail_pending AS older
+        JOIN simple_inbox AS prior USING (recipient, message_id)
+        WHERE older.recipient = offer.recipient AND older.due_at > ?2
+          AND prior.is_read = 0 AND prior.seq < inbox.seq)))
+    ORDER BY inbox.seq LIMIT ?]], {excluded or '[]', now or os.time(), limit})
 end
 
 function M.inline_offer_pending(db, recipient, id)
@@ -777,23 +837,82 @@ function M.inline_reserved(db, recipient, id)
   return #rows ~= 0
 end
 
-function M.release_inline(db, recipient, token)
-  return db:exec([[DELETE FROM inline_mail_attempts
-    WHERE recipient = ? AND attempt_id = ? AND confirmed = 0]], {recipient, token})
+local function delete_inline_attempt(db, recipient, job, token)
+  return checked(db, 'exec', [[DELETE FROM inline_mail_attempts
+    WHERE recipient = ? AND message_id = ? AND instance_id = ? AND attempt_id = ? AND confirmed = 0]],
+    {recipient, job.message_id, job.instance_id, token})
+end
+
+-- Record only an observed pre-write disposition, along with releasing its
+-- exact offer or attempt. History without such evidence stays undetermined.
+function M.finish_inline_refusal(db, recipient, job, reason, token)
+  local removed
+  local ok, err = transaction(db, function()
+    if token then
+      removed = delete_inline_attempt(db, recipient, job, token)
+    else
+      local why
+      removed, why = M.settle_inline_offer(db, recipient, job.message_id, job.instance_id)
+      if removed == nil then error(why, 0) end
+    end
+    if removed == 1 then
+      checked(db, 'exec', [[UPDATE simple_inbox SET inline_refusal = ?
+        WHERE recipient = ? AND message_id = ? AND is_read = 0]], {reason, recipient, job.message_id})
+    end
+  end)
+  if not ok then return nil, err end
+  return removed
+end
+
+-- Only the worker's certified pre-write outcome can reopen this offer.
+-- Removing the exact fence and restoring the durable queue are one commit.
+function M.defer_inline_offer(db, recipient, job, token, due_at)
+  local staged
+  local ok, err = transaction(db, function()
+    local removed = delete_inline_attempt(db, recipient, job, token)
+    if removed ~= 1 then error('inline retry lost its exact reservation', 0) end
+    staged = checked(db, 'exec', [[INSERT INTO inline_mail_pending
+      (recipient, message_id, instance_id, retry_count, due_at)
+      SELECT recipient, message_id, ?, ?, ? FROM simple_inbox
+      WHERE recipient = ? AND message_id = ? AND is_read = 0]],
+      {job.instance_id, job.retry_count + 1, due_at, recipient, job.message_id})
+  end)
+  if not ok then return nil, err end
+  return staged
 end
 
 -- A preview or terminal submission consumes the attempt without a read receipt.
-function M.complete_inline_unread(db, recipient, token)
-  return db:exec([[UPDATE inline_mail_attempts SET confirmed = 1, digest = ''
-    WHERE recipient = ? AND attempt_id = ? AND confirmed = 0]], {recipient, token})
+function M.complete_inline_unread(db, recipient, token, outcome)
+  return db:exec([[UPDATE inline_mail_attempts SET confirmed = 1, digest = '', outcome = ?
+    WHERE recipient = ? AND attempt_id = ? AND confirmed = 0]], {outcome, recipient, token})
 end
 
-function M.confirm_inline(db, recipient, token, attempt, receipt_id)
+function M.inline_delivery_status(db, recipient, id, host, sender)
+  local rows, err = db:query([[SELECT inbox.is_read AS is_read, result.inline_refusal,
+    CASE
+      WHEN attempt.outcome IS NOT NULL THEN attempt.outcome
+      WHEN attempt.confirmed = 0 THEN 'unconfirmed'
+      WHEN attempt.confirmed = 1 THEN 'unavailable'
+      WHEN pending.retry_count > 0 AND inbox.is_read = 0 THEN 'retry'
+      WHEN pending.message_id IS NOT NULL AND inbox.is_read = 0 THEN 'waiting'
+      ELSE 'inbox_only'
+    END AS input
+    FROM readable_inbox AS inbox JOIN simple_inbox AS result USING (recipient, message_id)
+    LEFT JOIN inline_mail_pending AS pending USING (recipient, message_id)
+    LEFT JOIN inline_mail_attempts AS attempt USING (recipient, message_id)
+    WHERE inbox.recipient = ? AND inbox.message_id = ?
+      AND json_extract(inbox.envelope, '$.from.host') = ?
+      AND json_extract(inbox.envelope, '$.from.id') = ?]], {recipient, id, host, sender})
+  if not rows then return nil, err end
+  return rows[1]
+end
+
+function M.confirm_inline(db, recipient, token, attempt, receipt_id, outcome)
   return transaction(db, function()
     local wrote, why = M.mark_read(db, recipient, attempt.message_id, attempt.receipt == 1, receipt_id)
     if not wrote then error(why, 0) end
-    checked(db, 'exec', [[UPDATE inline_mail_attempts SET confirmed = 1
-      WHERE recipient = ? AND attempt_id = ?]], {recipient, token})
+    checked(db, 'exec', [[UPDATE inline_mail_attempts SET confirmed = 1, outcome = NULLIF(?, '')
+      WHERE recipient = ? AND attempt_id = ?]], {outcome or '', recipient, token})
   end)
 end
 

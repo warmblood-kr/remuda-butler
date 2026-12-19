@@ -140,7 +140,13 @@ local function launch_agent(kind, requested_name, cwd, model, parent, task, rela
   if bus.agents[name] then
     error("alias " .. name .. " is live as " .. tostring(bus.agents[name].id) .. "; pick another alias", 0)
   end
-  local parent_identity = parent and bus.agents[parent]
+  local parked = bus.parked_agents and bus.parked_agents[name]
+  local recovery = relaunch_context and relaunch_context.recovery
+  if parked and (not recovery or recovery.parked ~= parked or parked.id ~= relaunch_identity) then
+    error("alias " .. name .. " is reserved for agent recovery", 0)
+  end
+  local parent_identity = parent and (bus.agents[parent]
+    or (recovery and bus.parked_agents[parent]))
   local identity = relaunch_identity and (bus.identity_ids[relaunch_identity] or bus.identities[name])
     or register_identity(name, kind, parent_identity and parent_identity.id or "")
   if relaunch_identity then
@@ -233,6 +239,7 @@ local function launch_agent(kind, requested_name, cwd, model, parent, task, rela
       end
       local native_plan = native_plans[candidate_kind]
       return { name = name, token = token, model = models[candidate_kind], cwd = launch_cwd,
+        resume_session = recovery and recovery.conversation or nil,
         _opencode_legacy = opencode_legacy,
         native = native_plan and native_plan.mode == "native" and native_plan or nil,
         sandbox = profile and profile.sandbox,
@@ -268,6 +275,32 @@ local function launch_agent(kind, requested_name, cwd, model, parent, task, rela
       return values
     end,
   }
+  if recovery then
+    -- A recovery launch can only go through the owned builder for the same
+    -- provider and the Core slot. It never accepts the generic argv seam.
+    choose_opts.argv, choose_opts.skip_probe = nil, false
+    choose_opts.recovering = true
+    choose_opts.spawn = function(_, argv, workdir, env)
+      local actual, instance, verified = remuda._agent_recovery_start(recovery.target, argv, workdir, env)
+      recovery.complete = verified
+      return actual, instance
+    end
+    if kind == "claude" then
+      -- The exact --resume command refuses a missing conversation before
+      -- displaying a composer. Do not use the earlier channel-ready signal.
+      choose_opts.composer_ready = function()
+        recovery.verified = recovery.conversation
+        return type(recovery.complete) == "function"
+      end
+    else
+      choose_opts.resume_ready = function(plan, actual, instance)
+        if type(recovery.complete) ~= "function" or not chooser.instance_live(actual, instance) then return false end
+        local found = remuda._butler_session_recovery.native_conversation(kind, recovery.target, plan.binding, plan.nonce)
+        recovery.verified = found
+        return found == recovery.conversation
+      end
+    end
+  end
   local function report_model_rejection(selected_kind, detail)
     local attempt = { kind = selected_kind, reason = "model_rejected", detail = detail }
     local message = table.concat(launch_failure_lines({ attempt }), "\n")
@@ -326,7 +359,8 @@ local function launch_agent(kind, requested_name, cwd, model, parent, task, rela
   end
   bus.agents[actual] = {
     kind = kind, token = token, model = model, telemetry = agent_telemetry,
-    parent = parent, parent_id = parent_identity and parent_identity.id, children = {}, id = identity.id, alias = actual, session_name = actual,
+    parent = parent, parent_id = parent_identity and parent_identity.id,
+    children = recovery and parked.children or {}, id = identity.id, alias = actual, session_name = actual,
     session_start_marker = remuda._butler_new_ulid(),
     cwd = launch_cwd, task = task, launch_attempts = attempts, trust_allowed = auto_trust or trust_eligible,
     trust_eligible = trust_eligible, trust_real_cwd = trust_real_cwd,
@@ -418,14 +452,23 @@ local function launch_agent(kind, requested_name, cwd, model, parent, task, rela
       end
     end
   end
-  if parent and bus.agents[parent] then
-    local children = bus.agents[parent].children
-    children[#children + 1] = actual
+  if parent_identity then
+    local children = parent_identity.children
+    local present = false
+    for _, child in ipairs(children) do present = present or child == actual end
+    if not present then children[#children + 1] = actual end
   end
   local migrated, migration_error = migrate_legacy_mail(actual, identity.id)
   if not migrated then error("cannot migrate legacy Butler mail: " .. tostring(migration_error), 0) end
   mailbox(identity.id)
-  if remuda._butler_roster_save then remuda._butler_roster_save() end
+  if recovery then
+    local saved, why = remuda._butler_roster.save()
+    if not saved then error("cannot confirm replacement roster: " .. tostring(why), 0) end
+    if not recovery.complete(recovery.verified) then error("cannot confirm the exact replacement", 0) end
+    bus.parked_agents[actual] = nil
+  elseif remuda._butler_roster_save then
+    remuda._butler_roster_save()
+  end
   if waiting_for_trust then
     pcall(remuda._butler_send, "butler", parent or "butler",
       "waiting for a human: trust dialog in " .. tostring(launch_cwd or "unknown directory")

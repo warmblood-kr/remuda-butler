@@ -166,8 +166,22 @@ local function peer_thread_cases()
   send.to.instance_id=agent.instance_id
   assert(receive(send,peer_a).recipient_id==agent.id and receive(send,peer_a).message_id==root_id)
   assert(notices==1,'new delivery should notify once')
+  local probe={delivery_status=1,id=root_id,sender_id=send.from.id,recipient_id=agent.id}
+  local function peer_status(source)
+    return remuda.json.decode(remuda._butler_receive_cluster_mail(source,remuda.json.encode(probe)))
+  end
+  local queued=peer_status(peer_a)
+  assert(queued.input=='waiting' and queued.is_read==0 and queued.body==nil)
+  assert(peer_status(peer_b).id==nil,'an unrelated peer saw delivery status')
+  probe.sender_id='01ARZ3NDEKTSV4RRFFQ69G5FAW'
+  assert(peer_status(peer_a).id==nil,'a different sender saw delivery status')
+  probe.sender_id=send.from.id
+  probe.recipient_id='01ARZ3NDEKTSV4RRFFQ69G5FAA'
+  assert(peer_status(peer_a).id==nil,'a different recipient retrieved delivery status')
+  probe.recipient_id=agent.id
   local original=mail.inbox(agent.id,{reader_id=agent.id,only=root_id})
   assert(original:find(send.text,1,true) and original:find(send.subject,1,true),'exact target did not read its mail')
+  assert(peer_status(peer_a).is_read==1,'peer delivery status missed the Inbox read')
   assert(#assert(db:query('SELECT message_id FROM read_receipt_intents WHERE message_id=?',{root_id}))==0,
     'threaded peer mail must not use the legacy receipt route')
   send.text='changed'
@@ -191,6 +205,13 @@ local function peer_thread_cases()
   local followup=assert(mail.operator_message(agent.id,continued.id))
   local envelope=remuda.json.decode(followup.envelope)
   assert(envelope.in_reply_to==root_id and envelope.references[1]==root_id and followup.body==continued.text)
+  assert(mail.finish_inline_refusal({
+    recipient=agent.id, message_id=continued.id, instance_id=agent.instance_id,
+  },'no_route')==1)
+  probe.id=continued.id
+  local terminal=peer_status(peer_a)
+  assert(terminal.input=='inbox_only' and terminal.inline_refusal=='no_route' and terminal.body==nil)
+  assert(peer_status(peer_b).inline_refusal==nil, 'an unrelated peer saw the refusal reason')
 
   local owner=config.configured_owner()
   local parent_id=mail.new_message_id()
@@ -464,6 +485,174 @@ local function managed_peer_reply_cases(run)
   cluster.nodes, cluster._peer_inbox_validate = nodes, validate
 end
 
+local function inline_burst_case(sender_agent, waiting_agent, other_agent)
+  local inline, config = remuda._butler_inline_mail, remuda._butler_inline_mail_config
+  local original_receiver = config.receiver
+  local first, second, other, ready
+  local offered = {}
+  config.receiver = {offer = function(_, _, id, render, reserve)
+    if id ~= first and id ~= second and id ~= other then return 'definitely_not_written' end
+    offered[#offered + 1] = id
+    local text, mode = render(2048)
+    assert(reserve(text, mode))
+    if id == first then
+      return 'pending', mode, nil, {poll = function() return ready and 'submitted' or 'awaiting' end}
+    end
+    return 'submitted', mode
+  end}
+  drain_inline_offers()
+
+  local function send(to, body)
+    return assert(remuda._butler_send(sender_agent.alias, to.alias, body):match('^queued (%S+)'))
+  end
+  first = send(waiting_agent, 'First message to the waiting agent')
+  second = send(waiting_agent, 'Second message to the waiting agent')
+  other = send(other_agent, 'Message for a different agent')
+  inline.tick()
+  inline.poll()
+  inline.tick()
+  assert(mail.inline_offer_pending(waiting_agent.id, second), 'a busy input attempt discarded the next offer')
+  assert(#offered == 2 and offered[1] == first and offered[2] == other,
+    'a waiting agent delayed delivery to a different agent')
+  inline.tick()
+  assert(#offered == 2, 'the next offer started before the first attempt settled')
+  ready = true
+  inline.poll()
+  inline.tick()
+  inline.tick()
+  assert(#offered == 3 and offered[3] == second, 'the next offer was not delivered exactly once')
+  assert(not mail.inline_offer_pending(waiting_agent.id, second) and mail.is_unread(waiting_agent.id, second),
+    'a terminal submission must settle its offer and keep the Inbox copy unread')
+  config.receiver = original_receiver
+end
+
+
+local function inline_retry_case(sender_agent, waiting_agent, other_agent)
+  local inline, config = remuda._butler_inline_mail, remuda._butler_inline_mail_config
+  local receiver, clock = config.receiver, config.now
+  local epoch, calls, outcomes, reasons = os.time(), {}, {}, {}
+  config.now = function() return epoch end
+  config.receiver = {offer = function(_, _, id, render, reserve)
+    local expected = outcomes[id]
+    if not expected then return 'definitely_not_written' end
+    calls[id] = (calls[id] or 0) + 1
+    assert(reserve(render(2048)))
+    local reason = reasons[id] or (expected[2] and 'host_refused' or 'input_observer_busy')
+    return expected[calls[id]] or expected[#expected], 'full', reason
+  end}
+  drain_inline_offers()
+  local function send(to, body, sequence)
+    local id = assert(remuda._butler_send(sender_agent.alias, to.alias, body):match('^queued (%S+)'))
+    outcomes[id] = sequence
+    return id
+  end
+  local function status(id, expected)
+    local caller = {kind='session', session=sender_agent.session_name, instance_id=sender_agent.instance_id}
+    local result = remuda._butler_command_run('mail-status', {'mail-status', id}, caller)
+    assert(result:find(expected, 1, true), result)
+    return result
+  end
+  local first = send(waiting_agent, 'Deferred first mail', {'definitely_not_written', 'submitted'})
+  status(first, 'Inbox stored; input queued; unread')
+  local second = send(waiting_agent, 'Later mail', {'submitted'})
+  local other = send(other_agent, 'Independent mail', {'submitted'})
+  inline.tick()
+  assert(mail.inline_offer_pending(waiting_agent.id, first), 'certified transient refusal discarded the offer')
+  status(first, 'Inbox stored; input retry scheduled; unread')
+  inline.tick()
+  assert(calls[first] == 1 and not calls[second] and calls[other] == 1, 'deferred head did not isolate its mailbox')
+  epoch = epoch + 60
+  inline.tick()
+  inline.tick()
+  assert(calls[first] == 2 and calls[second] == 1, 'successful retry did not preserve recipient FIFO')
+  assert(mail.is_unread(waiting_agent.id, first), 'terminal submission guessed a read receipt')
+  status(first, 'Inbox stored; input submitted; unread')
+  assert(not mail.local_delivery_status(first, other_agent.id), 'another agent can inspect the sent mail')
+
+  local read = send(waiting_agent, 'Read from Inbox while deferred', {'definitely_not_written', 'submitted'})
+  inline.tick()
+  mail.inbox(waiting_agent.id, {only=read})
+  epoch = epoch + 60
+  inline.tick()
+  assert(calls[read] == 1 and not mail.inline_offer_pending(waiting_agent.id, read), 'read mail was retried')
+  status(read, 'marked read')
+
+  local uncertain = send(waiting_agent, 'Lost input response', {'uncertain', 'submitted'})
+  inline.tick()
+  local exhausted = send(waiting_agent, 'Always refused before writing', {'definitely_not_written'})
+  inline.tick()
+  for _ = 1, 8 do
+    epoch = epoch + 60
+    inline.tick()
+  end
+  assert(calls[uncertain] == 1 and mail.inline_reserved(waiting_agent.id, uncertain), 'uncertain write was retried')
+  status(uncertain, 'input outcome unconfirmed; unread')
+  status(uncertain, 'Recipient can open the original: remuda butler inbox ' .. uncertain)
+  assert(calls[exhausted] == 4 and not mail.inline_offer_pending(waiting_agent.id, exhausted)
+    and mail.is_unread(waiting_agent.id, exhausted), 'retry budget must end with one unread Inbox copy')
+  status(exhausted, 'no input was written (retry limit reached)')
+  assert(mail.inbox(waiting_agent.id, {only=exhausted}):find('Always refused before writing',1,true))
+  status(exhausted, 'marked read')
+  local legacy = send(other_agent, 'Retained host is incompatible', {'definitely_not_written'})
+  reasons[legacy] = 'host_inline_unsupported'
+  inline.tick()
+  epoch = epoch + 60
+  inline.tick()
+  assert(calls[legacy] == 1 and not mail.inline_offer_pending(other_agent.id, legacy)
+    and mail.is_unread(other_agent.id, legacy), 'incompatible host queued a futile retry or lost the mail')
+  local legacy_status = status(legacy, 'the session host does not support guarded input')
+  assert(legacy_status:find('remuda butler inbox ' .. legacy, 1, true), legacy_status)
+  assert(mail.inbox(other_agent.id, {only=legacy}):find('Retained host is incompatible', 1, true))
+  config.receiver, config.now = receiver, clock
+end
+
+local function inline_observation_case(sender, target)
+  local inline, config = remuda._butler_inline_mail, remuda._butler_inline_mail_config
+  local receiver, recover, clock = config.receiver, remuda._inline_input_recover, config.now
+  local epoch, writes, checks = os.time(), {}, {}
+  local report, verdict
+  config.now = function() return epoch end
+  for _ = 1, 12 do inline.poll() end
+  config.receiver = {offer=function(_, _, id, render, reserve, _, still_unread)
+    if id ~= report then return 'definitely_not_written' end
+    local token = assert(reserve(render(2048)))
+    assert(still_unread(target.session_name), 'test could not record the original PTY admission')
+    assert(not writes[id], 'a disputed write was offered again')
+    writes[id] = token
+    return 'pending', 'full', nil, {poll=function() return 'uncertain' end}
+  end}
+  remuda._inline_input_recover = function(session, instance, token)
+    assert(session == target.session_name and instance == target.instance_id and token == writes[report],
+      'late observation must reuse the original host token and instance')
+    checks[token] = (checks[token] or 0) + 1
+    return {poll=function() return verdict end}
+  end
+  for _, outcome in ipairs({'submitted', 'definitely_not_written', 'uncertain'}) do
+    verdict = outcome
+    report = assert(remuda._butler_send(sender.alias, target.alias,
+      'observe lost response ' .. outcome):match('^queued (%S+)'))
+    inline.tick()
+    inline.poll()
+    assert(mail.inline_reserved(target.id, report))
+    local token = assert(writes[report])
+    assert(checks[token] == nil, 'a late check should wait for the host result')
+    epoch = epoch + 60
+    for _ = 1, 6 do inline.poll(); inline.tick() end
+    assert(checks[token] == 1, 'an uncertain response must get one read-only host check')
+    assert(mail.is_unread(target.id, report), 'host observation guessed an Inbox read')
+    local status = assert(mail.local_delivery_status(report, sender.id))
+    if outcome == 'submitted' then
+      assert(status:find('input submitted; unread',1,true), status)
+    elseif outcome == 'definitely_not_written' then
+      assert(not mail.inline_reserved(target.id, report), 'a certified refusal must allow safe Inbox retrieval')
+      assert(status:find('input was refused before writing',1,true), status)
+    else
+      assert(mail.inline_reserved(target.id, report) and status:find('input outcome unconfirmed',1,true), status)
+    end
+  end
+  config.receiver, remuda._inline_input_recover, config.now = receiver, recover, clock
+end
+
 local function group_mail_cases()
   local run=remuda._butler_operator_mail
   local marker=os.getenv('XDG_DATA_HOME')..'/group-mail.json'
@@ -483,6 +672,9 @@ local function group_mail_cases()
   local agents=remuda._butler_bus.agents
   local a,b,c=agents.butler,agents['group-cc'],agents['group-outsider']
   assert(a.instance_id and b.instance_id and c.instance_id,'group fixture needs exact registrations')
+  inline_burst_case(c, a, b)
+  inline_retry_case(c, a, b)
+  inline_observation_case(c, a)
   local recipients=remuda.json.array({
     {role='to',session=a.session_name,instance_id=a.instance_id},
     {role='cc',session=b.session_name,instance_id=b.instance_id},

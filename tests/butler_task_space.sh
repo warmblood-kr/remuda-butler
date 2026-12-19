@@ -77,7 +77,7 @@ guide=$(task guide "$id" alpha "Only product A")
 other=$(task guide "$second" beta "Only product B")
 task apply "$id" "$pattern" "$guide"
 task apply "$second" "$pattern" "$other"
-task browse "$second" | grep 'Only product B'
+task browse "$second" | grep 'Only product B' | grep 'pattern_hash' | grep 'guide_hash'
 if task browse "$id" | grep -F 'Only product B'; then exit 1; fi
 repo="$T/work"
 git init -q "$repo"
@@ -107,6 +107,22 @@ run=$(task resume "$id" developer "$token")
 [[ "$run" == task-* && "$run" == "$(task resume "$id" developer "$token")" ]]
 task preview "$id" developer | grep -F "$run"
 member_task "$run" "'mine'" | grep -F "$id"
+plain=$(task create "First local task" | awk '{print $1}')
+mkdir "$T/plain"
+attempt=$(r -e "local id=remuda._butler_new_ulid(); local db=remuda.butler.task_roles.db()
+  assert(db:exec([[INSERT INTO task_runs(id,task,role,rev,alias) VALUES(?,?,?,?,?)]],
+  {id,'$plain','assistant','old','task-'..id:lower()})); return id")
+if task reconcile "$plain" assistant wrong; then exit 1; fi
+task reconcile "$plain" assistant "$attempt" | grep 'No active session'
+for attempt in 1 2; do task start "$plain" "$T/plain" codex "Check local setup"; done
+task browse "$plain" | grep -F 'Check local setup' | grep -F '"status":"running"'
+if task start "$plain" "$T/plain" codex "Different request"; then exit 1; fi
+[[ $(task browse "$plain" | grep -o '"status":"running"' | wc -l) -eq 1 ]]
+task complete "$plain"
+plain_rev=$(task browse "$plain" | sed -n 's/.*"revision":"\([^"]*\)".*/\1/p')
+if task retire "$plain" assistant "$plain_rev"; then exit 1; fi
+[[ -d "$T/plain" ]]
+if member_task alice "'browse','$plain'" | grep 'Check local setup'; then exit 1; fi
 first=$(printf 'v1' | task save "$id" notes.md -)
 [[ $(r vfs get "$first" --local) == v1 ]]
 if printf 'oops' | task save "$id" ../bad -; then exit 1; fi
@@ -119,6 +135,8 @@ printf 'changed' > "$T/change"
 r vfs put "$T/change" "$first" || [[ $? == 75 ]]
 [[ $(r vfs get "$first" --local) == changed ]]
 task browse "$id" | grep "Changed since review"
+copy=$(task browse "$id" | sed -n 's/.*"copies":\["\([^"]*\)"\].*/\1/p')
+[[ "$copy" == */.task/reviews/* && $(r vfs get "$copy" --local) == v1 ]]
 if task retire "$id" developer "$rev"; then exit 1; fi
 task reopen "$id"
 latest=$(printf 'v2' | task save "$id" notes.md -)

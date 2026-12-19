@@ -45,14 +45,25 @@ builders.codex = function(spec)
   if spec.model and spec.model ~= "" then argv[#argv + 1] = "--model"; argv[#argv + 1] = spec.model end
   -- Additive native flag: the core launcher binds and publishes after its
   -- owning-request capture. Old/off launches keep the exact previous argv.
-  if type(spec.native) == "table" and spec.native.mode == "native"
-      and spec.native.kind == "codex" and type(spec.native.binding) == "string" then
+  local owned = type(spec.native) == "table" and spec.native.mode == "native"
+    and spec.native.kind == "codex" and type(spec.native.binding) == "string"
+  if owned then
     argv[#argv + 1] = "--binding"; argv[#argv + 1] = spec.native.binding
+  end
+  if spec.resume_session ~= nil then
+    local provider = remuda.butler and remuda.butler.native_codex
+    if not owned or not provider or not provider.valid_thread(spec.resume_session) then
+      error("Codex recovery requires an owned native launch and an exact thread ID", 0)
+    end
+    argv[#argv + 1] = "--resume-thread"; argv[#argv + 1] = spec.resume_session
   end
   local profile = { sandbox = spec.sandbox, writable = spec.writable }
   local wants_profile = profile.sandbox ~= nil or (profile.writable and #profile.writable > 0)
   if not spec.token and not wants_profile then return argv end
   if not remuda._butler_codex_config_ok() then
+    if spec.resume_session ~= nil then
+      error("Codex recovery cannot restore the member MCP configuration.\nNext: remuda upgrade, then retry", 0)
+    end
     if wants_profile then
       error("this core cannot pass a sandbox profile to Codex (`_codex_tui` lacks -c KEY=VALUE).\nNext: remuda upgrade, then retry", 0)
     end

@@ -124,8 +124,9 @@ jobs:
 
   sqlite-contract:
     runs-on: ubuntu-latest
-    # Includes the pinned Core build, full task relaunch and relay migration.
-    timeout-minutes: 5
+    # The isolated task lifecycle took 216s plus a 45s build on Linux.
+    # Keep it concurrent with independent mailbox checks and allow cold builds.
+    timeout-minutes: 8
     env:
       REMUDA_SQL_CORE_REF: 0f0e5898361abbb2112ae2390a3596c069e49403
       REMUDA_REQUIRE_CONVERSATION: "1"
@@ -150,14 +151,16 @@ jobs:
         env:
           REMUDA_BIN: ${{ github.workspace }}/remuda-sqlite-core/target/debug/remuda
         run: |
+          bash tests/butler_task_space.sh &
+          task_suite=$!
           bash tests/butler_simple_inbox_acceptance.sh
           bash tests/butler_task_handoff.sh
-          bash tests/butler_task_space.sh
           bash tests/butler_inbox_db_loss.sh
           bash tests/inbox_shadow_open.sh
           bash tests/matrix_inbox_e2e.sh
           bash tests/relay_intake_shadow.sh
           bash tests/relay_0003_upgrade.sh
+          wait "$task_suite"
 
   sqlite-liveness:
     runs-on: ubuntu-latest
@@ -180,7 +183,10 @@ jobs:
         working-directory: remuda-liveness-core
         run: |
           git rev-parse HEAD
-          cargo build --locked -p remuda-node --bin remuda --bin remuda-daemon --bin remuda-session-host
+          # Exercise real admission deadlines with an optimized daemon and host.
+          # Keep dependencies cached and retain debug assertions.
+          cargo build --locked --config 'profile.dev.package.remuda-node.opt-level=1' \
+            -p remuda-node --bin remuda --bin remuda-daemon --bin remuda-session-host
       - name: Check SQLite and PTY liveness over actual member MCP
         env:
           REMUDA_BIN: ${{ github.workspace }}/remuda-liveness-core/target/debug/remuda

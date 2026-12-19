@@ -77,6 +77,12 @@ builders.claude = function(spec)
     end
   end
   local argv = { "claude" }
+  if spec.resume_session ~= nil then
+    local status_hook = remuda.butler and remuda.butler.status_hook
+    local id = status_hook and status_hook.conversation_id(spec.resume_session)
+    if not id then error("Claude resume requires its exact conversation UUID", 0) end
+    argv[#argv + 1] = "--resume"; argv[#argv + 1] = id
+  end
   local config = remuda._butler_compaction_config or {}
   local configured = remuda._butler_claude_autocompact
     or os.getenv("REMUDA_BUTLER_CLAUDE_AUTOCOMPACT") or config.claude_autocompact or "600k"
