@@ -47,6 +47,12 @@ local function active(run)
   return agent
 end
 
+function M.verified(id,role,run_id)
+  local run = latest(id,role)
+  assert(run and run.id==run_id and active(run), "Check the current role execution")
+  return run
+end
+
 local function save(v,c)
   local rev = remuda._butler_new_ulid()
   assert(db():exec("INSERT OR REPLACE INTO task_execution VALUES(?,?,?,?)",
@@ -253,6 +259,7 @@ function M.list(id)
     local status = not known and "check session" or agent and "running" or "inactive"
     result[#result+1] = {role=row.role, workspace=workspace, revision=row.rev,
       approval=approval(id,row.role,row.rev,team),last=known and agent and agent.session_name or run and run.alias, status=status,
+      run=known and agent and run and agent.id==run.member and run.id or nil,
       attempt=run and run.state=="starting" and run.id or nil,
       instance=known and agent and agent.instance_id or nil, executor=known and agent and agent.id or nil}
   end

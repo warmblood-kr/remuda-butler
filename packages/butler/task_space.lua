@@ -222,6 +222,10 @@ local function retire(v)
 end
 
 local actions = {
+  queue = open_role(remuda.butler.task_review.queue),
+  invite = open_role(remuda.butler.task_review.invite),
+  take = open_role(remuda.butler.task_review.take),
+  answer = open_role(remuda.butler.task_review.answer),
   record = open_role(remuda.butler.task_journal.record),
   start = open_role(function(v)
     local message = execution.start(v)
@@ -267,6 +271,10 @@ local function spec(about, ...)
 end
 
 M.spec = {name = "remuda butler task", verbs = {
+  queue = spec("Mark a note for later review without sharing it", "ID","ENTRY","ROLE"),
+  invite = spec("Invite one verified execution to review a note", "ID","ENTRY","ROLE","RUN"),
+  take = spec("Accept and read a review as its recipient", "ID","ENTRY","RUN"),
+  answer = spec("Answer an accepted question", "ID","ENTRY","RUN","TEXT"),
   record = spec("Save a private operator entry using the browse ticket", "ID","ENTRY","TEXT"),
   start = spec("Start a local task in an existing folder", "ID","DIR","KIND","TEXT"),
   reconcile = spec("Check an interrupted launch without repeating it", "ID","ROLE","ATTEMPT"),
@@ -316,7 +324,7 @@ function M.cli(report, principal, stdin)
     return remuda.fail("Unknown Butler caller", 1)
   end
   local shared = {create=true, list=true, mine=true, browse=true, show=true, recall=true,
-    save=true, context=true, accept=true}
+    take=true, answer=true, save=true, context=true, accept=true}
   if principal.tag ~= "operator" and not shared[report.verb] then
     return remuda.fail("This task action requires the local operator", 1)
   end

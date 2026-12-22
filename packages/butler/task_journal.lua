@@ -20,6 +20,12 @@ end
 function M.list(id)
   local rows = assert(db():query([[SELECT entry,body FROM task_journal
     WHERE task=? ORDER BY rowid DESC LIMIT 50]], {id}))
+  local lookup = {}
+  for _,row in ipairs(rows) do lookup[row.entry] = row end
+  for _,review in ipairs(remuda.butler.task_review.reviews(id)) do
+    local row = lookup[review.entry]
+    if row and not row.review then row.review = review end
+  end
   return {ticket=remuda._butler_new_ulid(), entries=remuda.json.array(rows)}
 end
 remuda.butler.task_journal = M

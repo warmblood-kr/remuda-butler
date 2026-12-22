@@ -35,7 +35,7 @@ msg=$(r butler send alice "private brief" | awk '/^queued / {print $2}')
 task link "$id" developer "$msg"
 # Use actual registered identities at the Lua action boundary.
 member_task() {
-  r -e "local a=remuda._butler_bus.agents['$1']; local m=remuda.butler.task_space; return m.cli(remuda.cli.parse(m.spec,{$2}),{tag='member',id=a.id})"
+  r -e "local a=remuda._butler_bus.agents['$1']; local m=remuda.butler.task_space; return m.cli(remuda.cli.parse(m.spec,{$2}),{tag='member',id=a.id,instance_id=a.instance_id})"
 }
 ticket=$(task browse "$second" | python3 -c 'import json,sys; print(json.load(sys.stdin)["journal"]["ticket"])')
 for i in 1 2; do task record "$second" "$ticket" "private reminder"; done
@@ -114,6 +114,18 @@ run=$(task resume "$id" developer "$token")
 [[ "$run" == task-* && "$run" == "$(task resume "$id" developer "$token")" ]]
 task preview "$id" developer | grep -F "$run"
 member_task "$run" "'mine'" | grep -F "$id"
+review_run=$(task browse "$id" | python3 -c 'import json,sys;print(json.load(sys.stdin)["executions"][0]["run"])')
+task record "$id" "$ticket" "why did installation fail?"
+task queue "$id" "$ticket" developer
+if task queue "$id" "$ticket" reviewer; then exit 1; fi
+invite=$(task invite "$id" "$ticket" developer "$review_run")
+[[ "$invite" == "$(task invite "$id" "$ticket" developer "$review_run")" ]]
+if member_task alice "'take','$id','$ticket','$review_run'"; then exit 1; fi
+if member_task "$run" "'answer','$id','$ticket','$review_run','too soon'"; then exit 1; fi
+member_task "$run" "'take','$id','$ticket','$review_run'" | grep -F 'why did installation fail?'
+for i in 1 2; do member_task "$run" "'answer','$id','$ticket','$review_run','See log line 24'"; done
+if member_task "$run" "'answer','$id','$ticket','$review_run','overwrite'"; then exit 1; fi
+task browse "$id" | grep -F 'See log line 24'
 plain=$(task create "First local task" | awk '{print $1}')
 mkdir "$T/plain"
 attempt=$(r -e "local id=remuda._butler_new_ulid(); local db=remuda.butler.task_roles.db()
@@ -186,6 +198,8 @@ replacement=$(task resume "$id" developer "$token")
 [[ "$replacement" == task-* && "$replacement" != "$run" ]]
 member_task "$replacement" "'mine'" | grep -F "$id"
 task preview "$id" developer | grep -F "$replacement"
+task browse "$id" | grep -F 'See log line 24'
+if member_task "$replacement" "'take','$id','$ticket','$review_run'"; then exit 1; fi
 task preview "$id" developer | grep -F 'Only product A'
 [[ $(r ls --json | grep -o 'task-[a-z0-9]*' | sort -u | wc -l) -eq 1 ]]
 task show "$id" | grep -F "$first"
