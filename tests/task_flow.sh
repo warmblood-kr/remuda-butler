@@ -130,8 +130,14 @@ member "$guided" assistant "$writer" "'take','$guided','$revision','$writer'" | 
 member "$guided" assistant "$writer" "'answer','$guided','$revision','$writer','Final draft Thursday at 2pm'"
 final=$(r -e 'return remuda._butler_new_ulid()')
 task adopt "$guided" "$final" "$revision" "$writer" "$decision" 'Use the approved time'
-printf 'Final draft Thursday at 2pm'  | task save "$guided" draft.md -
-task complete "$guided"
+printf 'Earlier draft' | task save "$guided" draft.md -
+artifact=$(printf 'Final draft Thursday at 2pm' | task save "$guided" draft.md -)
+file=${artifact#remuda:///}
+read -r ver sha <<< "$(r -e "local x=remuda.vfs.stat('$artifact'); return x.version..' '..x.sha256")"
+if task finish "$guided" "$final" "$file" "$ver" wrong; then exit 1; fi
+if task finish "$guided" "$decision" "$file" "$ver" "$sha"; then exit 1; fi
+task finish "$guided" "$final" "$file" "$ver" "$sha"
+task browse "$guided" | grep -q '"result":{'
 if task record "$guided" "$key" 'closed'; then exit 1; fi
 r -e 'remuda._butler_reconcile = function() end; for _, s in ipairs(remuda.ls()) do pcall(remuda.close, s.name) end'
 r stop -f
@@ -146,6 +152,7 @@ page=$(task browse "$guided")
 task browse | grep -q 'Check dates'
 
 task reopen "$guided"
+task browse "$guided" | grep -q '"result":{'
 [[ $(run_for "$guided" assistant) == "$writer" ]]
 r -e 'remuda._butler_agent_builders.codex=function() return {"/bin/sh","-c","sleep 120"} end'
 follow=$(r -e 'return remuda._butler_new_ulid()')

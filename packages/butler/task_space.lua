@@ -189,8 +189,11 @@ local function browse(id, principal, before)
     name=item.title
   end
   local head, _, reviewed, archive = history.load(path)
-  local files = {}
+  local files,versions = {},{}
   for _, row in ipairs(check(remuda.vfs.list(path .. "artifacts/"))) do
+    if operator and row["local"] and #row.conflicts==0 then
+      versions[#versions+1]={path=row.path,version=tostring(row.version),sha=row.sha256}
+    end
     files[#files + 1] = "remuda:///" .. row.path
   end
   local bindings = {}
@@ -213,6 +216,8 @@ local function browse(id, principal, before)
     role_folders = principal.tag == "operator" or nil,
     journal = principal.tag == "operator" and remuda.butler.task_evidence.attach(id,remuda.butler.task_journal.list(id,before)) or nil,
     copies = ok and copies or nil,
+    versions=operator and remuda.json.array(versions) or nil,
+    result=operator and ok and remuda.butler.task_journal.result(id,archive,reviewed,copies) or nil,
     patterns = principal.tag == "operator" and remuda.butler.task_team.versions("teams") or nil,
     guides = principal.tag == "operator" and remuda.butler.task_team.versions("projects") or nil,
     team = principal.tag == "operator" and remuda.butler.task_team.get(id) or nil,
@@ -304,6 +309,11 @@ local actions = {
     check(v.INPUT == "-", "Use - to read the artifact from stdin")
     return save(v.ID, v.NAME, stdin)
   end,
+  finish = open_role(function(v)
+    return history.transition(existing(v.ID),"completed",write,function(event)
+      remuda.butler.task_journal.pin(v,event)
+    end)
+  end),
   complete = function(v) return history.transition(existing(v.ID), "completed", write) end,
   reopen = function(v) return history.transition(existing(v.ID), "open", write) end,
 }
@@ -365,6 +375,7 @@ M.spec = {name = "remuda butler task", verbs = {
   link = spec("Link an original operator assignment", "ID", "ROLE", "MESSAGE"),
   recall = spec("Read a linked assignment or operator thread", "ID", "MESSAGE", "BEFORE?"),
   save = spec("Save a new artifact version from stdin using -", "ID", "NAME", "INPUT"),
+  finish = spec("Complete with this reviewed file", "ID","DECISION","FILE","VERSION","SHA"),
   complete = spec("Record completion and the artifact inventory", "ID"),
   reopen = spec("Reopen without replaying messages", "ID"),
 }}

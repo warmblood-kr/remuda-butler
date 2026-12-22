@@ -101,12 +101,13 @@ function M.compare(path, reviewed)
   return changes
 end
 
-function M.transition(path, state, write)
+function M.transition(path, state, write, prepare)
   local head, events = M.load(path)
   if head.state == state then return state .. "  " .. path end
   assert(#events < 256, "Task history needs compaction")
   local event = {parent = head.id, id = remuda._butler_new_ulid(), state = state, at = os.time()}
   if state == "completed" then inventory(path,event,write) end
+  if prepare then prepare(event) end
   local body = remuda.json.encode(event)
   assert(#body <= 65536, "Artifact inventory too large")
   write(path .. ".task/events/" .. event.id .. ".json", body)
