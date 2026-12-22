@@ -1,10 +1,21 @@
 -- Operator records stay in local SQLite, never in the replicated Task manifest.
 local M = {}
+local initialized
 local function db()
   local store = remuda.butler.task_roles.db()
+  if initialized == store then return store end
   assert(store:exec([[CREATE TABLE IF NOT EXISTS task_journal (
     task TEXT, entry TEXT, body TEXT, PRIMARY KEY(task,entry))]], {}))
+  assert(store:exec([[CREATE TABLE IF NOT EXISTS task_reviews (
+    task TEXT, entry TEXT, role TEXT, run TEXT, invitation TEXT DEFAULT '',
+    accepted INTEGER DEFAULT 0, answer TEXT DEFAULT '', PRIMARY KEY(task,entry,run))]], {}))
+  initialized = store
   return store
+end
+M.db = db
+
+function M.check_text(text)
+  assert(#text <= 4096 and text:match("%S"), "Write up to 4096 bytes")
 end
 
 function M.body(v)
@@ -14,7 +25,7 @@ end
 
 function M.record(v)
   assert(remuda._butler_identity.is_ulid(v.ENTRY), "Use the entry key from task browse")
-  assert(#v.TEXT <= 4096 and v.TEXT:match("%S"), "Write up to 4096 bytes")
+  M.check_text(v.TEXT)
   local store = db()
   assert(store:exec("INSERT OR IGNORE INTO task_journal VALUES(?,?,?)",{v.ID,v.ENTRY,v.TEXT}))
   assert(M.body(v) == v.TEXT, "Entry already used. Refresh the task.")
@@ -38,9 +49,15 @@ local function item(row)
   return result
 end
 
+local function pending_count(store,id)
+  local result = assert(store:query([[SELECT count(*) AS pending FROM task_reviews WHERE answer=''
+    AND rowid IN (SELECT max(rowid) FROM task_reviews WHERE task=? GROUP BY entry)]], {id}))
+  return tonumber(result[1].pending)
+end
+
 function M.list(id,before)
   local store = db()
-  local pending = remuda.butler.task_review.pending(id)
+  local pending = pending_count(store,id)
   local rows = assert(store:query([[SELECT j.entry,j.body,r.role,r.run,r.invitation,r.accepted,r.answer,
       r.rowid IS NOT NULL AS has_review
     FROM task_journal j LEFT JOIN task_reviews r ON r.rowid=(

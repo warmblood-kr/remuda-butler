@@ -138,6 +138,8 @@ task browse "$id" | grep -F '"pending":1'
 if task queue "$id" "$ticket" reviewer; then exit 1; fi
 invite=$(task invite "$id" "$ticket" developer "$review_run")
 [[ "$invite" == "$(task invite "$id" "$ticket" developer "$review_run")" ]]
+# The queue entry and its invitation count as one pending question.
+task browse "$id" | grep -F '"pending":1' | grep -F "$invite"
 if member_task alice "'take','$id','$ticket','$review_run'"; then exit 1; fi
 if member_task "$run" "'answer','$id','$ticket','$review_run','too soon'"; then exit 1; fi
 member_task "$run" "'take','$id','$ticket','$review_run'" | grep -F 'why did installation fail?'
