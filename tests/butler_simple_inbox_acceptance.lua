@@ -1663,7 +1663,57 @@ elseif phase==3 then
 else error('invalid phase') end
 managed_thread_storage_cases()
 thread_command_storage_cases()
-if phase==1 then thread_view_cases() end
+local function session_inbox_cases()
+  local run = assert(remuda._butler_session_inbox)
+  local bus = remuda._butler_bus
+  local name = 'qa-session-inbox'
+  remuda.new(name, {'sh', '-c', 'sleep 60'})
+  local instance
+  for _, row in ipairs(remuda.ls()) do if row.name == name then instance = row.instance_id end end
+  local registration = remuda._butler_identity.register_identity(name, 'codex', bus.agents.butler.id)
+  local agent = {id=registration.id, alias=name, session_name=name, instance_id=assert(instance), instance_binding=1}
+  bus.agents[name] = agent
+  local address = {host='local', id=agent.id, alias=name, session=name}
+  local operator = {host='local', id=os.getenv('REMUDA_BUTLER_OPERATOR_MAILBOX_ID'),
+    alias='operator', session='operator', kind='operator'}
+  local request = {kind='session_inbox', session=name, instance_id=instance}
+  assert(#run(request).messages == 0)
+  assert(not pcall(run, {session=name, instance_id='previous-instance'}))
+  local first = assert(mail.queue(sender, address, 'first incoming'))
+  for i=2,10 do assert(mail.queue(sender, address, 'incoming ' .. i)) end
+  local outgoing = assert(mail.queue(address, operator, 'outgoing only', nil, nil, nil, nil, nil, nil, nil, true))
+  local private = assert(mail.queue(sender, operator, 'operator only'))
+  local group = assert(mail.queue_logical(sender, {
+    {address=operator, role='to'}, {address=address, role='cc'},
+  }, 'forwarded cc', {subject='Forward', forward_of=first.id}))
+  local function receipt_count()
+    return assert(db:query('SELECT count(*) AS total FROM read_receipt_intents WHERE recipient=?',
+      {mail.storage_key(agent.id)}))[1].total
+  end
+  local before = receipt_count()
+  local latest = run(request)
+  assert(#latest.messages == 10 and latest.previous_before_seq and latest.messages[1].message_id == group.id)
+  assert(latest.messages[1].forward_of == first.id and latest.messages[1].is_read == false)
+  for _, item in ipairs(latest.messages) do assert(item.message_id ~= outgoing.id and item.message_id ~= private.id) end
+  request.before_seq = latest.previous_before_seq
+  local older = run(request)
+  assert(#older.messages == 1 and older.messages[1].message_id == first.id and not older.previous_before_seq)
+  assert(not older.messages[1].is_read and receipt_count() == before)
+  assert(mail.inbox(agent.id):find('first incoming', 1, true) and receipt_count() > before)
+  assert(run(request).messages[1].is_read)
+  local retained = {alias=name, session_name=name, id=agent.id, instance_id=instance}
+  bus.agents[name] = nil
+  bus.parked_agents = bus.parked_agents or {}
+  bus.parked_agents[name] = {id=agent.id, roster=retained, recovery={instance_id=instance}}
+  assert(run(request).messages[1].message_id == first.id)
+  bus.parked_agents[name] = nil
+  assert(not pcall(run, request), 'an exact instance also needs a retained Butler registration')
+  remuda.close(name)
+end
+if phase==1 then
+  thread_view_cases()
+  session_inbox_cases()
+end
 thread_transition_storage_cases()
 thread_command_idempotency_cases()
 return 'phase '..phase..' ok'

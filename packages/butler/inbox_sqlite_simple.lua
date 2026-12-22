@@ -532,6 +532,25 @@ function M.operator_page(db, operator, peer, cursor, limit, thread, backward)
   return db:query(sql .. (backward and ' ORDER BY seq DESC LIMIT ?' or ' ORDER BY seq LIMIT ?'), params)
 end
 
+-- Group deliveries record their mailbox role. Older rows omit it, so the
+-- local sender's copy counts only when the envelope also addresses that mailbox.
+function M.received_page(db, recipient, identity, before, limit)
+  return db:query([[SELECT seq, message_id, envelope, body, is_read FROM readable_inbox
+    WHERE recipient = ?1 AND seq < ?3
+      AND CASE json_extract(delivery, '$.role')
+        WHEN 'sent' THEN 0
+        WHEN 'to' THEN 1
+        WHEN 'cc' THEN 1
+        ELSE json_extract(envelope, '$.from.host') IS NOT 'local'
+          OR json_extract(envelope, '$.from.id') IS NOT ?2
+          OR EXISTS (SELECT 1 FROM json_each(envelope, '$.to') AS addr
+            WHERE json_extract(addr.value, '$.host') = 'local' AND json_extract(addr.value, '$.id') = ?2)
+          OR EXISTS (SELECT 1 FROM json_each(envelope, '$.cc') AS addr
+            WHERE json_extract(addr.value, '$.host') = 'local' AND json_extract(addr.value, '$.id') = ?2)
+      END
+    ORDER BY seq DESC LIMIT ?4]], {recipient, identity, before or math.maxinteger, limit})
+end
+
 -- Project committed incoming replies for the authorized operator without
 -- changing unread state. The first page is recent history.
 function M.operator_reply_events(db, operator, operator_id, after, limit)
