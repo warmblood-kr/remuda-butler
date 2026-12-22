@@ -176,6 +176,26 @@ function M.continue_from(v)
   return v.ENTRY
 end
 
+-- Aggregate the latest attempt per request without reading any Inbox content.
+function M.progress(items)
+  local index={}
+  for _,item in ipairs(items) do index[item.id]=item end
+  local rows=assert(db():query([[SELECT task,
+    CASE WHEN answer<>'' THEN 'answered' WHEN run='' THEN 'unsent'
+      WHEN accepted=1 THEN 'accepted' WHEN invitation='' THEN 'check delivery'
+      ELSE 'invited' END AS phase, count(*) AS n
+    FROM task_reviews WHERE rowid IN (
+      SELECT max(rowid) FROM task_reviews GROUP BY task,entry)
+    GROUP BY task,phase ORDER BY task,phase]],{}))
+  for _,row in ipairs(rows) do
+    local item=index[row.task]
+    if item and item.state=="open" then
+      local prefix=item.progress and item.progress.." · " or ""
+      item.progress=prefix..row.n.." "..row.phase
+    end
+  end
+end
+
 function M.list(id,before)
   local store = db()
   local pending = pending_count(store,id)

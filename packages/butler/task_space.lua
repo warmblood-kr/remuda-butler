@@ -178,6 +178,7 @@ local function browse(id, principal, before)
         local ok,head=pcall(history.load,root(item.id))
         item.state=ok and head.state or "Check history"
       end
+      remuda.butler.task_journal.progress(items)
     end
     return remuda.json.encode({tasks=remuda.json.array(items),choices=operator and remuda.butler.task_flow.choices() or nil,start_ticket=operator and remuda._butler_operator_inbox.enabled() and remuda._butler_new_ulid() or nil})
   end

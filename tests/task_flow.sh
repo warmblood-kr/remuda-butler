@@ -158,6 +158,7 @@ task browse "$guided" | grep -q "\"decision\":\"$final\""
 approval=$(r -e "return remuda.butler.task_execution.preview({ID='$guided',ROLE='assistant'}).approval")
 task activate "$guided" assistant "$approval" "$writer"
 newrun=$(run_for "$guided" assistant)
+task browse | grep -q '2 answered · 1 unsent'
 if member "$guided" assistant "$newrun" "'take','$guided','$follow','$newrun'"; then exit 1; fi
 sent=$(task invite "$guided" "$follow" assistant "$newrun")
 [[ $sent == "$(task invite "$guided" "$follow" assistant "$newrun")" ]]
