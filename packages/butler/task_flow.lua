@@ -90,7 +90,8 @@ local function resolve(kind,request)
   local pair=remuda.json.decode(method.body)
   for _,seat in ipairs(pair.roles) do
     if seat.role=="assistant" then
-      return seat.kind,request.."\n\nWriter instruction\n"..seat.prompt,pair
+      local skill=seat.skill and ("\nRequested skill: remuda:///butler/skills/"..seat.skill..".md") or ""
+      return seat.kind,request.."\n\nWriter instruction\n"..seat.prompt..skill,pair
     end
   end
   error("Missing writer")
@@ -157,8 +158,9 @@ function M.deliver(v,start)
   local kind,_,pair=resolve(row.kind,"")
   local team=remuda.butler.task_team.get(v.ID)
   if pair then
-    assert(team.route==pair.route and not team.instructions and #team.roles==#pair.roles,"Review the team again")
+    assert(team.route==pair.route and not team.instructions and not team.guidance and #team.roles==#pair.roles,"Review the team again")
     for i,seat in ipairs(pair.roles) do
+      assert(seat.skill==team.roles[i].skill,"Review the changed skill")
       for key,value in pairs(seat) do assert(team.roles[i][key]==value,"Review the changed role") end
     end
   else

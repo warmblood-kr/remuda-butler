@@ -20,6 +20,13 @@ local function db()
   assert(store:exec([[CREATE TABLE IF NOT EXISTS task_decisions (
     task TEXT, ticket TEXT, entry TEXT, run TEXT, reason TEXT, prior TEXT,
     PRIMARY KEY(task,ticket), UNIQUE(task,prior))]],{}))
+  assert(store:exec([[CREATE TABLE IF NOT EXISTS task_briefs (
+    task TEXT, entry TEXT, decision TEXT, role TEXT, body TEXT, PRIMARY KEY(task,entry))]],{}))
+  assert(store:exec([[CREATE TRIGGER IF NOT EXISTS task_brief_insert AFTER INSERT ON task_briefs
+    BEGIN
+      INSERT INTO task_journal VALUES(NEW.task,NEW.entry,NEW.body);
+      INSERT INTO task_reviews(task,entry,role,run) VALUES(NEW.task,NEW.entry,NEW.role,'');
+    END]],{}))
   initialized = store
   return store
 end
@@ -81,7 +88,7 @@ local function boundary(store,id,before)
 end
 
 local function item(row)
-  local result = {entry=row.entry,body=row.body,parent=row.parent,question=row.question,reply=row.reply}
+  local result = {decision=row.decision,entry=row.entry,body=row.body,parent=row.parent,question=row.question,reply=row.reply}
   if row.has_review==1 then
     result.review = {entry=row.entry,role=row.role,run=row.run,invitation=row.invitation,
       accepted=row.accepted,answer=row.answer}
@@ -131,16 +138,25 @@ function M.continue_from(v)
   local chosen=decisions(v.ID)[1]
   assert(chosen and chosen.ticket==v.DECISION,"Review the latest choice first")
   assert(remuda.butler.task_team.role(v.ID,v.ROLE),"Select an existing team role")
-  M.record(v)
-  return remuda.butler.task_review.queue(v)
+  assert(remuda._butler_identity.is_ulid(v.ENTRY),"Use a fresh note ticket")
+  M.check_text(v.TEXT)
+  local store=db()
+  local prior=assert(store:query("SELECT * FROM task_briefs WHERE task=? AND entry=?",{v.ID,v.ENTRY}))[1]
+  if prior then
+    assert(prior.decision==v.DECISION and prior.role==v.ROLE and prior.body==v.TEXT,"This note changed")
+    return v.ENTRY
+  end
+  assert(store:exec("INSERT INTO task_briefs VALUES(?,?,?,?,?)",{v.ID,v.ENTRY,v.DECISION,v.ROLE,v.TEXT}))
+  return v.ENTRY
 end
 
 function M.list(id,before)
   local store = db()
   local pending = pending_count(store,id)
-  local rows = assert(store:query([[SELECT j.entry,j.body,f.parent,q.body AS question,a.answer AS reply,r.role,r.run,r.invitation,r.accepted,r.answer,
+  local rows = assert(store:query([[SELECT j.entry,j.body,b.decision,f.parent,q.body AS question,a.answer AS reply,r.role,r.run,r.invitation,r.accepted,r.answer,
       r.rowid IS NOT NULL AS has_review
     FROM task_journal j
+    LEFT JOIN task_briefs b ON b.task=j.task AND b.entry=j.entry
     LEFT JOIN task_followups f ON f.task=j.task AND f.entry=j.entry
     LEFT JOIN task_journal q ON q.task=f.task AND q.entry=f.parent
     LEFT JOIN task_reviews a ON a.rowid=(SELECT max(rowid) FROM task_reviews WHERE task=f.task AND entry=f.parent)

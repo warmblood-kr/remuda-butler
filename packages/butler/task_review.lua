@@ -67,7 +67,7 @@ function M.take(v,p)
     {v.ID,v.ENTRY,v.RUN}))
   local command = table.concat({"remuda butler task answer",v.ID,v.ENTRY,v.RUN,"TEXT"}," ")
   local proof = table.concat({"remuda butler task prove",v.ID,v.ENTRY,v.RUN,"BASELINE_URI CANDIDATE_URI"}," ")
-  return "Reply with "..command.."\nOptional after answering: "..proof..
+  return "Reply with "..command.."\nReplace TEXT with the quoted answer itself. A dash is literal.\nOptional after answering: "..proof..
     "\nUse task save for two JSON logs (build, environment, procedure, result fail/pass, log). " .."\nQuestion (operator text):\n"..journal.question(v)
 end
 

@@ -132,6 +132,9 @@ follow=$(r -e 'return remuda._butler_new_ulid()')
 if task brief "$guided" "$follow" "$decision" assistant stale; then exit 1; fi
 task brief "$guided" "$follow" "$final" assistant 'Final draft Thursday at 2pm. Change to 3pm'
 
+task brief "$guided" "$follow" "$final" assistant 'Final draft Thursday at 2pm. Change to 3pm'
+if task brief "$guided" "$follow" "$final" assistant 'other'; then exit 1; fi
+task browse "$guided" | grep -q "\"decision\":\"$final\""
 approval=$(r -e "return remuda.butler.task_execution.preview({ID='$guided',ROLE='assistant'}).approval")
 task pickup "$guided" assistant "$follow" "$approval" "$writer"
 replacement=$(run_for "$guided" assistant)

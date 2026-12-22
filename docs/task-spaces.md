@@ -20,7 +20,9 @@ separate local ownership and preservation checks even after completion.
 
 ## From a first draft to a reusable review
 
-In the local Browser choose **Drive → Tasks → New task**. With a configured
+Open **Tasks** from the local desktop sidebar or **Drive → Tasks**.
+An empty list offers the first input directly. For later work choose
+**New task**. With a configured
 operator Inbox, enter one request and choose **Start with Codex**. Use
 **Agent, guidance and team…** for Claude Code, OpenCode, or a saved method.
 You need an installed, signed-in agent. Your request goes to the selected
@@ -28,7 +30,9 @@ writer. The local list uses a short excerpt, while Drive gets a generic title
 and assignment references. Existing folders are untouched. A dedicated working
 directory does not restrict an agent's OS permissions.
 
-Use **Refresh** to check for registration and replies. If the agent is slow,
+The open task checks for the first response and outstanding invitations.
+Reading does not submit another request. Use **Refresh** to check manually,
+including after registration. If the agent is slow,
 **Deliver saved request** becomes available for the exact registered writer.
 Check the Inbox before attempting any uncertain operation. **Copy message**
 copies the displayed message. A queued request is not an answer.
@@ -46,6 +50,46 @@ copies the displayed message. A queued request is not an answer.
   do not transfer with the method. Only the latest 50 choices are shown.
 * Completion keeps the journal and artifacts. Reopening does not start
   sessions. Use a follow-up and resume just the role that needs to respond.
+
+## Choose a result and continue later
+
+Save the part of an Inbox message you want to keep with **Use as private
+note**. Choose a note or its exact reply, optionally adding a reason. A later
+reply never changes the chosen version. A choice stays local and does not
+send a message, publish a file, or close the task. Save durable files to the
+task separately. Complete the task to preserve its artifact inventory.
+Review active sessions and unsaved changes before closing them.
+
+Reopen to read the chosen version without launching the team. **Continue
+from this version** lets you edit the excerpt, name the role and add the
+next step. Confirming queues it privately. Invite the role separately,
+checking the folder and recipient. The private reason stays with the operator.
+If a folder is missing, stop and check the saved files before continuing.
+
+## Reuse a lesson and start a team
+
+From a chosen result, **Keep a rule for next time** saves an edited local
+instruction. Use `product` for product vocabulary, `process` for working
+agreements or `role:reviewer` for the reviewer alone. Select each rule
+explicitly on the destination task under **Local guidance…**. Product and
+process rules go to all roles on future launches. Only the named role gets
+its role rule. The picker lists the latest 20 alongside applied rules.
+Remove a conflicting rule before replacing it. Existing sessions do not
+receive changes. Published team patterns exclude these local rules.
+
+Open **Team and guidance…** to define roles or apply a published pattern.
+A role can require one local Drive skill by name, such as `ux-ui-review`
+for `remuda:///butler/skills/ux-ui-review.md`. Review the model, prompt,
+reporting and collaboration links, and folder for each selected role under
+**Start or resume team…**. New unassigned roles start selected. Clear any
+you want to leave idle. Each new role gets a separate local working folder.
+The host account still determines filesystem access.
+
+One confirmation starts the selected roles in reporting order. A supervisor
+that is still starting leaves reporting pending with Butler. Read each
+outcome. Resolve a missing skill before selecting that role again. Check an
+uncertain launch against Sessions before retrying. Running roles stay in
+place. Assign material explicitly after the team starts.
 
 ## Start with a local folder
 

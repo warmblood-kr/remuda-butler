@@ -92,7 +92,7 @@ function M.toggle(v,rule)
     end
   end
   if rule then keep[#keep+1]=rule end
-  team.guidance=keep
+  team.guidance=#keep>0 and keep or nil
   return save(v.ID,team)
 end
 
