@@ -48,12 +48,26 @@ local function validate(team)
   return team
 end
 
+local function retain(team, seats)
+  local index = {}
+  for _,seat in ipairs(team.roles) do index[seat.role] = seat end
+  for _,prior in ipairs(seats) do
+    if not index[prior.role] then
+      team.roles[#team.roles+1] = prior
+      index[prior.role] = prior
+    end
+  end
+  return team
+end
+
 function M.get(id)
   local row = assert(db():query("SELECT snapshot FROM task_team WHERE task=?", {id}))[1]
-  return row and json.decode(row.snapshot) or {roles=json.array({})}
+  if not row then return {roles=json.array({})} end
+  return retain(json.decode(row.snapshot),remuda.butler.task_execution.prepared_roles(id))
 end
 
 local function save(id,team)
+  retain(team,remuda.butler.task_execution.prepared_roles(id))
   team.version = remuda._butler_new_ulid()
   local data = json.encode(validate(team))
   assert(#data<=32768,"Team snapshot too large")
@@ -105,6 +119,16 @@ end
 
 function M.apply(v)
   local pattern, pattern_hash = load_version("teams",v.PATTERN)
+  validate(pattern)
+  local current = M.get(v.ID)
+  retain(current,remuda.butler.task_execution.prepared_roles(v.ID))
+  for _,old in ipairs(current.roles) do
+    for _,new in ipairs(pattern.roles) do
+      assert(old.role~=new.role or (old.kind==new.kind and old.model==new.model),
+        "Review agent and model in Edit role first: "..old.role)
+    end
+  end
+  retain(pattern,current.roles)
   if v.GUIDE=="-" then
     return save(v.ID,{roles=pattern.roles,pattern=v.PATTERN,pattern_hash=pattern_hash})
   end

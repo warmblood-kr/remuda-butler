@@ -22,6 +22,18 @@ local function config(id, role)
   return json.decode(row.config), row.rev
 end
 
+-- A solo execution predates the first explicit team snapshot.
+function M.prepared_roles(id)
+  local seats = {}
+  for _,row in ipairs(assert(db():query(
+    "SELECT role,config FROM task_execution WHERE task=? ORDER BY role",{id}))) do
+    local c = json.decode(row.config)
+    seats[#seats+1] = {role=row.role,kind=c.kind,model=c.model,report="-",peers="-",
+      prompt="Continue the existing task."}
+  end
+  return seats
+end
+
 local function latest(id,role)
   return assert(db():query([[SELECT * FROM task_runs WHERE task=? AND role=?
     ORDER BY rowid DESC LIMIT 1]], {id,role}))[1]

@@ -162,6 +162,8 @@ mkdir "$T/review"
 echo keep > "$T/review/user.txt"
 if task folder "$plain" review "$T/review"; then exit 1; fi
 task seat "$plain" review codex default - - "Check the local notes"
+task preview "$plain" assistant | grep -F "$T/plain"
+task browse "$plain" | grep -F '"role":"assistant"' | grep -F '"role":"review"'
 if task folder "$plain" review "$T/plain"; then exit 1; fi
 if task folder "$plain" review "$repo"; then exit 1; fi
 if member_task alice "'folder','$plain','review','$T/review'"; then exit 1; fi
