@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+trap 'echo "task flow failed at line $LINENO" >&2' ERR
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 REMUDA_BIN=${REMUDA_BIN:-remuda}
 REMUDA_BIN=$(command -v "$REMUDA_BIN")
@@ -179,10 +180,18 @@ task adopt "$guided" "$final" "$revision" "$writer" "$decision" 'Use the approve
 printf 'Earlier draft' | task save "$guided" draft.md -
 if task export "$guided" "$decision"; then exit 1; fi
 artifact=$(task export "$guided" "$final")
-[[ $artifact == */result.txt ]]
-[[ $(r -e "return remuda.vfs.read('$artifact')") == "Final draft Thursday at 2pm" ]]
+[[ $artifact == remuda:///tasks/"$guided"/artifacts/*/result.txt ]] || {
+  printf 'unexpected export path %q\n' "$artifact" >&2
+  exit 1
+}
 file=${artifact#remuda:///}
-read -r ver sha <<< "$(r -e "local x=remuda.vfs.stat('$artifact'); return x.version..' '..x.sha256")"
+metadata=$(r -e "local uri='$artifact'
+ local content=assert(remuda.vfs.read(uri))
+ assert(content=='Final draft Thursday at 2pm','chosen body mismatch: '..#content..' bytes')
+ local x=assert(remuda.vfs.stat(uri))
+ return x.version..' '..x.sha256")
+read -r ver sha <<< "$metadata"
+echo 'I4 exact chosen text stored in a new Drive version'
 if task finish "$guided" "$final" "$file" "$ver" wrong; then exit 1; fi
 if task finish "$guided" "$decision" "$file" "$ver" "$sha"; then exit 1; fi
 task finish "$guided" "$final" "$file" "$ver" "$sha"
