@@ -192,6 +192,7 @@ first=$(printf 'v1' | task save "$id" notes.md -)
 if printf 'oops' | task save "$id" ../bad -; then exit 1; fi
 task complete "$id"
 task complete "$id"
+[[ $(task show "$id" | grep -c '  completed$') == 1 ]]
 if printf 'oops' | task save "$id" notes.md -; then exit 1; fi
 task show "$id" | grep -F '[completed]'
 task browse "$id" | grep -F "completed"
@@ -217,7 +218,9 @@ for role in lead dev review docs; do
 done
 for role in lead dev review docs; do
   task isolate "$team" "$role" "$T/team-source" codex >"$T/$role.rev"
-  task resume "$team" "$role" "$(approval "$team" "$role")"
+  approved=$(approval "$team" "$role")
+  task activate "$team" "$role" "$approved" -
+  if task activate "$team" "$role" "$approved" -; then exit 1; fi
 done
 [[ $(task browse "$team" | grep -o '"status":"running"' | wc -l) -eq 4 ]]
 printf reviewed | task save "$team" review.md -
@@ -258,6 +261,23 @@ grep -F 'See log line 24' "$T/question"
 if grep -F 'private brief' "$T/question"; then exit 1; fi
 member_task "$replacement" "'answer','$id','$follow','$next_run','Build B passed'"
 task browse "$id" | grep -F '"pending":0'
+test_log() {
+  printf '{"build":"%s","environment":"%s","procedure":"install","result":"%s","log":"exit %s"}' "$1" "$2" "$3" "$4" | task save "$id" "$1.json" -
+}
+baseline=$(test_log A Win11 fail 1)
+wrong=$(test_log B Win10 pass 0)
+candidate=$(test_log B Win11 pass 0)
+prove() { member_task "$replacement" "'prove','$id','$follow','$next_run','$baseline','$1'"; }
+if prove "$wrong"; then exit 1; fi
+proof=$(prove "$candidate")
+[[ "$proof" == "$(prove "$candidate")" ]]
+if task approve "$id" "$follow" "$ticket"; then exit 1; fi
+if member_task "$replacement" "'approve','$id','$follow','$proof'"; then exit 1; fi
+task approve "$id" "$follow" "$proof"
+task browse "$id" | grep -F '"approved":true' | grep -F '"build":"B"'
+task complete "$id"
+task reopen "$id"
+task browse "$id" | grep -F '"approved":true' | grep -F '"build":"B"'
 task preview "$id" developer | grep -F 'Only product A'
 [[ $(r ls --json | grep -o 'task-[a-z0-9]*' | sort -u | wc -l) -eq 1 ]]
 task show "$id" | grep -F "$first"
@@ -276,7 +296,7 @@ task resume "$team" review "$(approval "$team" review)"
 task preview "$team" review | grep '"reporting":"pending"'
 [[ $(task browse "$team" | grep -o '"status":"running"' | wc -l) -eq 1 ]]
 task browse "$team" | grep 'review.md' | grep -F '"warnings":[]'
-[[ $(task show "$id" | grep -c '  completed$') == 1 ]]
+[[ $(task show "$id" | grep -c '  completed$') == 2 ]]
 fork=01ARZ3NDEKTSV4RRFFQ69G5FAW
 printf '{"id":"%s","parent":"root","state":"completed"}' "$fork" >"$T/fork"
 r vfs put "$T/fork" "remuda:///tasks/$id/.task/events/$fork.json" || [[ $? == 75 ]]

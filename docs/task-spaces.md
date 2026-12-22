@@ -192,3 +192,37 @@ a sandbox. No files are copied automatically.
 Preparing the folder does not launch the reviewer. Check the preview before
 using its approval value. Use prepare or isolate for Git worktrees. Closing a
 role in a plain folder keeps the directory and its files.
+
+## Continue a question after restart
+
+In Browser, choose **Ask a follow-up** under an answer. The new question stays on
+this computer until you confirm an invitation. **Resume and invite** shows the
+prepared role and the exact exchange to share. Only the immediately preceding
+question and answer accompany the new question. Older exchanges and the private
+Inbox are excluded. If the launch result is unknown, check the interrupted start
+before trying again. A live run can receive a normal review invitation.
+
+    remuda butler task follow ID TICKET PARENT_ENTRY "Try the candidate"
+    remuda butler task pickup ID ROLE ENTRY APPROVAL PREVIOUS
+
+Use the fresh journal ticket and the execution's approval and previous values
+from browse. Refresh after any conflict. Applying a team keeps existing roles.
+If an agent or model conflicts, edit that role explicitly and review its workspace.
+
+## Compare two builds
+
+After answering, the invited execution can attach two task artifacts using
+the command printed by take. Save each log with task save as JSON up to 4096
+bytes. The artifacts are shared on Drive. Exclude private information.
+
+    {"build":"A","environment":"Windows 11","procedure":"Install under Program Files","result":"fail","log":"Exit 1"}
+    {"build":"B","environment":"Windows 11","procedure":"Install under Program Files","result":"pass","log":"Exit 0"}
+
+    remuda butler task prove ID ENTRY RUN BASELINE_URI CANDIDATE_URI
+    remuda butler task approve ID ENTRY TICKET
+
+The operator reviews the comparison in Browser. Approval checks the same two
+local versions and digests again. A change requires another review. The local
+snapshot stays with that question. Matching labels alone cannot establish
+that the reported test ran. Check the build identities and logs before deciding.
+Approval never deploys or completes the task. Use a follow-up to request a rerun.

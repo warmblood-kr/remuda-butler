@@ -65,7 +65,9 @@ function M.take(v,p)
   assert(db():exec("UPDATE task_reviews SET accepted=1 WHERE task=? AND entry=? AND run=?",
     {v.ID,v.ENTRY,v.RUN}))
   local command = table.concat({"remuda butler task answer",v.ID,v.ENTRY,v.RUN,"TEXT"}," ")
-  return "Reply with "..command.."\nQuestion (operator text):\n"..journal.question(v)
+  local proof = table.concat({"remuda butler task prove",v.ID,v.ENTRY,v.RUN,"BASELINE_URI CANDIDATE_URI"}," ")
+  return "Reply with "..command.."\nOptional after answering: "..proof..
+    "\nUse task save for two JSON logs (build, environment, procedure, result fail/pass, log). " .."\nQuestion (operator text):\n"..journal.question(v)
 end
 
 function M.answer(v,p)
@@ -76,6 +78,12 @@ function M.answer(v,p)
   assert(db():exec([[UPDATE task_reviews SET answer=? WHERE task=? AND entry=? AND run=? AND answer='']],
     {v.TEXT,v.ID,v.ENTRY,v.RUN}))
   return v.ENTRY
+end
+
+function M.prove(v,p)
+  local review = recipient(v,p)
+  assert(review.answer~="","Answer before attaching evidence")
+  return remuda.butler.task_evidence.submit(v)
 end
 
 remuda.butler.task_review = M
