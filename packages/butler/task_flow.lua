@@ -67,6 +67,29 @@ function M.begin(v,create,start)
   return id
 end
 
+-- A fresh reviewer gets a separate directory and an invitation to one
+-- immutable note. Do not inherit the writer's private request or guidance.
+function M.reviewer(v)
+  local b=remuda.butler
+  b.task_journal.body(v)
+  b.task_execution.verified(v.ID,"assistant",v.WRITER)
+  local team=b.task_team.get(v.ID)
+  if not team.version then team.roles=b.task_execution.prepared_roles(v.ID) end
+  assert(#team.roles==1 and team.roles[1].role=="assistant" and not team.instructions,
+    "Refresh the team before adding a reviewer")
+  assert((team.version or "-")==v.VERSION,"Team changed")
+  local role={ID=v.ID,ROLE="reviewer",KIND="codex",MODEL="default",REPORT="assistant",
+    PEERS="-",PROMPT="Review the invited text. Return corrections to the operator using task answer."}
+  role.DIR=M.workspace()
+  b.task_team.seat(role)
+  b.task_execution.folder(role)
+  role.ENTRY=v.ENTRY
+  b.task_review.queue(role)
+  local plan=b.task_execution.preview(role)
+  role.REVISION,role.PREVIOUS=plan.approval,"-"
+  return b.task_review.pickup(role)
+end
+
 function M.titles(items)
   local by_id={}
   for _,item in ipairs(items) do by_id[item.id]=item end

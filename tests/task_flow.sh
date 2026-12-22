@@ -17,7 +17,7 @@ ISOLATED_DAEMON_PID=$!
 for _ in $(seq 70); do [[ -S "$REMUDA_RUNTIME_DIR/remuda/$S.sock" ]] && break; sleep 0.1; done
 isolated_env_check_daemon
 r cluster init --no-listen
-r -e 'remuda._butler_argv={"/bin/sh","-c","sleep 150"};remuda._butler_skip_relay=true;remuda.exec("butler");remuda._butler_agent_builders.codex=function() return {"/bin/sh","-c","sleep 150"} end' >/dev/null
+r -e 'remuda._butler_argv={"/bin/sh","-c","sleep 450"};remuda._butler_skip_relay=true;remuda.exec("butler");remuda._butler_agent_builders.codex=function() return {"/bin/sh","-c","sleep 450"} end' >/dev/null
 task() { r butler task "$@"; }
 ticket() { task browse | sed -n 's/.*"start_ticket":"\([[:alnum:]]*\)".*/\1/p'; }
 key=$(ticket)
@@ -35,3 +35,20 @@ task browse "$guided" | grep -q 'Use KST'
 if task browse "$id" | grep -q 'Use KST'; then exit 1; fi
 if task begin "$(ticket)" codex 'unknown' wrong; then exit 1; fi
 echo 'F1 scoped guidance'
+entry=$(r -e 'return remuda._butler_new_ulid()')
+task record "$guided" "$entry" 'Draft Friday; schedule Thursday'
+run_for() { r -e "return remuda.butler.task_roles.db():query([[SELECT id FROM task_runs WHERE task=? AND role=? ORDER BY rowid DESC]],{'$1','$2'})[1].id"; }
+writer=$(run_for "$guided" assistant)
+if task reviewer "$guided" "$entry" wrong -; then exit 1; fi
+task reviewer "$guided" "$entry" "$writer" -
+if task reviewer "$guided" "$entry" "$writer" -; then exit 1; fi
+[[ $writer == "$(run_for "$guided" assistant)" ]]
+review=$(run_for "$guided" reviewer)
+member() {
+ r -e "local a=remuda.butler.task_execution.verified('$1','$2','$3');local m=remuda.butler.task_space;return m.cli(remuda.cli.parse(m.spec,{$4}),{tag='member',id=a.member,instance_id=a.instance})"
+}
+question=$(member "$guided" reviewer "$review" "'take','$guided','$entry','$review'")
+[[ $question == *'schedule Thursday'* && $question != *'Use KST'* ]]
+member "$guided" reviewer "$review" "'answer','$guided','$entry','$review','Use Thursday'"
+task browse "$guided" | grep -q 'Use Thursday'
+echo 'F2 reviewer'

@@ -242,6 +242,7 @@ local function start(v)
 end
 
 local actions = {
+  reviewer = open_role(remuda.butler.task_flow.reviewer),
   remember = open_role(remuda.butler.task_flow.remember),
   begin = function(v) return remuda.butler.task_flow.begin(v,create,start) end,
   queue = open_role(remuda.butler.task_review.queue),
@@ -305,6 +306,7 @@ M.spec = {name = "remuda butler task", verbs = {
   pickup = spec("Resume and invite one role", "ID","ROLE","ENTRY","REVISION","PREVIOUS"),
   follow = spec("Queue a follow-up for the same role", "ID","ENTRY","PARENT","TEXT"),
   record = spec("Save a private operator entry using the browse ticket", "ID","ENTRY","TEXT"),
+  reviewer = spec("Invite a new reviewer to one selected note","ID","ENTRY","WRITER","VERSION"),
   remember = spec("Save one local instruction","ID","NAME","TEXT"),
   begin = spec("Start once in a fresh local workspace","TICKET","KIND","TEXT","RULE?"),
   start = spec("Start a local task in an existing folder", "ID","DIR","KIND","TEXT"),
