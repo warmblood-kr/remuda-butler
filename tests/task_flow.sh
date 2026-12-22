@@ -27,6 +27,9 @@ if task begin "$key" codex other; then exit 1; fi
 task browse "$id" | grep -q '금요일 워크숍'
 [[ $(task list | wc -l) -eq 1 ]]
 if task list | grep -q '워크숍'; then exit 1; fi
+task rename "$id" "Private workshop"
+task browse | grep -q "Private workshop"
+if task list | grep -q "Private workshop"; then exit 1; fi
 echo "F0 one private request"
 rule=$(task remember "$id" Workshop "Use KST")
 [[ $(task remember "$id" Workshop "Use KST") == "$rule" ]]

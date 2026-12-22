@@ -171,6 +171,10 @@ local function browse(id, principal, before)
     local items=catalog()
     if operator then
       remuda.butler.task_flow.titles(items)
+      for _,item in ipairs(items) do
+        local ok,head=pcall(history.load,root(item.id))
+        item.state=ok and head.state or "Check history"
+      end
     end
     return remuda.json.encode({tasks=remuda.json.array(items),choices=operator and remuda.butler.task_flow.choices() or nil,start_ticket=operator and remuda._butler_operator_inbox.enabled() and remuda._butler_new_ulid() or nil})
   end
@@ -198,7 +202,7 @@ local function browse(id, principal, before)
   if not ok then warnings[#warnings+1] = "Review copies unavailable. Keep the workspace." end
   return remuda.json.encode({id = id, title = name, state = head.state,
     library = operator and remuda.butler.task_flow.library() or nil,
-    flow = operator and true or nil,
+    flow = operator and true or nil, local_title = operator and true or nil,
     delivery = operator and remuda.butler.task_flow.delivery(id) or nil,
     fresh_team = operator and true or nil,
     restore_team = principal.tag=="operator" or nil,
@@ -246,6 +250,7 @@ local function start(v)
 end
 
 local actions = {
+  rename = function(v) existing(v.ID); return remuda.butler.task_flow.rename(v) end,
   reviewer = open_role(remuda.butler.task_flow.reviewer),
   method = open_role(remuda.butler.task_flow.method),
   remember = open_role(remuda.butler.task_flow.remember),
@@ -321,6 +326,7 @@ M.spec = {name = "remuda butler task", verbs = {
   brief = spec("Queue only the reviewed excerpt","ID","ENTRY","DECISION","ROLE","TEXT"),
   adopt = spec("Choose this exact private result", "ID","TICKET","ENTRY","RUN","PRIOR","REASON"),
   record = spec("Save a private operator entry using the browse ticket", "ID","ENTRY","TEXT"),
+  rename = spec("Name this task on this computer","ID","NAME"),
   reviewer = spec("Invite a new reviewer to one selected note","ID","ENTRY","WRITER","VERSION"),
   method = spec("Save a private review method","ID","NAME","WRITE","REVIEW","VERSION"),
   remember = spec("Save one local instruction","ID","NAME","TEXT"),
