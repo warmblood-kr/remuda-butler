@@ -70,6 +70,43 @@ local function selected_member(request)
   return address
 end
 
+local function session_recipient(request)
+  selection(request)
+  local present = false
+  for _, row in ipairs(remuda.ls()) do
+    if row.name == request.session then
+      if row.instance_id ~= request.instance_id then
+        error("the selected session is no longer the current instance", 0)
+      end
+      present = true
+    end
+  end
+  local bound = config.principal.resolve({
+    kind = "session", session = request.session, instance_id = request.instance_id,
+  })
+  if present and bound.tag == "member" and bound.instance_id == request.instance_id then
+    return bound.id
+  end
+  for _, agent in pairs(config.bus.agents) do
+    if agent.session_name == request.session then
+      error("the selected session is not registered with Butler for this instance", 0)
+    end
+  end
+  local recipient
+  for alias, parked in pairs(config.bus.parked_agents or {}) do
+    local row, recovery = parked.roster, parked.recovery
+    local identity = config.bus.identity_ids[parked.id]
+    if not config.bus.agents[alias] and row and recovery and identity and identity.state == "running"
+        and identity.alias == alias and row.id == parked.id and row.session_name == request.session
+        and row.instance_id == request.instance_id and recovery.instance_id == row.instance_id then
+      if recipient then error("the selected session has ambiguous Butler registrations", 0) end
+      recipient = row.id
+    end
+  end
+  if not recipient then error("the selected session is not registered with Butler for this instance", 0) end
+  return recipient
+end
+
 local function body(value)
   if type(value) ~= "string" or #value == 0 then error("message body must not be empty", 0) end
   if #value > 65536 then error("message body exceeds the 64 KiB limit", 0) end
@@ -229,6 +266,27 @@ local function page(from, target, request, thread)
   local count = math.min(#rows, PAGE_SIZE)
   return {messages = remuda.json.array(project_rows(rows, count)),
     next_after_seq = #rows > count and rows[count].seq or nil}
+end
+
+local function session_inbox(request)
+  local caller = core_caller()
+  if not caller or (caller.kind ~= "outside" and caller.kind ~= "paired_inbox") then
+    error("session inbox access denied", 0)
+  end
+  local recipient = session_recipient(request)
+  local store = config.simple
+  if not store then error("the session inbox requires SQLite", 0) end
+  local rows, err = store.store.received_page(store.db, config.mail.storage_key(recipient),
+    recipient, cursor(request.before_seq), PAGE_SIZE + 1)
+  if not rows then error("cannot list the session inbox: " .. tostring(err), 0) end
+  local count = math.min(#rows, PAGE_SIZE)
+  local result = {messages = remuda.json.array(project_rows(rows, count))}
+  while count > 1 and #remuda.json.encode(result) > HISTORY_PAGE_BYTES do
+    result.messages[count] = nil
+    count = count - 1
+  end
+  result.previous_before_seq = #rows > count and rows[count].seq or nil
+  return result
 end
 
 local function selected_target(request)
@@ -651,6 +709,7 @@ function M.cli_reply(id, text, author_only)
 end
 
 remuda._butler_operator_mail = M.run
+remuda._butler_session_inbox = session_inbox
 remuda._butler_paired_inbox = paired_inbox
 remuda._butler_tunnel_inbox = tunnel_inbox
 M.configured_owner = configured_owner
