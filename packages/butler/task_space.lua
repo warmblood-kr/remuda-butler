@@ -24,8 +24,8 @@ local function write(uri, text)
   check(check(remuda.vfs.read(uri)) == text, "Drive readback mismatch at " .. uri)
 end
 
-local function create(text)
-  local id = remuda._butler_new_ulid()
+local function create(text,id)
+  id = id or remuda._butler_new_ulid()
   local path = root(id)
   check(#check(remuda.vfs.list(path)) == 0, "Task already exists")
   write(path .. marker, title(text))
@@ -157,17 +157,25 @@ local function latest_message(assignment)
   for i=#page.messages,1,-1 do
     local message = page.messages[i]
     if not message.receipt_of then
-      local boundary = utf8.offset(message.text,1025)
+      local boundary = utf8.offset(message.text,65537)
       return {text=boundary and message.text:sub(1,boundary-1) .. "…" or message.text,
-        original=message.message_id==assignment}
+        truncated=boundary~=nil,original=message.message_id==assignment}
     end
   end
 end
 
 local function browse(id, principal, before)
   check(not before or principal.tag=='operator', 'Journal pages require the local operator')
-  if not id then return remuda.json.encode({tasks = remuda.json.array(catalog())}) end
+  local operator=principal.tag=="operator" and remuda._butler_simple_inbox
+  if not id then
+    local items=catalog()
+    if operator then
+      for _,item in ipairs(items) do item.title=remuda.butler.task_flow.title(item.id) or item.title end
+    end
+    return remuda.json.encode({tasks=remuda.json.array(items),start_ticket=operator and remuda._butler_new_ulid() or nil})
+  end
   local path, name = existing(id)
+  if operator then name=remuda.butler.task_flow.title(id) or name end
   local head, _, reviewed, archive = history.load(path)
   local files = {}
   for _, row in ipairs(check(remuda.vfs.list(path .. "artifacts/"))) do
@@ -224,7 +232,12 @@ local function retire(v)
   return execution.retire(v)
 end
 
+local function start(v)
+  return link(v.ID,"assistant",execution.start(v))
+end
+
 local actions = {
+  begin = function(v) return remuda.butler.task_flow.begin(v,create,start) end,
   queue = open_role(remuda.butler.task_review.queue),
   invite = open_role(remuda.butler.task_review.invite),
   take = open_role(remuda.butler.task_review.take),
@@ -234,10 +247,7 @@ local actions = {
   pickup = open_role(remuda.butler.task_review.pickup),
   follow = open_role(remuda.butler.task_journal.follow),
   record = open_role(remuda.butler.task_journal.record),
-  start = open_role(function(v)
-    local message = execution.start(v)
-    return link(v.ID, "assistant", message)
-  end),
+  start = open_role(start),
   reconcile = open_role(execution.reconcile),
   seat = open_role(remuda.butler.task_team.seat),
   pattern = open_role(remuda.butler.task_team.pattern),
@@ -289,6 +299,7 @@ M.spec = {name = "remuda butler task", verbs = {
   pickup = spec("Resume and invite one role", "ID","ROLE","ENTRY","REVISION","PREVIOUS"),
   follow = spec("Queue a follow-up for the same role", "ID","ENTRY","PARENT","TEXT"),
   record = spec("Save a private operator entry using the browse ticket", "ID","ENTRY","TEXT"),
+  begin = spec("Start once in a fresh local workspace","TICKET","KIND","TEXT"),
   start = spec("Start a local task in an existing folder", "ID","DIR","KIND","TEXT"),
   reconcile = spec("Check an interrupted launch without repeating it", "ID","ROLE","ATTEMPT"),
   seat = spec("Edit one role. Use - for no leader or peers", "ID","ROLE","KIND","MODEL","REPORT","PEERS","PROMPT"),
