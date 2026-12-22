@@ -242,10 +242,14 @@ function M.resume(v)
   return resume(v, false)
 end
 
-function M.resume_review(v)
+function M.activate(v)
   local previous = latest(v.ID,v.ROLE)
   assert((previous and previous.id or "-")==v.PREVIOUS, "Refresh the current execution first")
-  local alias = M.resume(v)
+  return M.resume(v)
+end
+
+function M.resume_review(v)
+  local alias = M.activate(v)
   local run = latest(v.ID,v.ROLE)
   assert(run and run.alias==alias, "Check the linked member before sharing")
   return run.id

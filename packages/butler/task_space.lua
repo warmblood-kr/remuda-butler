@@ -185,6 +185,7 @@ local function browse(id, principal, before)
   local warnings = history.compare(path,reviewed)
   if not ok then warnings[#warnings+1] = "Review copies unavailable. Keep the workspace." end
   return remuda.json.encode({id = id, title = name, state = head.state,
+    restore_team = principal.tag=="operator" or nil,
     role_folders = principal.tag == "operator" or nil,
     journal = principal.tag == "operator" and remuda.butler.task_evidence.attach(id,remuda.butler.task_journal.list(id,before)) or nil,
     copies = ok and copies or nil,
@@ -248,6 +249,7 @@ local actions = {
   folder = open_role(execution.folder),
   prepare = open_role(execution.prepare),
   preview = open_role(function(v) return remuda.json.encode(execution.preview(v)) end),
+  activate = open_role(execution.activate),
   resume = open_role(execution.resume),
   note = open_role(roles.note),
   context = function(v,p) existing(v.ID); return roles.context(v,p) end,
@@ -299,6 +301,7 @@ M.spec = {name = "remuda butler task", verbs = {
   folder = spec("Prepare a configured role in a separate existing non-Git folder", "ID","ROLE","DIR"),
   prepare = spec("Inspect a clean local Git worktree", "ID","ROLE","DIR","KIND","MODEL?"),
   preview = spec("Check a role before launch", "ID","ROLE"),
+  activate = spec("Continue only the previewed role generation", "ID","ROLE","REVISION","PREVIOUS"),
   resume = spec("Resume a previewed role", "ID","ROLE","REVISION"),
   note = spec("Share an approved summary with this role", "ID","ROLE","DECISION","NEXT"),
   context = spec("Read the last approved summary", "ID","ROLE"),

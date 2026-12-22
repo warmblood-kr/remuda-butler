@@ -217,7 +217,9 @@ for role in lead dev review docs; do
 done
 for role in lead dev review docs; do
   task isolate "$team" "$role" "$T/team-source" codex >"$T/$role.rev"
-  task resume "$team" "$role" "$(approval "$team" "$role")"
+  approved=$(approval "$team" "$role")
+  task activate "$team" "$role" "$approved" -
+  if task activate "$team" "$role" "$approved" -; then exit 1; fi
 done
 [[ $(task browse "$team" | grep -o '"status":"running"' | wc -l) -eq 4 ]]
 printf reviewed | task save "$team" review.md -
@@ -271,6 +273,9 @@ proof=$(prove "$candidate")
 if task approve "$id" "$follow" "$ticket"; then exit 1; fi
 if member_task "$replacement" "'approve','$id','$follow','$proof'"; then exit 1; fi
 task approve "$id" "$follow" "$proof"
+task browse "$id" | grep -F '"approved":true' | grep -F '"build":"B"'
+task complete "$id"
+task reopen "$id"
 task browse "$id" | grep -F '"approved":true' | grep -F '"build":"B"'
 task preview "$id" developer | grep -F 'Only product A'
 [[ $(r ls --json | grep -o 'task-[a-z0-9]*' | sort -u | wc -l) -eq 1 ]]
