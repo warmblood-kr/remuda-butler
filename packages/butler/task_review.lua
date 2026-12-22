@@ -13,13 +13,8 @@ local function current(v)
     ORDER BY rowid DESC LIMIT 1]],{v.ID,v.ENTRY}))[1]
 end
 
-local function entry(v)
-  local row = assert(db():query("SELECT body FROM task_journal WHERE task=? AND entry=?",{v.ID,v.ENTRY}))[1]
-  return assert(row, "Check the selected note").body
-end
-
 function M.queue(v)
-  entry(v)
+  remuda.butler.task_journal.body(v)
   assert(remuda.butler.task_team.role(v.ID,v.ROLE), "Select an existing team role")
   local prior = current(v)
   assert(not prior or (prior.role==v.ROLE and prior.run==""), "Review already assigned")
@@ -40,7 +35,7 @@ local function notify(v, run)
 end
 
 function M.invite(v)
-  entry(v)
+  remuda.butler.task_journal.body(v)
   local run = remuda.butler.task_execution.verified(v.ID,v.ROLE,v.RUN)
   local prior = current(v)
   if prior and prior.run == run.id and prior.invitation ~= "" then return prior.invitation end
@@ -65,7 +60,7 @@ function M.take(v,p)
   assert(db():exec("UPDATE task_reviews SET accepted=1 WHERE task=? AND entry=? AND run=?",
     {v.ID,v.ENTRY,v.RUN}))
   local command = table.concat({"remuda butler task answer",v.ID,v.ENTRY,v.RUN,"TEXT"}," ")
-  return "Reply with "..command.."\nQuestion (operator text):\n"..entry(v)
+  return "Reply with "..command.."\nQuestion (operator text):\n"..remuda.butler.task_journal.body(v)
 end
 
 function M.answer(v,p)
@@ -76,6 +71,12 @@ function M.answer(v,p)
   assert(db():exec([[UPDATE task_reviews SET answer=? WHERE task=? AND entry=? AND run=? AND answer='']],
     {v.TEXT,v.ID,v.ENTRY,v.RUN}))
   return v.ENTRY
+end
+
+function M.pending(id)
+  local result = assert(db():query([[SELECT count(*) AS pending FROM task_reviews WHERE answer=''
+    AND rowid IN (SELECT max(rowid) FROM task_reviews WHERE task=? GROUP BY entry)]], {id}))
+  return tonumber(result[1].pending)
 end
 
 function M.reviews(id)

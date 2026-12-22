@@ -7,13 +7,17 @@ local function db()
   return store
 end
 
+function M.body(v)
+  local row = assert(db():query("SELECT body FROM task_journal WHERE task=? AND entry=?",{v.ID,v.ENTRY}))[1]
+  return assert(row, "Check the selected note").body
+end
+
 function M.record(v)
   assert(remuda._butler_identity.is_ulid(v.ENTRY), "Use the entry key from task browse")
   assert(#v.TEXT <= 4096 and v.TEXT:match("%S"), "Write up to 4096 bytes")
   local store = db()
   assert(store:exec("INSERT OR IGNORE INTO task_journal VALUES(?,?,?)",{v.ID,v.ENTRY,v.TEXT}))
-  local row = assert(store:query("SELECT body FROM task_journal WHERE task=? AND entry=?",{v.ID,v.ENTRY}))[1]
-  assert(row and row.body == v.TEXT, "Entry already used. Refresh the task.")
+  assert(M.body(v) == v.TEXT, "Entry already used. Refresh the task.")
   return v.ENTRY
 end
 
@@ -26,6 +30,7 @@ function M.list(id)
     local row = lookup[review.entry]
     if row and not row.review then row.review = review end
   end
-  return {ticket=remuda._butler_new_ulid(), entries=remuda.json.array(rows)}
+  return {ticket=remuda._butler_new_ulid(), pending=remuda.butler.task_review.pending(id),
+    entries=remuda.json.array(rows)}
 end
 remuda.butler.task_journal = M
