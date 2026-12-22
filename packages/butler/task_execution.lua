@@ -71,6 +71,34 @@ local function validate(v)
   assert(not v.MODEL or v.MODEL:match("^[%w_./:%-]+$"), "Invalid model")
 end
 
+local function local_folder(v,dir,role_folder)
+  return {folder=true,role_folder=role_folder,dir=dir,kind=v.KIND,model=v.MODEL or "default",
+    branch="Local folder",head="Kept on this computer"}
+end
+
+local function check_plain(dir)
+  local path = dir
+  while path and path~="" do
+    assert(not remuda.fs.realpath(path.."/.git"), "Use the Git workspace action for a repository")
+    path = path:match("^(.*)[/\\][^/\\]+$")
+  end
+end
+
+function M.folder(v)
+  assert(teams.role(v.ID,v.ROLE), "Configure the role first")
+  validate(v)
+  local dir = assert(remuda.fs.realpath(v.DIR .. "/."), "Choose an existing folder")
+  check_plain(dir)
+  for _,item in ipairs(M.list(v.ID)) do
+    if item.role==v.ROLE then
+      assert(item.workspace.folder, "Keep the existing Git workspace")
+    else
+      assert(item.workspace.dir~=dir,"Choose a separate folder for this role")
+    end
+  end
+  return save(v,local_folder(v,dir,true))
+end
+
 function M.prepare(v)
   validate(v)
   local c = tree.inspect(v.DIR)
@@ -166,6 +194,7 @@ function M.preview(v)
   local agent = active(run) or existing_member(row,c)
   if c.folder then
     assert(remuda.fs.realpath(c.dir .. "/.") == c.dir, "Choose the original folder again")
+    if c.role_folder then check_plain(c.dir) end
   elseif not agent then tree.check(c) end
   return {role=v.ROLE, workspace=c, summary=summary, session=agent and agent.session_name,
     revision=rev, approval=approval(v.ID,v.ROLE,rev,team), parent=parent, reporting=route, member=row and row.member or "", previous=run and run.id or ""}
@@ -211,7 +240,7 @@ function M.start(v)
   if not prior or prior.state=="closed" then
     assert((prior or #M.list(v.ID)==0) and #roles.rows(v.ID)==0, "Use the existing team")
     validate(v)
-    save(v,{folder=true,dir=dir,kind=v.KIND,model="default",branch="Local folder",head="Kept on this computer"})
+    save(v,local_folder(v,dir))
   end
   local plan = M.preview(v)
   assert(plan.workspace.folder and plan.workspace.dir==dir and plan.workspace.kind==v.KIND,
