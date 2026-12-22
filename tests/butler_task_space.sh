@@ -258,6 +258,20 @@ grep -F 'See log line 24' "$T/question"
 if grep -F 'private brief' "$T/question"; then exit 1; fi
 member_task "$replacement" "'answer','$id','$follow','$next_run','Build B passed'"
 task browse "$id" | grep -F '"pending":0'
+test_log() {
+  printf '{"build":"%s","environment":"%s","procedure":"install","result":"%s","log":"exit %s"}' "$1" "$2" "$3" "$4" | task save "$id" "$1.json" -
+}
+baseline=$(test_log A Win11 fail 1)
+wrong=$(test_log B Win10 pass 0)
+candidate=$(test_log B Win11 pass 0)
+prove() { member_task "$replacement" "'prove','$id','$follow','$next_run','$baseline','$1'"; }
+if prove "$wrong"; then exit 1; fi
+proof=$(prove "$candidate")
+[[ "$proof" == "$(prove "$candidate")" ]]
+if task approve "$id" "$follow" "$ticket"; then exit 1; fi
+if member_task "$replacement" "'approve','$id','$follow','$proof'"; then exit 1; fi
+task approve "$id" "$follow" "$proof"
+task browse "$id" | grep -F '"approved":true' | grep -F '"build":"B"'
 task preview "$id" developer | grep -F 'Only product A'
 [[ $(r ls --json | grep -o 'task-[a-z0-9]*' | sort -u | wc -l) -eq 1 ]]
 task show "$id" | grep -F "$first"

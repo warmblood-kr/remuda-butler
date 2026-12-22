@@ -186,7 +186,7 @@ local function browse(id, principal, before)
   if not ok then warnings[#warnings+1] = "Review copies unavailable. Keep the workspace." end
   return remuda.json.encode({id = id, title = name, state = head.state,
     role_folders = principal.tag == "operator" or nil,
-    journal = principal.tag == "operator" and remuda.butler.task_journal.list(id,before) or nil,
+    journal = principal.tag == "operator" and remuda.butler.task_evidence.attach(id,remuda.butler.task_journal.list(id,before)) or nil,
     copies = ok and copies or nil,
     patterns = principal.tag == "operator" and remuda.butler.task_team.versions("teams") or nil,
     guides = principal.tag == "operator" and remuda.butler.task_team.versions("projects") or nil,
@@ -228,6 +228,8 @@ local actions = {
   invite = open_role(remuda.butler.task_review.invite),
   take = open_role(remuda.butler.task_review.take),
   answer = open_role(remuda.butler.task_review.answer),
+  prove = open_role(remuda.butler.task_review.prove),
+  approve = open_role(remuda.butler.task_evidence.approve),
   pickup = open_role(remuda.butler.task_review.pickup),
   follow = open_role(remuda.butler.task_journal.follow),
   record = open_role(remuda.butler.task_journal.record),
@@ -280,6 +282,8 @@ M.spec = {name = "remuda butler task", verbs = {
   invite = spec("Invite one verified execution to review a note", "ID","ENTRY","ROLE","RUN"),
   take = spec("Accept and read a review as its recipient", "ID","ENTRY","RUN"),
   answer = spec("Answer an accepted question", "ID","ENTRY","RUN","TEXT"),
+  prove = spec("Attach two matching task test logs", "ID","ENTRY","RUN","BASELINE","CANDIDATE"),
+  approve = spec("Approve this exact comparison", "ID","ENTRY","TICKET"),
   pickup = spec("Resume and invite one role", "ID","ROLE","ENTRY","REVISION","PREVIOUS"),
   follow = spec("Queue a follow-up for the same role", "ID","ENTRY","PARENT","TEXT"),
   record = spec("Save a private operator entry using the browse ticket", "ID","ENTRY","TEXT"),
@@ -332,7 +336,7 @@ function M.cli(report, principal, stdin)
     return remuda.fail("Unknown Butler caller", 1)
   end
   local shared = {create=true, list=true, mine=true, browse=true, show=true, recall=true,
-    take=true, answer=true, save=true, context=true, accept=true}
+    take=true, prove=true, answer=true, save=true, context=true, accept=true}
   if principal.tag ~= "operator" and not shared[report.verb] then
     return remuda.fail("This task action requires the local operator", 1)
   end
