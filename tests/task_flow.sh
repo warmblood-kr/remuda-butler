@@ -52,6 +52,15 @@ question=$(member "$guided" reviewer "$review" "'take','$guided','$entry','$revi
 member "$guided" reviewer "$review" "'answer','$guided','$entry','$review','Use Thursday'"
 task browse "$guided" | grep -q 'Use Thursday'
 echo 'F2 reviewer'
+decision=$(r -e 'return remuda._butler_new_ulid()')
+if task adopt "$guided" "$decision" "$entry" "$writer" - wrong; then exit 1; fi
+task adopt "$guided" "$decision" "$entry" "$review" - 'Calendar confirmed'
+task adopt "$guided" "$decision" "$entry" "$review" - 'Calendar confirmed'
+if task adopt "$guided" "$key" "$entry" - - stale; then exit 1; fi
+task browse "$guided" | grep -q 'Calendar confirmed'
+if task browse "$id" | grep -q 'Calendar confirmed'; then exit 1; fi
+echo 'G2 exact decision, stale choice refused'
+
 version=$(r -e "return remuda.butler.task_team.get('$guided').version")
 if task method "$guided" Pair Draft Review stale; then exit 1; fi
 method=$(task method "$guided" Pair 'Write concisely' 'Check dates' "$version")

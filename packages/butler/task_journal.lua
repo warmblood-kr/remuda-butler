@@ -17,6 +17,9 @@ local function db()
       INSERT INTO task_journal VALUES(NEW.task,NEW.entry,NEW.body);
       INSERT INTO task_reviews(task,entry,role,run) VALUES(NEW.task,NEW.entry,NEW.role,'');
     END]],{}))
+  assert(store:exec([[CREATE TABLE IF NOT EXISTS task_decisions (
+    task TEXT, ticket TEXT, entry TEXT, run TEXT, reason TEXT, prior TEXT,
+    PRIMARY KEY(task,ticket), UNIQUE(task,prior))]],{}))
   initialized = store
   return store
 end
@@ -92,6 +95,36 @@ local function pending_count(store,id)
   return tonumber(result[1].pending)
 end
 
+-- Keep decisions local. An answer is immutable once accepted; a later review
+-- cannot change a choice of the note itself (run = "-").
+local function decisions(id)
+  return assert(db():query([[SELECT d.ticket,d.entry,d.run,d.reason,j.body,r.role,r.answer
+    FROM task_decisions d JOIN task_journal j ON j.task=d.task AND j.entry=d.entry
+    LEFT JOIN task_reviews r ON r.task=d.task AND r.entry=d.entry AND r.run=d.run
+    WHERE d.task=? ORDER BY d.rowid DESC LIMIT 6]],{id}))
+end
+
+function M.adopt(v)
+  M.body(v)
+  M.check_text(v.REASON)
+  assert(remuda._butler_identity.is_ulid(v.TICKET),"Refresh this task")
+  local store=db()
+  if v.RUN~="-" then
+    local answer=assert(store:query([[SELECT answer FROM task_reviews
+      WHERE task=? AND entry=? AND run=? AND answer<>'']],{v.ID,v.ENTRY,v.RUN}))
+    assert(answer[1],"Check the answer before choosing it")
+  end
+  local last=decisions(v.ID)[1]
+  if last and last.ticket==v.TICKET then
+    assert(last.entry==v.ENTRY and last.run==v.RUN and last.reason==v.REASON,"Decision changed")
+    return v.TICKET
+  end
+  assert((last and last.ticket or "-")==v.PRIOR,"A newer decision exists. Refresh first")
+  assert(store:exec("INSERT INTO task_decisions VALUES(?,?,?,?,?,?)",
+    {v.ID,v.TICKET,v.ENTRY,v.RUN,v.REASON,v.PRIOR}))
+  return v.TICKET
+end
+
 function M.list(id,before)
   local store = db()
   local pending = pending_count(store,id)
@@ -106,7 +139,7 @@ function M.list(id,before)
     WHERE j.task=? AND j.rowid<? ORDER BY j.rowid DESC LIMIT 51]], {id,boundary(store,id,before)}))
   local entries = {}
   for i=1,math.min(#rows,50) do entries[i]=item(rows[i]) end
-  return {followups=true,ticket=remuda._butler_new_ulid(), pending=pending, entries=remuda.json.array(entries),
+  return {decisions=remuda.json.array(decisions(id)),followups=true,ticket=remuda._butler_new_ulid(), pending=pending, entries=remuda.json.array(entries),
     before=before, older=#rows>50 and rows[50].entry or nil}
 end
 remuda.butler.task_journal = M
