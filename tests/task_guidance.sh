@@ -52,3 +52,27 @@ r -e "local t=remuda.butler.task_team
  assert(not t.instructions(t.get('$b'),'reviewer'):find('Validate dates'))
  assert(t.instructions(t.get('$a'),'reviewer'):find('Validate dates'))"
 echo 'G4 guidance scoped by product, process and role'
+seat "$a" lead -
+seat "$a" editor lead
+task seat "$a" reviewer codex default writer editor "Check facts" missing-guide
+v=$(version "$a")
+if task fresh "$a" writer "$before"; then exit 1; fi
+task fresh "$a" lead "$v"
+task fresh "$a" writer "$v"
+if task fresh "$a" reviewer "$v"; then exit 1; fi
+task fresh "$a" editor "$v"
+if task fresh "$a" writer "$v"; then exit 1; fi
+r -e "local rows=remuda.butler.task_execution.list('$a');assert(#rows==3)
+ remuda._before_repair={}
+ for _,r in ipairs(rows) do assert(r.run);remuda._before_repair[r.role]=r.run end
+ assert(remuda.vfs.put('remuda:///butler/skills/missing-guide.md','Check the original source'))"
+task fresh "$a" reviewer "$v"
+r -e "local rows=remuda.butler.task_execution.list('$a');assert(#rows==4)
+ local dirs={}
+ for _,r in ipairs(rows) do
+   assert(r.run and (r.role=='reviewer' or remuda._before_repair[r.role]==r.run))
+   assert(not dirs[r.workspace.dir]);dirs[r.workspace.dir]=true
+ end
+ local preview=remuda.butler.task_execution.preview({ID='$a',ROLE='reviewer'})
+ assert(preview.summary:find('Validate dates') and preview.reporting=='online')"
+echo 'G5 four seats; missing skill repaired without replacing siblings'

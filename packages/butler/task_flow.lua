@@ -74,7 +74,7 @@ function M.method(v)
     assert(seat.report==parent and seat.peers=="-","Use the writer-reviewer reporting order")
     remuda.butler.task_journal.check_text(prompt)
     result.roles[#result.roles+1]={role=seat.role,kind=seat.kind,model=seat.model,
-      report=parent,peers="-",prompt=prompt}
+      report=parent,peers="-",prompt=prompt,skill=seat.skill}
   end
   return save("method",v.NAME,remuda.json.encode(result))
 end

@@ -212,16 +212,26 @@ function M.preview(v)
     revision=rev, approval=approval(v.ID,v.ROLE,rev,team), parent=parent, reporting=route, member=row and row.member or "", previous=run and run.id or ""}
 end
 
+local function requested_skill(id,role)
+  local seat=teams.role(id,role)
+  if not seat or not seat.skill then return "" end
+  local uri="remuda:///butler/skills/"..seat.skill..".md"
+  local entry=remuda.vfs.stat(uri)
+  assert(entry and entry["local"] and #entry.conflicts==0,"Required skill unavailable: "..uri)
+  return "\nRequested skill: "..uri
+end
+
 local function resume(v, first)
   local plan = M.preview(v)
   assert(plan.approval == v.REVISION, "Review this workspace again")
   if plan.session then return plan.session end
+  local skill=requested_skill(v.ID,v.ROLE)
   local c = plan.workspace
   local id = remuda._butler_new_ulid()
   local name = "task-" .. id:lower()
   assert(db():exec("INSERT INTO task_runs(id,task,role,rev,alias) VALUES(?,?,?,?,?)",
     {id,v.ID,v.ROLE,plan.revision,name}))
-  local brief = "Task " .. v.ID .. " / " .. v.ROLE .. "\n" .. plan.summary
+  local brief = "Task " .. v.ID .. " / " .. v.ROLE .. "\n" .. plan.summary .. skill
   local model = c.model ~= "default" and c.model or nil
   if first then brief = nil end
   local function registered(actual,instance)
@@ -253,6 +263,25 @@ function M.activate(v)
   local previous = latest(v.ID,v.ROLE)
   assert((previous and previous.id or "-")==v.PREVIOUS, "Refresh the current execution first")
   return M.resume(v)
+end
+
+-- A fresh launch must never replace an existing folder or member. Creation
+-- changes this seat to a prepared seat, so even an interrupted call cannot
+-- allocate a second folder on retry.
+function M.fresh(v)
+  local seat,team=teams.role(v.ID,v.ROLE)
+  assert(seat and team.version and team.version==v.VERSION,"Review the current team first")
+  assert(not roles.find(v.ID,v.ROLE) and not latest(v.ID,v.ROLE),"Check the existing role")
+  for _,row in ipairs(M.prepared_roles(v.ID)) do
+    assert(row.role~=v.ROLE,"Use the prepared workspace")
+  end
+  requested_skill(v.ID,v.ROLE)
+  v.DIR=remuda.butler.task_flow.workspace()
+  M.folder(v)
+  v.REVISION=M.preview(v).approval
+  v.PREVIOUS="-"
+  local alias,pending=M.activate(v)
+  return pending and "Starting "..alias or alias
 end
 
 function M.resume_review(v)

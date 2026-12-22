@@ -40,6 +40,7 @@ local function validate(team)
     assert(({codex=true,claude=true,opencode=true})[r.kind], "Unknown agent")
     assert(#r.model<=128 and r.model:match("^[%w_./:%-]+$"), "Invalid model")
     text(r.prompt)
+    if r.skill then name(r.skill) end
     index[r.role] = r
   end
   for _,r in ipairs(team.roles) do
@@ -114,6 +115,7 @@ end
 function M.seat(v)
   local team = M.get(v.ID)
   local item = {role=v.ROLE,kind=v.KIND,model=v.MODEL,report=v.REPORT,peers=v.PEERS,prompt=v.PROMPT}
+  if v.SKILL and v.SKILL~="-" then item.skill=name(v.SKILL) end
   local pos = #team.roles+1
   for i,r in ipairs(team.roles) do if r.role==v.ROLE then pos=i end end
   team.roles[pos], team.pattern, team.pattern_hash = item, nil, nil
