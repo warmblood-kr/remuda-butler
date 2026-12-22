@@ -51,10 +51,10 @@ task queue "$pages" "$ticket" review
 r -e "for i=1,50 do remuda.butler.task_journal.record({ID='$pages',ENTRY=remuda._butler_new_ulid(),TEXT='row '..i}) end; return 'seeded journal'"
 page=$(task browse "$pages")
 cursor=$(sed -n 's/.*"older":"\([[:alnum:]]*\)".*/\1/p' <<< "$page")
-[[ -n "$cursor" && "$page" != *'first question'* && "$page" == *'"pending":1'* ]] || { echo "Unexpected first page: $page"; exit 1; }
+[[ -n "$cursor" && "$page" != *'first question'* && "$page" == *'"pending":1'* ]] || { echo "Expected a recent page and one pending question"; exit 1; }
 r -e "remuda.butler.task_journal.record({ID='$pages',ENTRY=remuda._butler_new_ulid(),TEXT='later'}); return 'inserted between pages'"
 older=$(task browse "$pages" "$cursor")
-[[ "$older" == *'first question'* && "$older" == *'"role":"review"' && "$older" != *'"older":'* && "$older" != *'row 1"'* ]] || { echo "Unexpected previous page: $older"; exit 1; }
+[[ "$older" == *'first question'* && "$older" == *'"role":"review"'* && "$older" != *'"older":'* && "$older" != *'row 1"'* ]] || { echo "Expected the original review alone on the last page"; exit 1; }
 if task browse "$second" "$cursor"; then exit 1; fi
 if member_task alice "'browse','$pages','$cursor'"; then exit 1; fi
 instance=$(fixture selected)
