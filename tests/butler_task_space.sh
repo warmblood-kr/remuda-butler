@@ -37,12 +37,13 @@ task link "$id" developer "$msg"
 member_task() {
   r -e "local a=remuda._butler_bus.agents['$1']; local m=remuda.butler.task_space; return m.cli(remuda.cli.parse(m.spec,{$2}),{tag='member',id=a.id,instance_id=a.instance_id})"
 }
-ticket=$(task browse "$second" | python3 -c 'import json,sys; print(json.load(sys.stdin)["journal"]["ticket"])')
+ticket=$(task browse "$second" | sed -n 's/.*"ticket":"\([[:alnum:]]*\)".*/\1/p')
 for i in 1 2; do task record "$second" "$ticket" "private reminder"; done
 if task record "$second" "$ticket" "replaced"; then exit 1; fi
 if member_task alice "'record','$second','$ticket','private reminder'"; then exit 1; fi
 if member_task alice "'browse','$second'" | grep -F 'private reminder'; then exit 1; fi
-task browse "$second" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d["journal"]["entries"])==1 and not d["executions"]'
+personal=$(task browse "$second")
+[[ $(grep -o 'private reminder' <<< "$personal" | wc -l) -eq 1 && "$personal" == *'"executions":[]'* ]]
 instance=$(fixture selected)
 handoff() { r butler task-handoff "$1" bob --instance "$instance" --request-id old-1 --json "Read notes"; }
 if handoff "$id"; then exit 1; fi
@@ -83,7 +84,8 @@ guide=$(task guide "$id" alpha "Only product A")
 other=$(task guide "$second" beta "Only product B")
 task apply "$id" "$pattern" "$guide"
 task apply "$second" "$pattern" -
-task browse "$second" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d["team"]["roles"])==4 and "guide" not in d["team"] and not d["executions"]'
+template=$(task browse "$second")
+[[ $(grep -o '"prompt":' <<< "$template" | wc -l) -eq 4 && "$template" != *'"guide":'* && "$template" == *'"executions":[]'* ]]
 task apply "$second" "$pattern" "$other"
 task browse "$second" | grep 'Only product B' | grep 'pattern_hash' | grep 'guide_hash'
 if task browse "$id" | grep -F 'Only product B'; then exit 1; fi
@@ -116,7 +118,7 @@ run=$(task resume "$id" developer "$token")
 [[ "$run" == task-* && "$run" == "$(task resume "$id" developer "$token")" ]]
 task preview "$id" developer | grep -F "$run"
 member_task "$run" "'mine'" | grep -F "$id"
-review_run=$(task browse "$id" | python3 -c 'import json,sys;print(json.load(sys.stdin)["executions"][0]["run"])')
+review_run=$(task browse "$id" | sed -n 's/.*"run":"\([[:alnum:]]*\)".*/\1/p')
 task record "$id" "$ticket" "why did installation fail?"
 task queue "$id" "$ticket" developer
 task browse "$id" | grep -F '"pending":1'
