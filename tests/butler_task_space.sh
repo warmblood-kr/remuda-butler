@@ -146,6 +146,11 @@ member_task "$run" "'take','$id','$ticket','$review_run'" | grep -F 'why did ins
 for i in 1 2; do member_task "$run" "'answer','$id','$ticket','$review_run','See log line 24'"; done
 if member_task "$run" "'answer','$id','$ticket','$review_run','overwrite'"; then exit 1; fi
 task browse "$id" | grep -F 'See log line 24' | grep -F '"pending":0'
+follow=$(task browse "$id" | sed -n 's/.*"ticket":"\([[:alnum:]]*\)".*/\1/p')
+if task follow "$second" "$follow" "$ticket" "wrong task"; then exit 1; fi
+for i in 1 2; do task follow "$id" "$follow" "$ticket" "Check build B"; done
+if task follow "$id" "$follow" "$ticket" "overwrite"; then exit 1; fi
+task browse "$id" | grep -F '"pending":1' | grep -F '"reply":"See log line 24"'
 plain=$(task create "First local task" | awk '{print $1}')
 mkdir "$T/plain"
 attempt=$(r -e "local id=remuda._butler_new_ulid(); local db=remuda.butler.task_roles.db()
@@ -236,12 +241,23 @@ if [[ -f "$repo/.codex/config.toml" ]]; then
   if task resume "$id" developer "$token"; then exit 1; fi
   cp "$T/saved" "$repo/.codex/config.toml"
 fi
+if task pickup "$id" reviewer "$follow" "$token" "$review_run"; then exit 1; fi
+task pickup "$id" developer "$follow" "$token" "$review_run"
+if task pickup "$id" developer "$follow" "$token" "$review_run"; then exit 1; fi
 replacement=$(task resume "$id" developer "$token")
 [[ "$replacement" == task-* && "$replacement" != "$run" ]]
 member_task "$replacement" "'mine'" | grep -F "$id"
 task preview "$id" developer | grep -F "$replacement"
-task browse "$id" | grep -F 'See log line 24' | grep -F '"pending":0'
+task browse "$id" | grep -F 'Check build B' | grep -F '"pending":1'
 if member_task "$replacement" "'take','$id','$ticket','$review_run'"; then exit 1; fi
+next_run=$(r -e "return remuda.butler.task_execution.list('$id')[1].run")
+if member_task "$replacement" "'answer','$id','$follow','$review_run','late'"; then exit 1; fi
+member_task "$replacement" "'take','$id','$follow','$next_run'" >"$T/question"
+grep -F 'Check build B' "$T/question"
+grep -F 'See log line 24' "$T/question"
+if grep -F 'private brief' "$T/question"; then exit 1; fi
+member_task "$replacement" "'answer','$id','$follow','$next_run','Build B passed'"
+task browse "$id" | grep -F '"pending":0'
 task preview "$id" developer | grep -F 'Only product A'
 [[ $(r ls --json | grep -o 'task-[a-z0-9]*' | sort -u | wc -l) -eq 1 ]]
 task show "$id" | grep -F "$first"

@@ -228,6 +228,8 @@ local actions = {
   invite = open_role(remuda.butler.task_review.invite),
   take = open_role(remuda.butler.task_review.take),
   answer = open_role(remuda.butler.task_review.answer),
+  pickup = open_role(remuda.butler.task_review.pickup),
+  follow = open_role(remuda.butler.task_journal.follow),
   record = open_role(remuda.butler.task_journal.record),
   start = open_role(function(v)
     local message = execution.start(v)
@@ -278,6 +280,8 @@ M.spec = {name = "remuda butler task", verbs = {
   invite = spec("Invite one verified execution to review a note", "ID","ENTRY","ROLE","RUN"),
   take = spec("Accept and read a review as its recipient", "ID","ENTRY","RUN"),
   answer = spec("Answer an accepted question", "ID","ENTRY","RUN","TEXT"),
+  pickup = spec("Resume and invite one role", "ID","ROLE","ENTRY","REVISION","PREVIOUS"),
+  follow = spec("Queue a follow-up for the same role", "ID","ENTRY","PARENT","TEXT"),
   record = spec("Save a private operator entry using the browse ticket", "ID","ENTRY","TEXT"),
   start = spec("Start a local task in an existing folder", "ID","DIR","KIND","TEXT"),
   reconcile = spec("Check an interrupted launch without repeating it", "ID","ROLE","ATTEMPT"),

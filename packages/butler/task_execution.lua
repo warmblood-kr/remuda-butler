@@ -242,6 +242,15 @@ function M.resume(v)
   return resume(v, false)
 end
 
+function M.resume_review(v)
+  local previous = latest(v.ID,v.ROLE)
+  assert((previous and previous.id or "-")==v.PREVIOUS, "Refresh the current execution first")
+  local alias = M.resume(v)
+  local run = latest(v.ID,v.ROLE)
+  assert(run and run.alias==alias, "Check the linked member before sharing")
+  return run.id
+end
+
 -- Keep the original request in the local operator Inbox. Never infer a launch
 -- command from the shared task title, or send a second copy through the PTY.
 function M.start(v)
@@ -299,6 +308,7 @@ function M.list(id)
     end)
     local status = not known and "check session" or agent and "running" or "inactive"
     result[#result+1] = {role=row.role, workspace=workspace, revision=row.rev,
+      previous=run and run.id or "-",
       approval=approval(id,row.role,row.rev,team),last=known and agent and agent.session_name or run and run.alias, status=status,
       run=known and agent and run and agent.id==run.member and run.id or nil,
       attempt=run and run.state=="starting" and run.id or nil,

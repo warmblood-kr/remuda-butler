@@ -9,6 +9,14 @@ local function db()
   assert(store:exec([[CREATE TABLE IF NOT EXISTS task_reviews (
     task TEXT, entry TEXT, role TEXT, run TEXT, invitation TEXT DEFAULT '',
     accepted INTEGER DEFAULT 0, answer TEXT DEFAULT '', PRIMARY KEY(task,entry,run))]], {}))
+  assert(store:exec([[CREATE TABLE IF NOT EXISTS task_followups (
+    task TEXT,entry TEXT,parent TEXT,role TEXT,body TEXT,PRIMARY KEY(task,entry))]],{}))
+  -- The note and offline queue must become visible together, including after a crash.
+  assert(store:exec([[CREATE TRIGGER IF NOT EXISTS task_followup_insert AFTER INSERT ON task_followups
+    BEGIN
+      INSERT INTO task_journal VALUES(NEW.task,NEW.entry,NEW.body);
+      INSERT INTO task_reviews(task,entry,role,run) VALUES(NEW.task,NEW.entry,NEW.role,'');
+    END]],{}))
   initialized = store
   return store
 end
@@ -23,12 +31,41 @@ function M.body(v)
   return assert(row, "Check the selected note").body
 end
 
+-- Include exactly one approved exchange, never its ancestors or private Inbox.
+function M.question(v)
+  local body = M.body(v)
+  local row = assert(db():query([[SELECT q.body,a.answer FROM task_followups f
+    JOIN task_journal q ON q.task=f.task AND q.entry=f.parent
+    JOIN task_reviews a ON a.task=f.task AND a.entry=f.parent AND a.answer<>''
+    WHERE f.task=? AND f.entry=?]],{v.ID,v.ENTRY}))[1]
+  if not row then return body end
+  return table.concat({"Previous question",row.body,"Previous answer",row.answer,"Follow-up",body},"\n")
+end
+
 function M.record(v)
   assert(remuda._butler_identity.is_ulid(v.ENTRY), "Use the entry key from task browse")
   M.check_text(v.TEXT)
   local store = db()
   assert(store:exec("INSERT OR IGNORE INTO task_journal VALUES(?,?,?)",{v.ID,v.ENTRY,v.TEXT}))
   assert(M.body(v) == v.TEXT, "Entry already used. Refresh the task.")
+  return v.ENTRY
+end
+
+function M.follow(v)
+  assert(remuda._butler_identity.is_ulid(v.ENTRY),"Use a fresh journal ticket")
+  M.check_text(v.TEXT)
+  local store = db()
+  local prior = assert(store:query([[SELECT role,answer FROM task_reviews WHERE task=? AND entry=?
+    ORDER BY rowid DESC LIMIT 1]],{v.ID,v.PARENT}))[1]
+  assert(prior and prior.answer~="","Select an answered question")
+  local existing = assert(store:query([[SELECT parent,body FROM task_followups
+    WHERE task=? AND entry=?]],{v.ID,v.ENTRY}))[1]
+  if existing then
+    assert(existing.parent==v.PARENT and existing.body==v.TEXT,"Follow-up already recorded")
+    return v.ENTRY
+  end
+  assert(store:exec("INSERT INTO task_followups VALUES(?,?,?,?,?)",
+    {v.ID,v.ENTRY,v.PARENT,prior.role,v.TEXT}))
   return v.ENTRY
 end
 
@@ -41,7 +78,7 @@ local function boundary(store,id,before)
 end
 
 local function item(row)
-  local result = {entry=row.entry,body=row.body}
+  local result = {entry=row.entry,body=row.body,parent=row.parent,question=row.question,reply=row.reply}
   if row.has_review==1 then
     result.review = {entry=row.entry,role=row.role,run=row.run,invitation=row.invitation,
       accepted=row.accepted,answer=row.answer}
@@ -58,14 +95,18 @@ end
 function M.list(id,before)
   local store = db()
   local pending = pending_count(store,id)
-  local rows = assert(store:query([[SELECT j.entry,j.body,r.role,r.run,r.invitation,r.accepted,r.answer,
+  local rows = assert(store:query([[SELECT j.entry,j.body,f.parent,q.body AS question,a.answer AS reply,r.role,r.run,r.invitation,r.accepted,r.answer,
       r.rowid IS NOT NULL AS has_review
-    FROM task_journal j LEFT JOIN task_reviews r ON r.rowid=(
+    FROM task_journal j
+    LEFT JOIN task_followups f ON f.task=j.task AND f.entry=j.entry
+    LEFT JOIN task_journal q ON q.task=f.task AND q.entry=f.parent
+    LEFT JOIN task_reviews a ON a.rowid=(SELECT max(rowid) FROM task_reviews WHERE task=f.task AND entry=f.parent)
+    LEFT JOIN task_reviews r ON r.rowid=(
       SELECT max(rowid) FROM task_reviews WHERE task=j.task AND entry=j.entry)
     WHERE j.task=? AND j.rowid<? ORDER BY j.rowid DESC LIMIT 51]], {id,boundary(store,id,before)}))
   local entries = {}
   for i=1,math.min(#rows,50) do entries[i]=item(rows[i]) end
-  return {ticket=remuda._butler_new_ulid(), pending=pending, entries=remuda.json.array(entries),
+  return {followups=true,ticket=remuda._butler_new_ulid(), pending=pending, entries=remuda.json.array(entries),
     before=before, older=#rows>50 and rows[50].entry or nil}
 end
 remuda.butler.task_journal = M
