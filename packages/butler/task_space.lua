@@ -151,14 +151,17 @@ local function save(id, name, body)
   return uri
 end
 
-local function latest_message(assignment)
+local function latest_message(binding)
+  local assignment=binding.assignment
   local ok, page = pcall(remuda._butler_operator_inbox.task_history,assignment)
   if not ok then return end
   for i=#page.messages,1,-1 do
     local message = page.messages[i]
     if not message.receipt_of then
       local boundary = utf8.offset(message.text,65537)
-      return {text=boundary and message.text:sub(1,boundary-1) .. "…" or message.text,
+      local direct=message.thread_id==assignment and message.in_reply_to==assignment
+        and message.from and message.from.id==binding.original and #message.text<=4096
+      return {source=direct and message.message_id or nil,text=boundary and message.text:sub(1,boundary-1) .. "…" or message.text,
         truncated=boundary~=nil,original=message.message_id==assignment}
     end
   end
@@ -171,6 +174,11 @@ local function browse(id, principal, before)
     local items=catalog()
     if operator then
       remuda.butler.task_flow.titles(items)
+      for _,item in ipairs(items) do
+        local ok,head=pcall(history.load,root(item.id))
+        item.state=ok and head.state or "Check history"
+      end
+      remuda.butler.task_journal.progress(items)
     end
     return remuda.json.encode({tasks=remuda.json.array(items),choices=operator and remuda.butler.task_flow.choices() or nil,start_ticket=operator and remuda._butler_operator_inbox.enabled() and remuda._butler_new_ulid() or nil})
   end
@@ -189,7 +197,7 @@ local function browse(id, principal, before)
   for _,row in ipairs(roles.rows(id)) do
     if principal.tag == "operator" or principal.id == row.member then
       local summary = roles.context({ID=id, ROLE=row.role}, principal)
-      local conversation = principal.tag == "operator" and latest_message(row.assignment) or nil
+      local conversation = principal.tag == "operator" and latest_message(row) or nil
       bindings[#bindings+1] = {role=row.role, member=row.member, summary=summary, conversation=conversation}
     end
   end
@@ -198,7 +206,7 @@ local function browse(id, principal, before)
   if not ok then warnings[#warnings+1] = "Review copies unavailable. Keep the workspace." end
   return remuda.json.encode({id = id, title = name, state = head.state,
     library = operator and remuda.butler.task_flow.library() or nil,
-    flow = operator and true or nil,
+    flow = operator and true or nil, local_title = operator and true or nil,
     delivery = operator and remuda.butler.task_flow.delivery(id) or nil,
     fresh_team = operator and true or nil,
     restore_team = principal.tag=="operator" or nil,
@@ -246,6 +254,7 @@ local function start(v)
 end
 
 local actions = {
+  rename = function(v) existing(v.ID); return remuda.butler.task_flow.rename(v) end,
   reviewer = open_role(remuda.butler.task_flow.reviewer),
   method = open_role(remuda.butler.task_flow.method),
   remember = open_role(remuda.butler.task_flow.remember),
@@ -261,6 +270,7 @@ local actions = {
   learn = open_role(remuda.butler.task_flow.learn),
   configure = open_role(remuda.butler.task_flow.use_rule),
   brief = open_role(remuda.butler.task_journal.continue_from),
+  choose = open_role(remuda.butler.task_journal.choose_mail),
   adopt = open_role(remuda.butler.task_journal.adopt),
   record = open_role(remuda.butler.task_journal.record),
   start = open_role(function(v) return start(v) or "Starting. Confirm delivery once ready." end),
@@ -319,8 +329,10 @@ M.spec = {name = "remuda butler task", verbs = {
   learn = spec("Save local product, process or role guidance","ID","SCOPE","NAME","TEXT"),
   configure = spec("Toggle one saved rule for future launches","ID","KEY","VERSION"),
   brief = spec("Queue only the reviewed excerpt","ID","ENTRY","DECISION","ROLE","TEXT"),
+  choose = spec("Choose an original Inbox reply","ID","TICKET","ROLE","MESSAGE","PRIOR","REASON"),
   adopt = spec("Choose this exact private result", "ID","TICKET","ENTRY","RUN","PRIOR","REASON"),
   record = spec("Save a private operator entry using the browse ticket", "ID","ENTRY","TEXT"),
+  rename = spec("Name this task on this computer","ID","NAME"),
   reviewer = spec("Invite a new reviewer to one selected note","ID","ENTRY","WRITER","VERSION"),
   method = spec("Save a private review method","ID","NAME","WRITE","REVIEW","VERSION"),
   remember = spec("Save one local instruction","ID","NAME","TEXT"),

@@ -6,6 +6,7 @@ local function db()
     ticket TEXT PRIMARY KEY, task TEXT UNIQUE, kind TEXT, request TEXT, state TEXT)]],{}))
   assert(store:exec([[CREATE TABLE IF NOT EXISTS task_choices(
     id TEXT PRIMARY KEY, category TEXT, label TEXT, body TEXT, UNIQUE(category,label,body))]],{}))
+  assert(store:exec("CREATE TABLE IF NOT EXISTS task_names(task TEXT PRIMARY KEY,title TEXT)",{}))
   return store
 end
 
@@ -198,18 +199,23 @@ function M.reviewer(v)
   return b.task_review.pickup(role)
 end
 
+function M.rename(v)
+  assert(v.NAME:match("%S") and #v.NAME<=240 and not v.NAME:find("%c"),"Use a short local title")
+  assert(db():exec("INSERT OR REPLACE INTO task_names VALUES(?,?)",{v.ID,v.NAME}))
+  return v.ID
+end
+
 function M.titles(items)
-  if #items==1 then
-    local item=items[1]
-    local row=assert(db():query("SELECT substr(request,1,60) AS title FROM task_starts WHERE task=?",{item.id}))[1]
-    if row then item.title=row.title:match("^[^\n]+") or item.title end
-    return
-  end
   local by_id={}
   for _,item in ipairs(items) do by_id[item.id]=item end
-  for _,row in ipairs(assert(db():query("SELECT task,substr(request,1,60) AS title FROM task_starts",{}))) do
-    local item=by_id[row.task]
-    if item then item.title=row.title:match("^[^\n]+") or item.title end
+  local filter,args="",{}
+  if #items==1 then filter,args=" WHERE task=?",{items[1].id} end
+  for _,sql in ipairs({"SELECT task,substr(request,1,60) AS title FROM task_starts",
+                       "SELECT task,title FROM task_names"}) do
+    for _,row in ipairs(assert(db():query(sql..filter,args))) do
+      local item=by_id[row.task]
+      if item then item.title=row.title:match("^[^\n]+") or item.title end
+    end
   end
 end
 remuda.butler.task_flow=M

@@ -27,6 +27,26 @@ if task begin "$key" codex other; then exit 1; fi
 task browse "$id" | grep -q '금요일 워크숍'
 [[ $(task list | wc -l) -eq 1 ]]
 if task list | grep -q '워크숍'; then exit 1; fi
+task rename "$id" "Private workshop"
+task browse | grep -q "Private workshop"
+if task list | grep -q "Private workshop"; then exit 1; fi
+# A request is not a reply. Exercise journal persistence with a deterministic
+# replacement for the already-verified operator lookup.
+original=$(r -e "return remuda.butler.task_roles.rows('$id')[1].assignment")
+token=$(ticket)
+if task choose "$id" "$token" assistant "$original" - -; then exit 1; fi
+reply=$(ticket)
+r -e "local mail=remuda._butler_operator_inbox
+ remuda._test_lookup=mail.task_reply
+ mail.task_reply=function(a,m)
+   assert(a=='$original' and m=='$reply')
+   return {text='Chosen public draft',from={id='writer'}}
+ end"
+task choose "$id" "$token" assistant "$reply" - -
+task choose "$id" "$token" assistant "$reply" - -
+if task choose "$id" "$(ticket)" assistant "$reply" - -; then exit 1; fi
+task browse "$id" | grep -q "$reply"
+r -e 'remuda._butler_operator_inbox.task_reply=remuda._test_lookup'
 echo "F0 one private request"
 rule=$(task remember "$id" Workshop "Use KST")
 [[ $(task remember "$id" Workshop "Use KST") == "$rule" ]]
@@ -136,7 +156,13 @@ task brief "$guided" "$follow" "$final" assistant 'Final draft Thursday at 2pm. 
 if task brief "$guided" "$follow" "$final" assistant 'other'; then exit 1; fi
 task browse "$guided" | grep -q "\"decision\":\"$final\""
 approval=$(r -e "return remuda.butler.task_execution.preview({ID='$guided',ROLE='assistant'}).approval")
-task pickup "$guided" assistant "$follow" "$approval" "$writer"
+task activate "$guided" assistant "$approval" "$writer"
+newrun=$(run_for "$guided" assistant)
+task browse | grep -q '2 answered · 1 unsent'
+if member "$guided" assistant "$newrun" "'take','$guided','$follow','$newrun'"; then exit 1; fi
+sent=$(task invite "$guided" "$follow" assistant "$newrun")
+[[ $sent == "$(task invite "$guided" "$follow" assistant "$newrun")" ]]
+if task invite "$guided" "$follow" assistant "$writer"; then exit 1; fi
 replacement=$(run_for "$guided" assistant)
 [[ $replacement != "$writer" && $(run_for "$guided" reviewer) == "$review" ]]
 brief=$(member "$guided" assistant "$replacement" "'take','$guided','$follow','$replacement'")

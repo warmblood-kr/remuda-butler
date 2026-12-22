@@ -27,6 +27,14 @@ local function db()
       INSERT INTO task_journal VALUES(NEW.task,NEW.entry,NEW.body);
       INSERT INTO task_reviews(task,entry,role,run) VALUES(NEW.task,NEW.entry,NEW.role,'');
     END]],{}))
+  assert(store:exec([[CREATE TABLE IF NOT EXISTS task_sources (
+    task TEXT,ticket TEXT,assignment TEXT,message TEXT,author TEXT,body TEXT,prior TEXT,reason TEXT,
+    PRIMARY KEY(task,ticket), UNIQUE(task,message))]],{}))
+  assert(store:exec([[CREATE TRIGGER IF NOT EXISTS task_source_insert AFTER INSERT ON task_sources
+    BEGIN
+      INSERT INTO task_journal VALUES(NEW.task,NEW.ticket,NEW.body);
+      INSERT INTO task_decisions VALUES(NEW.task,NEW.ticket,NEW.ticket,'-',NEW.reason,NEW.prior);
+    END]],{}))
   initialized = store
   return store
 end
@@ -105,10 +113,28 @@ end
 -- Keep decisions local. An answer is immutable once accepted; a later review
 -- cannot change a choice of the note itself (run = "-").
 local function decisions(id)
-  return assert(db():query([[SELECT d.ticket,d.entry,d.run,d.reason,j.body,r.role,r.answer
+  return assert(db():query([[SELECT d.ticket,d.entry,d.run,d.reason,j.body,r.role,r.answer,s.message,s.author
     FROM task_decisions d JOIN task_journal j ON j.task=d.task AND j.entry=d.entry
     LEFT JOIN task_reviews r ON r.task=d.task AND r.entry=d.entry AND r.run=d.run
+    LEFT JOIN task_sources s ON s.task=d.task AND s.ticket=d.ticket
     WHERE d.task=? ORDER BY d.rowid DESC LIMIT 6]],{id}))
+end
+
+function M.choose_mail(v)
+  local binding = assert(remuda.butler.task_roles.find(v.ID,v.ROLE),"Unknown role")
+  local m = remuda._butler_operator_inbox.task_reply(binding.assignment,v.MESSAGE)
+  assert(remuda._butler_identity.is_ulid(v.TICKET),"Refresh this task")
+  M.check_text(m.text)
+  M.check_text(v.REASON)
+  local latest=decisions(v.ID)[1]
+  if latest and latest.ticket==v.TICKET then
+    assert(latest.message==v.MESSAGE and latest.reason==v.REASON,"Choice changed")
+    return v.TICKET
+  end
+  assert((latest and latest.ticket or "-")==v.PRIOR,"Review the newer choice first")
+  assert(db():exec("INSERT INTO task_sources VALUES(?,?,?,?,?,?,?,?)",
+    {v.ID,v.TICKET,binding.assignment,v.MESSAGE,m.from.id,m.text,v.PRIOR,v.REASON}))
+  return v.TICKET
 end
 
 function M.adopt(v)
@@ -148,6 +174,26 @@ function M.continue_from(v)
   end
   assert(store:exec("INSERT INTO task_briefs VALUES(?,?,?,?,?)",{v.ID,v.ENTRY,v.DECISION,v.ROLE,v.TEXT}))
   return v.ENTRY
+end
+
+-- Aggregate the latest attempt per request without reading any Inbox content.
+function M.progress(items)
+  local index={}
+  for _,item in ipairs(items) do index[item.id]=item end
+  local rows=assert(db():query([[SELECT task,
+    CASE WHEN answer<>'' THEN 'answered' WHEN run='' THEN 'unsent'
+      WHEN accepted=1 THEN 'accepted' WHEN invitation='' THEN 'check delivery'
+      ELSE 'invited' END AS phase, count(*) AS n
+    FROM task_reviews WHERE rowid IN (
+      SELECT max(rowid) FROM task_reviews GROUP BY task,entry)
+    GROUP BY task,phase ORDER BY task,phase]],{}))
+  for _,row in ipairs(rows) do
+    local item=index[row.task]
+    if item and item.state=="open" then
+      local prefix=item.progress and item.progress.." · " or ""
+      item.progress=prefix..row.n.." "..row.phase
+    end
+  end
 end
 
 function M.list(id,before)
