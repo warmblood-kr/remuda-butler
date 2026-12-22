@@ -37,6 +37,24 @@ function M.remember(v)
   return save("rule",v.NAME,v.TEXT)
 end
 
+-- Copy only the two supported seats. Prompts are explicitly supplied
+-- again because the originals can contain private project context.
+function M.method(v)
+  local team=remuda.butler.task_team.get(v.ID)
+  assert(team.version and team.version==v.VERSION and #team.roles==2,"Refresh the team")
+  local result={route="writer-review-revise-operator",roles=remuda.json.array({})}
+  local prompts={assistant=v.WRITE,reviewer=v.REVIEW}
+  for _,seat in ipairs(team.roles) do
+    local prompt=assert(prompts[seat.role],"Choose the writer and reviewer pair")
+    local parent=seat.role=="reviewer" and "assistant" or "-"
+    assert(seat.report==parent and seat.peers=="-","Use the writer-reviewer reporting order")
+    remuda.butler.task_journal.check_text(prompt)
+    result.roles[#result.roles+1]={role=seat.role,kind=seat.kind,model=seat.model,
+      report=parent,peers="-",prompt=prompt}
+  end
+  return save("method",v.NAME,remuda.json.encode(result))
+end
+
 function M.choices()
   return remuda.json.array(assert(db():query(
     "SELECT * FROM task_choices ORDER BY rowid DESC LIMIT 50",{})))

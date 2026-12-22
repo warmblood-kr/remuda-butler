@@ -17,7 +17,7 @@ ISOLATED_DAEMON_PID=$!
 for _ in $(seq 70); do [[ -S "$REMUDA_RUNTIME_DIR/remuda/$S.sock" ]] && break; sleep 0.1; done
 isolated_env_check_daemon
 r cluster init --no-listen
-r -e 'remuda._butler_argv={"/bin/sh","-c","sleep 450"};remuda._butler_skip_relay=true;remuda.exec("butler");remuda._butler_agent_builders.codex=function() return {"/bin/sh","-c","sleep 450"} end' >/dev/null
+r -e 'remuda._butler_argv={"/bin/sh","-c","sleep 450"};remuda._butler_skip_relay=true;remuda._butler_readiness_timeout=1;remuda.exec("butler");remuda._butler_agent_builders.codex=function() return {"/bin/sh","-c","sleep 450"} end' >/dev/null
 task() { r butler task "$@"; }
 ticket() { task browse | sed -n 's/.*"start_ticket":"\([[:alnum:]]*\)".*/\1/p'; }
 key=$(ticket)
@@ -52,3 +52,11 @@ question=$(member "$guided" reviewer "$review" "'take','$guided','$entry','$revi
 member "$guided" reviewer "$review" "'answer','$guided','$entry','$review','Use Thursday'"
 task browse "$guided" | grep -q 'Use Thursday'
 echo 'F2 reviewer'
+version=$(r -e "return remuda.butler.task_team.get('$guided').version")
+if task method "$guided" Pair Draft Review stale; then exit 1; fi
+method=$(task method "$guided" Pair 'Write concisely' 'Check dates' "$version")
+r -e "local rows=remuda.butler.task_roles.db():query([[SELECT body FROM task_choices WHERE id=?]],{'$method'})
+ local text=rows[1].body
+ assert(text:find('Check dates') and not text:find('KST') and not text:find('Thursday') and not text:find('work%-'))
+ assert(#remuda.json.decode(text).roles==2)"
+echo 'F3 reusable method'
