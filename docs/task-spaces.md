@@ -171,3 +171,8 @@ Inbox replies stay in Inbox. Refresh the task to check the result.
 Use journal.ticket from browse for a new entry and the matching execution's
 run for an invitation. Only the recipient can take and answer. Reusing an
 entry key cannot overwrite text. A replacement execution needs a new invitation.
+
+If the journal includes an `older` cursor, run
+`remuda butler task browse ID CURSOR` to see the preceding page. Use the
+returned cursor each time. The pending count covers the entire task. New notes
+do not shift the page boundary. Omit the cursor to return to recent entries.

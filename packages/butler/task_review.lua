@@ -79,9 +79,4 @@ function M.pending(id)
   return tonumber(result[1].pending)
 end
 
-function M.reviews(id)
-  return assert(db():query([[SELECT role,run,invitation,accepted,answer,entry FROM task_reviews
-    WHERE rowid IN (SELECT max(rowid) FROM task_reviews WHERE task=? AND entry IN
-      (SELECT entry FROM task_journal WHERE task=? ORDER BY rowid DESC LIMIT 50) GROUP BY entry)]], {id,id}))
-end
 remuda.butler.task_review = M
