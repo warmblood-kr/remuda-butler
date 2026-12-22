@@ -105,6 +105,9 @@ end
 
 function M.apply(v)
   local pattern, pattern_hash = load_version("teams",v.PATTERN)
+  if v.GUIDE=="-" then
+    return save(v.ID,{roles=pattern.roles,pattern=v.PATTERN,pattern_hash=pattern_hash})
+  end
   local guide, guide_hash = load_version("projects",v.GUIDE)
   return save(v.ID,{roles=pattern.roles,pattern=v.PATTERN,guide=v.GUIDE,
     pattern_hash=pattern_hash,guide_hash=guide_hash,instructions=text(guide.instructions)})

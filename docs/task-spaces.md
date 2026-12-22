@@ -146,3 +146,28 @@ If its reporting role has no running execution, the preview marks reporting
 pending and the root Butler supervises the new session. Reassigning that route
 later is manual. The approval covers the team, current assignment, note and
 workspace, and is checked again at launch.
+
+## From a solo note to one review
+
+In local Tasks, save a private note without launching a session. The title and
+artifact paths are shared on Drive. The note and answer live in the operator's
+local SQLite database. They are not replicated across nodes. Task details show
+the latest 50 entries. Use a separate note for each question.
+
+Use **Save for review** to mark a note for one role without sending it. Prepare
+and continue a role when ready. **Request review** asks you to confirm the exact
+note and role. The selected execution receives an Inbox invitation containing
+identifiers and a command, without the note. Running that command accepts and
+opens the question. Use the returned answer command to reply in Tasks. Normal
+Inbox replies stay in Inbox. Refresh the task to check the result.
+
+    remuda butler task browse ID
+    remuda butler task record ID TICKET "Check the installer log"
+    remuda butler task queue ID TICKET review
+    remuda butler task invite ID TICKET review RUN
+    remuda butler task take ID TICKET RUN
+    remuda butler task answer ID TICKET RUN "See line 24"
+
+Use journal.ticket from browse for a new entry and the matching execution's
+run for an invitation. Only the recipient can take and answer. Reusing an
+entry key cannot overwrite text. A replacement execution needs a new invitation.

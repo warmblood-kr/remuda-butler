@@ -184,6 +184,7 @@ local function browse(id, principal)
   local warnings = history.compare(path,reviewed)
   if not ok then warnings[#warnings+1] = "Review copies unavailable. Keep the workspace." end
   return remuda.json.encode({id = id, title = name, state = head.state,
+    journal = principal.tag == "operator" and remuda.butler.task_journal.list(id) or nil,
     copies = ok and copies or nil,
     patterns = principal.tag == "operator" and remuda.butler.task_team.versions("teams") or nil,
     guides = principal.tag == "operator" and remuda.butler.task_team.versions("projects") or nil,
@@ -221,6 +222,11 @@ local function retire(v)
 end
 
 local actions = {
+  queue = open_role(remuda.butler.task_review.queue),
+  invite = open_role(remuda.butler.task_review.invite),
+  take = open_role(remuda.butler.task_review.take),
+  answer = open_role(remuda.butler.task_review.answer),
+  record = open_role(remuda.butler.task_journal.record),
   start = open_role(function(v)
     local message = execution.start(v)
     return link(v.ID, "assistant", message)
@@ -265,12 +271,17 @@ local function spec(about, ...)
 end
 
 M.spec = {name = "remuda butler task", verbs = {
+  queue = spec("Mark a note for later review without sharing it", "ID","ENTRY","ROLE"),
+  invite = spec("Invite one verified execution to review a note", "ID","ENTRY","ROLE","RUN"),
+  take = spec("Accept and read a review as its recipient", "ID","ENTRY","RUN"),
+  answer = spec("Answer an accepted question", "ID","ENTRY","RUN","TEXT"),
+  record = spec("Save a private operator entry using the browse ticket", "ID","ENTRY","TEXT"),
   start = spec("Start a local task in an existing folder", "ID","DIR","KIND","TEXT"),
   reconcile = spec("Check an interrupted launch without repeating it", "ID","ROLE","ATTEMPT"),
   seat = spec("Edit one role. Use - for no leader or peers", "ID","ROLE","KIND","MODEL","REPORT","PEERS","PROMPT"),
   pattern = spec("Publish this role graph to Drive", "ID","NAME"),
   guide = spec("Publish approved project guidance to Drive", "ID","NAME","TEXT"),
-  apply = spec("Bind independent pattern and guide versions", "ID","PATTERN","GUIDE"),
+  apply = spec("Bind team and project versions. Use - for no guide", "ID","PATTERN","GUIDE"),
   isolate = spec("Create a dedicated detached worktree", "ID","ROLE","DIR","KIND","MODEL?"),
   retire = spec("Close a checked execution or archive its inactive dedicated worktree", "ID","ROLE","REVISION"),
   restore = spec("Move an archived worktree back", "ID","ROLE","REVISION"),
@@ -313,7 +324,7 @@ function M.cli(report, principal, stdin)
     return remuda.fail("Unknown Butler caller", 1)
   end
   local shared = {create=true, list=true, mine=true, browse=true, show=true, recall=true,
-    save=true, context=true, accept=true}
+    take=true, answer=true, save=true, context=true, accept=true}
   if principal.tag ~= "operator" and not shared[report.verb] then
     return remuda.fail("This task action requires the local operator", 1)
   end
