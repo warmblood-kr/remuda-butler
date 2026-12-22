@@ -47,6 +47,8 @@ task choose "$id" "$token" assistant "$reply" - -
 if task choose "$id" "$(ticket)" assistant "$reply" - -; then exit 1; fi
 task browse "$id" | grep -q "$reply"
 r -e 'remuda._butler_operator_inbox.task_reply=remuda._test_lookup'
+task thread "$id" assistant | grep -q '금요일 워크숍'
+if task thread "$id" other; then exit 1; fi
 echo "F0 one private request"
 rule=$(task remember "$id" Workshop "Use KST")
 [[ $(task remember "$id" Workshop "Use KST") == "$rule" ]]
@@ -148,6 +150,7 @@ if task finish "$guided" "$final" "$file" "$ver" wrong; then exit 1; fi
 if task finish "$guided" "$decision" "$file" "$ver" "$sha"; then exit 1; fi
 task finish "$guided" "$final" "$file" "$ver" "$sha"
 task browse "$guided" | grep -q '"result":{'
+task browse | grep -q '"state":"completed"'
 if task record "$guided" "$key" 'closed'; then exit 1; fi
 r -e 'remuda._butler_reconcile = function() end; for _, s in ipairs(remuda.ls()) do pcall(remuda.close, s.name) end'
 r stop -f

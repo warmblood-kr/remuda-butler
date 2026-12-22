@@ -13,10 +13,10 @@ local function read_event(row, id)
   return data
 end
 
-function M.load(path)
+function M.load(path, listed)
   local next_event, count = {}, 0
   local events = path .. ".task/events/"
-  local rows = assert(remuda.vfs.list(events))
+  local rows = listed or assert(remuda.vfs.list(events))
   assert(#rows <= 256, "Task history needs compaction")
   for _, row in ipairs(rows) do
     local id = row.path:match("/events/([^/]+)%.json$")

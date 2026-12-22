@@ -299,3 +299,32 @@ local versions and digests again. A change requires another review. The local
 snapshot stays with that question. Matching labels alone cannot establish
 that the reported test ran. Check the build identities and logs before deciding.
 Approval never deploys or completes the task. Use a follow-up to request a rerun.
+
+## Find, hand off and finish a task
+
+**Rename on this computer** changes the local list only. The list summarizes
+the latest review attempt per question. An invitation can be queued without
+being accepted, and a running session may have no request. Refresh when
+delivery is uncertain. Check the Inbox before acting again.
+
+**Assignment history** reads the operator's original thread without sending
+a read receipt. **Choose this Inbox reply** saves an exact local decision for
+a direct reply from the original recipient up to 4096 bytes. For longer
+messages or other senders, review the original and save a private excerpt.
+Starting a replacement for a chosen brief keeps it private until the
+operator confirms an invitation to the new execution.
+
+Use **Complete with this file** to connect the chosen result to a specific
+version. Butler checks the version and digest against the completion inventory.
+The reviewed files are shared on Drive. The link to the local choice stays
+on this computer. **Complete** still works without selecting a file.
+
+After reopening, compare the last supervisor, changed launch settings and
+folder before resuming a role. Closing a task does not close its sessions.
+Review children first when retiring a team.
+
+Use **Preview team and product…** in team options to combine a local method
+or shared team pattern with an optional product guide. Inspect all retained
+roles before confirming. Refresh to discard. Applying settings does not
+start agents. Local rules are selected separately. Publishing a team
+shares its role prompts, including prompts imported from a saved method.
