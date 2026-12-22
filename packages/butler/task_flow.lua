@@ -80,14 +80,34 @@ function M.method(v)
   return save("method",v.NAME,remuda.json.encode(result))
 end
 
-function M.pair(id)
-  local item=assert(choice("method",id),"Choose a saved method")
+-- Templates never participate in the automatic two-person start path.
+function M.template(v)
+  local team=remuda.butler.task_team.get(v.ID)
+  assert(team.version==v.VERSION and #team.roles>0,"Review the current roles first")
+  local roles=remuda.json.array({})
+  local include={}
+  if v.PROMPTS~="-" then
+    for name in v.PROMPTS:gmatch("[^,]+") do include[name]=true end
+  end
+  for _,seat in ipairs(team.roles) do
+    local prompt=include[seat.role] and seat.prompt or ("Perform the "..seat.role.." role.")
+    roles[#roles+1]={role=seat.role,kind=seat.kind,model=seat.model,skill=seat.skill,
+      report=seat.report,peers=seat.peers,prompt=prompt}
+    include[seat.role]=nil
+  end
+  assert(not next(include),"Select existing role names")
+  return save("template",v.NAME,remuda.json.encode({roles=roles}))
+end
+
+function M.local_team(id)
+  local item=assert(assert(db():query([[SELECT body FROM task_choices
+    WHERE category IN ('method','template') AND id=?]],{id}))[1],"Choose a saved team")
   return remuda.json.decode(item.body),id
 end
 
 function M.methods()
   return remuda.json.array(assert(db():query(
-    "SELECT id,label FROM task_choices WHERE category='method' ORDER BY rowid DESC LIMIT 50",{})))
+    "SELECT id,label FROM task_choices WHERE category IN ('method','template') ORDER BY rowid DESC LIMIT 50",{})))
 end
 
 function M.choices()

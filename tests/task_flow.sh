@@ -30,6 +30,32 @@ if task list | grep -q '워크숍'; then exit 1; fi
 task rename "$id" "Private workshop"
 task browse | grep -q "Private workshop"
 if task list | grep -q "Private workshop"; then exit 1; fi
+# The operator's direct reply is visible in the list without consuming it.
+mailid=$(ticket)
+r -e "local db=remuda.butler.task_roles.db()
+ local role=remuda.butler.task_roles.find('$id','assistant')
+ local owner='$REMUDA_BUTLER_OPERATOR_MAILBOX_ID'
+ local mail=remuda._butler_mail
+ local envelope={id='$mailid',from={host='local',id=role.original},to={{host='local',id=owner}},
+   in_reply_to=role.assignment,references={role.assignment}}
+ local function add(mid)
+   envelope.id=mid
+   assert(db:exec([[INSERT INTO simple_inbox(recipient,message_id,envelope,body,delivery)
+     VALUES(?,?,?,'Check Friday','{}')]],{mail.mailbox_key(owner),mid,remuda.json.encode(envelope)}))
+ end
+ add('$mailid')
+ envelope.receipt_of=role.assignment
+ add(remuda._butler_new_ulid())
+ envelope.receipt_of=nil
+ envelope.from.id='other'
+ add(remuda._butler_new_ulid())"
+task browse | grep -F "$mailid" | grep -q '"count":1'
+task draft "$id" assistant "$mailid" | grep -q 'Check Friday'
+r -e "local db=remuda.butler.task_roles.db()
+ assert(db:query([[SELECT is_read FROM simple_inbox WHERE message_id=?]],{'$mailid'})[1].is_read==0)"
+task excerpt "$id" "$(ticket)" assistant "$mailid" 'Only Friday'
+if task browse | grep -q "$mailid"; then exit 1; fi
+echo "I1 exact direct reply and I2 private excerpt"
 # A request is not a reply. Exercise journal persistence with a deterministic
 # replacement for the already-verified operator lookup.
 original=$(r -e "return remuda.butler.task_roles.rows('$id')[1].assignment")
@@ -42,6 +68,11 @@ r -e "local mail=remuda._butler_operator_inbox
    assert(a=='$original' and m=='$reply')
    return {text='Chosen public draft',from={id='writer'}}
  end"
+excerpt=$(ticket)
+task excerpt "$id" "$excerpt" assistant "$reply" "Public part"
+task excerpt "$id" "$excerpt" assistant "$reply" "Public part"
+if task excerpt "$id" "$excerpt" assistant "$reply" "Changed"; then exit 1; fi
+task browse "$id" | grep -q \"source\":\"$reply\"
 task choose "$id" "$token" assistant "$reply" - -
 task choose "$id" "$token" assistant "$reply" - -
 if task choose "$id" "$(ticket)" assistant "$reply" - -; then exit 1; fi
@@ -136,14 +167,20 @@ if task deliver "$delayed" "$delaykey"; then exit 1; fi
 task browse "$delayed" | grep -q '"original":true'
 echo 'Deferred launch binds once'
 revision=$(r -e 'return remuda._butler_new_ulid()')
-task record "$guided" "$revision" "Revise the invitation: Thursday"
+if task revise "$guided" "$revision" "$entry" "$writer" Wrong; then exit 1; fi
+task revise "$guided" "$revision" "$entry" "$review" "Revise the invitation: Thursday"
+task revise "$guided" "$revision" "$entry" "$review" "Revise the invitation: Thursday"
+if task revise "$guided" "$revision" "$entry" "$review" Changed; then exit 1; fi
 task invite "$guided" "$revision" assistant "$writer"
 member "$guided" assistant "$writer" "'take','$guided','$revision','$writer'" | grep -q 'Thursday'
 member "$guided" assistant "$writer" "'answer','$guided','$revision','$writer','Final draft Thursday at 2pm'"
 final=$(r -e 'return remuda._butler_new_ulid()')
 task adopt "$guided" "$final" "$revision" "$writer" "$decision" 'Use the approved time'
 printf 'Earlier draft' | task save "$guided" draft.md -
-artifact=$(printf 'Final draft Thursday at 2pm' | task save "$guided" draft.md -)
+if task export "$guided" "$decision"; then exit 1; fi
+artifact=$(task export "$guided" "$final")
+[[ $artifact == */result.txt ]]
+[[ $(r -e "return remuda.vfs.read('$artifact')") == "Final draft Thursday at 2pm" ]]
 file=${artifact#remuda:///}
 read -r ver sha <<< "$(r -e "local x=remuda.vfs.stat('$artifact'); return x.version..' '..x.sha256")"
 if task finish "$guided" "$final" "$file" "$ver" wrong; then exit 1; fi
@@ -178,6 +215,8 @@ task browse "$guided" | grep -q "\"decision\":\"$final\""
 approval=$(r -e "return remuda.butler.task_execution.preview({ID='$guided',ROLE='assistant'}).approval")
 task activate "$guided" assistant "$approval" "$writer"
 newrun=$(run_for "$guided" assistant)
+r -e "local t=remuda.butler.task_execution
+ assert(not pcall(t.assignment,{ID='$guided',ROLE='assistant'}))"
 task browse | grep -q '2 answered · 1 unsent'
 if member "$guided" assistant "$newrun" "'take','$guided','$follow','$newrun'"; then exit 1; fi
 sent=$(task invite "$guided" "$follow" assistant "$newrun")
@@ -188,6 +227,13 @@ replacement=$(run_for "$guided" assistant)
 brief=$(member "$guided" assistant "$replacement" "'take','$guided','$follow','$replacement'")
 [[ $brief == *'Final draft Thursday at 2pm'* && $brief != *'Use the approved time'* && $brief != *'Calendar confirmed'* ]]
 echo 'G3 private decision survives restart; only approved excerpt handed off'
+revision2=$(ticket)
+task revise "$guided" "$revision2" "$entry" "$review" 'Approved revision only'
+if task invite "$guided" "$revision2" assistant "$writer"; then exit 1; fi
+task invite "$guided" "$revision2" assistant "$replacement"
+revised=$(member "$guided" assistant "$replacement" "'take','$guided','$revision2','$replacement'")
+[[ $revised == *'Approved revision only'* && $revised != *'Use Thursday'* && $revised != *'schedule Thursday'* ]]
+echo "I3 replacement receives only the approved revision"
 
 member "$guided" assistant "$replacement" "'answer','$guided','$follow','$replacement','Thursday at 3pm'"
 task browse "$guided" | grep -q 'Thursday at 3pm'

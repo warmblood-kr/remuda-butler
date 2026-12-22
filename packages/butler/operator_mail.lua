@@ -168,14 +168,14 @@ local function pin_local_reply_sender(address)
   return address
 end
 
-local function projection(row, owner)
+local function projection(row, owner_id)
   local message = remuda.json.decode(row.envelope)
   local recipients
   if message.mail_version == 3 then
     recipients = remuda.json.array({})
     for _, address in ipairs(message.to) do recipients[#recipients + 1] = {role="to", address=address} end
     for _, address in ipairs(message.cc) do recipients[#recipients + 1] = {role="cc", address=address} end
-    if owner == message.from.id then
+    if owner_id == message.from.id then
       local status, err = config.mail.recipient_states(row.message_id, recipients)
       if not status then error("cannot read recipient states: " .. tostring(err), 0) end
       local remote = remuda._butler_group_peer.delivery_states(row.message_id)
@@ -248,8 +248,8 @@ local function cursor(value)
   return seq
 end
 
-local function fetch_rows(from, target, cursor, thread, backward)
-  local rows, err = config.mail.operator_page(from.id, target, cursor, PAGE_SIZE + 1, thread, backward)
+local function fetch_rows(from, target, position, thread, backward)
+  local rows, err = config.mail.operator_page(from.id, target, position, PAGE_SIZE + 1, thread, backward)
   if not rows then error("cannot list the operator inbox: " .. tostring(err), 0) end
   return rows
 end
@@ -519,9 +519,9 @@ end
 
 local function tunnel_history(from, request)
   local root = tunnel_root(from, request.thread_id)
-  local page = history(from, {thread_id=root.id, before_seq=request.before_seq or math.maxinteger})
+  local thread_page_result = history(from, {thread_id=root.id, before_seq=request.before_seq or math.maxinteger})
   local messages = remuda.json.array({})
-  for _, item in ipairs(page.messages) do
+  for _, item in ipairs(thread_page_result.messages) do
     local direct = not (item.recipients or item.receipt_of or item.forward_of)
       and item.from.host == "local" and item.to.host == "local"
     local published = direct and item.in_reply_to and item.from.id == root.to[1].id
@@ -534,7 +534,7 @@ local function tunnel_history(from, request)
     end
   end
   return {status="accepted", thread_id=root.id, accepted_at=root.created_at,
-    messages=messages, previous_before_seq=page.previous_before_seq}
+    messages=messages, previous_before_seq=thread_page_result.previous_before_seq}
 end
 
 local function tunnel_inbox(request, mailbox_id)
@@ -610,6 +610,43 @@ end
 function M.task_recipient(id)
   local _, recipient = original_assignment(owner(), message_id(id))
   return recipient
+end
+
+-- Project only identifiers for the current operator. Cache immutable header
+-- relationships per connection so refreshes need only the new delivery range.
+local indexed = {}
+function M.task_answers(store)
+  if not M.enabled() then return {} end
+  local mailbox=config.mail.mailbox_key(owner().id)
+  if indexed.store~=store then
+    assert(store:exec([[CREATE TEMP TABLE IF NOT EXISTS task_headers(
+      mailbox TEXT, seq INTEGER, parent TEXT, author TEXT, message TEXT,
+      PRIMARY KEY(mailbox,seq))]],{}))
+    indexed={store=store}
+  end
+  local high=assert(store:query(
+    "SELECT max(seq) AS last FROM simple_inbox WHERE recipient=?", {mailbox}))[1].last
+  if not high then return {} end
+  if high~=(indexed[mailbox] or 0) then
+    assert(store:exec([[INSERT OR IGNORE INTO task_headers
+      SELECT recipient,seq,json_extract(envelope,'$.in_reply_to'),
+        json_extract(envelope,'$.from.id'),message_id
+      FROM readable_inbox WHERE recipient=? AND seq>? AND seq<=?
+        AND json_extract(envelope,'$.from.host')='local'
+        AND json_extract(envelope,'$.mail_version') IS NULL
+        AND json_extract(envelope,'$.receipt_of') IS NULL
+        AND json_extract(envelope,'$.in_reply_to')=coalesce(
+          json_extract(envelope,'$.thread_view'),json_extract(envelope,'$.references[0]'))]],
+      {mailbox,indexed[mailbox] or 0,high}))
+    indexed[mailbox]=high
+  end
+  return assert(store:query([[SELECT r.task,r.role,h.message,h.seq FROM task_headers h
+    JOIN task_current_assignments r ON r.assignment=h.parent AND r.original=h.author
+    JOIN simple_inbox i ON i.seq=h.seq AND i.recipient=h.mailbox AND i.message_id=h.message
+    WHERE h.mailbox=?
+      AND NOT EXISTS (SELECT 1 FROM task_sources s WHERE s.task=r.task AND s.message=h.message)
+      AND NOT EXISTS (SELECT 1 FROM task_excerpts e WHERE e.task=r.task AND e.message=h.message)
+    ORDER BY h.seq DESC]],{mailbox}))
 end
 
 -- A read-only page from the local operator mailbox, never from the Drive.

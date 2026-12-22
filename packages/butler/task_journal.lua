@@ -38,6 +38,18 @@ local function db()
   assert(store:exec([[CREATE TABLE IF NOT EXISTS task_results (
     task TEXT,event TEXT,decision TEXT,path TEXT,version TEXT,digest TEXT,
     PRIMARY KEY(task,event))]],{}))
+  assert(store:exec([[CREATE TABLE IF NOT EXISTS task_excerpts(
+    task TEXT, entry TEXT, message TEXT, role TEXT, body TEXT,
+    PRIMARY KEY(task,entry), UNIQUE(task,message))]],{}))
+  assert(store:exec([[CREATE TRIGGER IF NOT EXISTS task_excerpt_insert AFTER INSERT ON task_excerpts
+    BEGIN INSERT INTO task_journal VALUES(NEW.task,NEW.entry,NEW.body); END]],{}))
+  assert(store:exec([[CREATE TABLE IF NOT EXISTS task_revisions(
+    task TEXT, entry TEXT, parent TEXT, run TEXT, body TEXT, PRIMARY KEY(task,entry))]],{}))
+  assert(store:exec([[CREATE TRIGGER IF NOT EXISTS task_revision_insert AFTER INSERT ON task_revisions
+    BEGIN
+      INSERT INTO task_journal VALUES(NEW.task,NEW.entry,NEW.body);
+      INSERT INTO task_reviews(task,entry,role,run) VALUES(NEW.task,NEW.entry,'assistant','');
+    END]],{}))
   initialized = store
   return store
 end
@@ -63,12 +75,41 @@ function M.question(v)
   return table.concat({"Previous question",row.body,"Previous answer",row.answer,"Follow-up",body},"\n")
 end
 
+function M.excerpt(v)
+  M.check_text(v.TEXT)
+  assert(remuda._butler_identity.is_ulid(v.ENTRY),"Refresh this task")
+  remuda._butler_operator_inbox.task_reply(remuda.butler.task_execution.assignment(v),v.MESSAGE)
+  local store=db()
+  assert(store:exec("INSERT OR IGNORE INTO task_excerpts VALUES(?,?,?,?,?)",
+    {v.ID,v.ENTRY,v.MESSAGE,v.ROLE,v.TEXT}))
+  assert(assert(store:query([[SELECT 1 FROM task_excerpts
+    WHERE task=? AND entry=? AND message=? AND role=? AND body=?]],
+    {v.ID,v.ENTRY,v.MESSAGE,v.ROLE,v.TEXT}))[1],"Refresh the saved excerpt")
+  return v.ENTRY
+end
+
 function M.record(v)
   assert(remuda._butler_identity.is_ulid(v.ENTRY), "Use the entry key from task browse")
   M.check_text(v.TEXT)
   local store = db()
   assert(store:exec("INSERT OR IGNORE INTO task_journal VALUES(?,?,?)",{v.ID,v.ENTRY,v.TEXT}))
   assert(M.body(v) == v.TEXT, "Entry already used. Refresh the task.")
+  return v.ENTRY
+end
+
+-- Only the edited brief is delivered. The parent and run are local provenance.
+function M.revise(v)
+  assert(remuda._butler_identity.is_ulid(v.ENTRY),"Refresh this task")
+  M.check_text(v.TEXT)
+  local store=db()
+  local review=assert(store:query([[SELECT run,answer,role FROM task_reviews
+    WHERE task=? AND entry=? ORDER BY rowid DESC LIMIT 1]],{v.ID,v.PARENT}))[1]
+  assert(review and review.role=="reviewer" and review.run==v.RUN and review.answer~="",
+    "Check the reviewer and answer again")
+  local args={v.ID,v.ENTRY,v.PARENT,v.RUN,v.TEXT}
+  assert(store:exec("INSERT OR IGNORE INTO task_revisions VALUES(?,?,?,?,?)",args))
+  assert(assert(store:query([[SELECT 1 FROM task_revisions
+    WHERE task=? AND entry=? AND parent=? AND run=? AND body=?]],args))[1],"Revision changed")
   return v.ENTRY
 end
 
@@ -98,8 +139,8 @@ local function boundary(store,id,before)
   return assert(row,"Unknown journal cursor").position
 end
 
-local function item(row)
-  local result = {decision=row.decision,entry=row.entry,body=row.body,parent=row.parent,question=row.question,reply=row.reply}
+local function journal_item(row)
+  local result = {source=row.source,revision=row.revision,decision=row.decision,entry=row.entry,body=row.body,parent=row.parent,question=row.question,reply=row.reply}
   if row.has_review==1 then
     result.review = {entry=row.entry,role=row.role,run=row.run,invitation=row.invitation,
       accepted=row.accepted,answer=row.answer}
@@ -125,9 +166,15 @@ end
 
 -- The public event has no decision or Inbox identifiers. An interrupted
 -- write leaves no visible link unless this exact event becomes the archive.
-function M.pin(v,event)
+function M.chosen_text(v)
   local chosen=decisions(v.ID)[1]
   assert(chosen and chosen.ticket==v.DECISION,"Review the latest choice first")
+  if chosen.run=="-" then return chosen.body end
+  return assert(chosen.answer,"Check the selected reply")
+end
+
+function M.pin(v,event)
+  M.chosen_text(v)
   for _,file in ipairs(event.files) do
     if file.path==v.FILE and tostring(file.version)==v.VERSION and file.sha256==v.SHA then
       assert(db():exec("INSERT INTO task_results VALUES(?,?,?,?,?,?)",
@@ -190,8 +237,7 @@ end
 -- Only the operator-edited excerpt is queued. Never forward the whole
 -- decision, private reason, or task history to a replacement execution.
 function M.continue_from(v)
-  local chosen=decisions(v.ID)[1]
-  assert(chosen and chosen.ticket==v.DECISION,"Review the latest choice first")
+  M.chosen_text(v)
   assert(remuda.butler.task_team.role(v.ID,v.ROLE),"Select an existing team role")
   assert(remuda._butler_identity.is_ulid(v.ENTRY),"Use a fresh note ticket")
   M.check_text(v.TEXT)
@@ -205,10 +251,29 @@ function M.continue_from(v)
   return v.ENTRY
 end
 
--- Aggregate the latest attempt per request without reading any Inbox content.
+-- Aggregate committed message headers and review attempts without reading bodies.
 function M.progress(items)
   local index={}
   for _,item in ipairs(items) do index[item.id]=item end
+  local store=remuda.butler.task_execution.current_assignments()
+  db()
+  local waiting=assert(store:query([[SELECT r.task FROM task_current_assignments r
+    JOIN task_starts s ON s.task=r.task AND s.state='sent'
+    WHERE r.role='assistant'
+      AND NOT EXISTS (SELECT 1 FROM task_sources x WHERE x.task=r.task)
+      AND NOT EXISTS (SELECT 1 FROM task_excerpts e WHERE e.task=r.task)]],{}))
+  for _,row in ipairs(waiting) do
+    local task=index[row.task]
+    if task and task.state=="open" then task.waiting=true end
+  end
+  for _,answer in ipairs(remuda._butler_operator_inbox.task_answers(db())) do
+    local item=index[answer.task]
+    if item and item.state=="open" then
+      item.waiting=nil
+      item.answer=item.answer or {role=answer.role,message=answer.message,count=0}
+      item.answer.count=item.answer.count+1
+    end
+  end
   local rows=assert(db():query([[SELECT task,
     CASE WHEN answer<>'' THEN 'answered' WHEN run='' THEN 'unsent'
       WHEN accepted=1 THEN 'accepted' WHEN invitation='' THEN 'check delivery'
@@ -228,9 +293,11 @@ end
 function M.list(id,before)
   local store = db()
   local pending = pending_count(store,id)
-  local rows = assert(store:query([[SELECT j.entry,j.body,b.decision,f.parent,q.body AS question,a.answer AS reply,r.role,r.run,r.invitation,r.accepted,r.answer,
+  local rows = assert(store:query([[SELECT j.entry,j.body,x.message AS source,z.parent AS revision,b.decision,f.parent,q.body AS question,a.answer AS reply,r.role,r.run,r.invitation,r.accepted,r.answer,
       r.rowid IS NOT NULL AS has_review
     FROM task_journal j
+    LEFT JOIN task_revisions z ON z.task=j.task AND z.entry=j.entry
+    LEFT JOIN task_excerpts x ON x.task=j.task AND x.entry=j.entry
     LEFT JOIN task_briefs b ON b.task=j.task AND b.entry=j.entry
     LEFT JOIN task_followups f ON f.task=j.task AND f.entry=j.entry
     LEFT JOIN task_journal q ON q.task=f.task AND q.entry=f.parent
@@ -239,7 +306,7 @@ function M.list(id,before)
       SELECT max(rowid) FROM task_reviews WHERE task=j.task AND entry=j.entry)
     WHERE j.task=? AND j.rowid<? ORDER BY j.rowid DESC LIMIT 51]], {id,boundary(store,id,before)}))
   local entries = {}
-  for i=1,math.min(#rows,50) do entries[i]=item(rows[i]) end
+  for i=1,math.min(#rows,50) do entries[i]=journal_item(rows[i]) end
   return {decisions=remuda.json.array(decisions(id)),followups=true,ticket=remuda._butler_new_ulid(), pending=pending, entries=remuda.json.array(entries),
     before=before, older=#rows>50 and rows[50].entry or nil}
 end

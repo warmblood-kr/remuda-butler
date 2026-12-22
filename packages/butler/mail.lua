@@ -81,8 +81,9 @@ local function inline_instance(recipient, to)
 end
 
 local function trace_inline_storage(id, mailbox_key, instance)
-  if type(_butler_session_trace) ~= "function" then return end
-  _butler_session_trace("inline_mail_saved", "message=" .. id .. " mailbox=" .. mailbox_key
+  local trace = rawget(_G, "_butler_session_trace")
+  if type(trace) ~= "function" then return end
+  trace("inline_mail_saved", "message=" .. id .. " mailbox=" .. mailbox_key
     .. " instance=" .. (instance or "-") .. " offer=" .. (instance and "staged" or "inbox_only"))
 end
 
@@ -93,7 +94,7 @@ local function simple_rows(name)
   return rows
 end
 
-local function message_id()
+local function new_message_id()
   return remuda._butler_new_ulid()
 end
 
@@ -108,7 +109,7 @@ local function write_atomic(path, content, fresh)
       return nil, path:match("([^/]+)$") .. " already exists; refusing to overwrite it"
     end
   end
-  local temporary = path .. ".tmp-" .. message_id()
+  local temporary = path .. ".tmp-" .. new_message_id()
   local file, err = io.open(temporary, "w")
   if not file then return nil, err end
   local ok, write_err = file:write(content)
@@ -590,7 +591,7 @@ local function queue(from, to, text, subject, in_reply_to, references, matrix, r
       end
     end
   end
-  local id = stable_id or message_id()
+  local id = stable_id or new_message_id()
   local object_id = "object-" .. id
   local sender, body = from.alias or "outside", tostring(text)
   if matrix then body = cap_matrix_body(body) end
@@ -804,7 +805,7 @@ local function reply(caller, parent_id, text, as_operator, deliver, deliver_peer
     in_reply_to = parent_id, references = references,
   }
   if matrix_parent then
-    message.reply_id = message_id()
+    message.reply_id = new_message_id()
     message.matrix_route = { room_id = parent.matrix.room_id, event_id = parent.matrix.event_id,
       thread_root = parent.matrix.thread_root, in_reply_to = parent.matrix.in_reply_to,
       room_kind = parent.matrix.room or parent.matrix.room_kind,
@@ -828,7 +829,7 @@ local function deliver_forward(message)
     if not ready then return queue_fail("cannot prepare Butler mail storage: " .. tostring(ready_err), "storage") end
     local note_json = ""
     if note and note ~= "" then
-      local note_id = "object-" .. message_id()
+      local note_id = "object-" .. new_message_id()
       local wrote, err = write_atomic(disk.objects .. note_id, note, true)
       if not wrote then return nil, "cannot write the forward note: " .. tostring(err) end
       note_json = ',"note_object_id":' .. config.json_quote(note_id)
@@ -964,7 +965,7 @@ local function persist_reads(name, shown, receipt, peer_receipts_only)
           local message = bus.messages[id]
           local agent_receipt = receipt and supports_read_receipt(message)
             and (not peer_receipts_only or message.peer_thread == 2)
-          local receipt_id = agent_receipt and message_id() or nil
+          local receipt_id = agent_receipt and new_message_id() or nil
           wrote, err = config.simple.store.mark_read(config.simple.db, file_component(name), id, agent_receipt, receipt_id)
           if not wrote then break end
         end
@@ -1086,7 +1087,7 @@ end
 
 -- Unread count for the session list, rendered often: the file is read once
 -- (load_inbox is memoized); queue and inbox keep the in-memory list current.
-local function unread(name)
+local function unread_count(name)
   load_inbox(name)
   retry_unreadable(name)
   return #mailbox(name)
@@ -1200,7 +1201,7 @@ local function queue_logical(from, recipients, text, fields, request)
   local simple = assert(config.simple)
   local disk = paths(from.id)
   if not disk then return nil, "logical mail storage is unavailable" end
-  local id = fields.id or message_id()
+  local id = fields.id or new_message_id()
   local object = {id="object-" .. id, content=text, bytes=#text, content_type="text/plain; charset=utf-8"}
   local to, cc, delivered_to = remuda.json.array({}), remuda.json.array({}), {}
   local function add_delivery(recipient, role, read, offer)
@@ -1266,7 +1267,7 @@ local function operator_read(name, id, receipt)
   local who = file_component(name)
   local wrote, err
   if receipt then
-    wrote, err = simple.store.mark_peer_read(simple.db, who, id, message_id())
+    wrote, err = simple.store.mark_peer_read(simple.db, who, id, new_message_id())
   else
     wrote, err = simple.store.mark_read(simple.db, who, id, false)
   end
@@ -1389,7 +1390,7 @@ end
 
 local function confirm_inline(name, token, attempt, outcome)
   local store, db = inline_store()
-  local receipt_id = attempt.receipt == 1 and message_id() or nil
+  local receipt_id = attempt.receipt == 1 and new_message_id() or nil
   local ok, err = store.confirm_inline(db, file_component(name), token, attempt, receipt_id, outcome)
   if not ok then return nil, err end
   cache_read(name, attempt.message_id)
@@ -1471,10 +1472,10 @@ local function queue_task(from, to, text, subject)
   return queue(from, to, text, subject, nil, nil, nil, nil, nil, nil, true)
 end
 
-remuda._butler_mail = { mailbox = mailbox, queue = queue, accept_delivery = accept_delivery, reply = reply, forward = forward, forward_delivery = deliver_forward, inbox = inbox, unread = unread, append = append,
+remuda._butler_mail = { mailbox = mailbox, queue = queue, accept_delivery = accept_delivery, reply = reply, forward = forward, forward_delivery = deliver_forward, inbox = inbox, unread = unread_count, append = append,
   render_message = render_message, cache_read = cache_read, supports_read_receipt = supports_read_receipt,
   queue_task = queue_task, reply_context = reply_context, read_replied_message = read_replied_message,
-  operator_page = operator_page, operator_topics = operator_topics, operator_message = operator_message,
+  mailbox_key = file_component, operator_page = operator_page, operator_topics = operator_topics, operator_message = operator_message,
   operator_reply_events = operator_reply_events,
   operator_resolved_replies = operator_resolved_replies,
   operator_read = operator_read, operator_read_thread = operator_read_thread,
@@ -1504,7 +1505,7 @@ remuda._butler_mail = { mailbox = mailbox, queue = queue, accept_delivery = acce
     return queue(from, to, text, subject, nil, nil, nil, receipt_of,
       { id = stable_id, created_at = created_at })
   end,
-  new_message_id = message_id,
+  new_message_id = new_message_id,
   queue_receipt = function(from, to, text, subject, receipt_of, stable_id, created_at)
     return queue(from, to, text, subject, nil, nil, nil, receipt_of,
       { id = stable_id, created_at = created_at })

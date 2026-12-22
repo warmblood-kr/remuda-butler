@@ -41,6 +41,25 @@ local function latest(id,role)
     ORDER BY rowid DESC LIMIT 1]], {id,role}))[1]
 end
 
+-- A role can outlive a process. Once replaced, its original mail belongs
+-- in history, not in the queue of current answers.
+function M.current_assignments()
+  local store=db()
+  assert(store:exec("CREATE INDEX IF NOT EXISTS task_runs_by_role ON task_runs(task,role)",{}))
+  assert(store:exec([[CREATE TEMP VIEW IF NOT EXISTS task_current_assignments AS
+    SELECT r.* FROM task_roles r
+    WHERE r.delivery=r.assignment AND r.pending='' AND r.original=coalesce((
+      SELECT member FROM task_runs WHERE task=r.task AND role=r.role
+      ORDER BY rowid DESC LIMIT 1),r.original)]],{}))
+  return store
+end
+
+function M.assignment(v)
+  local row=assert(M.current_assignments():query(
+    "SELECT assignment FROM task_current_assignments WHERE task=? AND role=?",{v.ID,v.ROLE}))[1]
+  return assert(row,"Assignment changed").assignment
+end
+
 local function live(agent)
   local caller = remuda._butler_caller_principal
   return agent and caller.enforcing(agent) and caller.live(agent)

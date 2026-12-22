@@ -56,6 +56,22 @@ seat "$a" lead -
 seat "$a" editor lead
 task seat "$a" reviewer codex default writer editor "Check facts" missing-guide
 v=$(version "$a")
+if task template "$a" Old - "$before"; then exit 1; fi
+if task template "$a" Wrong missing "$v"; then exit 1; fi
+saved=$(task template "$a" Editors reviewer "$v")
+d=$(new_task Delta)
+if task begin "$(r -e 'return remuda._butler_new_ulid()')" "$saved" Auto; then exit 1; fi
+token=$(r -e "return remuda.butler.task_team.compose({ID='$d',PATTERN='local:$saved',GUIDE='-'}).token")
+task apply "$d" "local:$saved" - "$token"
+r -e "local t=remuda.butler.task_team.get('$d')
+ assert(#t.roles==4 and not t.instructions and not t.guidance)
+ assert(#remuda.butler.task_execution.list('$d')==0 and #remuda.butler.task_roles.rows('$d')==0)
+ local seats={}
+ for _,s in ipairs(t.roles) do seats[s.role]=s end
+ assert(seats.reviewer.report=='writer' and seats.reviewer.peers=='editor')
+ assert(seats.reviewer.prompt=='Check facts' and seats.reviewer.skill=='missing-guide')
+ assert(seats.writer.prompt~='Handle writer')"
+echo 'I5 private team keeps selected prompts and no execution'
 if task fresh "$a" writer "$before"; then exit 1; fi
 task fresh "$a" lead "$v"
 task fresh "$a" writer "$v"
