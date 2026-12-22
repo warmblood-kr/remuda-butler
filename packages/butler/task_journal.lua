@@ -35,6 +35,9 @@ local function db()
       INSERT INTO task_journal VALUES(NEW.task,NEW.ticket,NEW.body);
       INSERT INTO task_decisions VALUES(NEW.task,NEW.ticket,NEW.ticket,'-',NEW.reason,NEW.prior);
     END]],{}))
+  assert(store:exec([[CREATE TABLE IF NOT EXISTS task_results (
+    task TEXT,event TEXT,decision TEXT,path TEXT,version TEXT,digest TEXT,
+    PRIMARY KEY(task,event))]],{}))
   initialized = store
   return store
 end
@@ -118,6 +121,32 @@ local function decisions(id)
     LEFT JOIN task_reviews r ON r.task=d.task AND r.entry=d.entry AND r.run=d.run
     LEFT JOIN task_sources s ON s.task=d.task AND s.ticket=d.ticket
     WHERE d.task=? ORDER BY d.rowid DESC LIMIT 6]],{id}))
+end
+
+-- The public event has no decision or Inbox identifiers. An interrupted
+-- write leaves no visible link unless this exact event becomes the archive.
+function M.pin(v,event)
+  local chosen=decisions(v.ID)[1]
+  assert(chosen and chosen.ticket==v.DECISION,"Review the latest choice first")
+  for _,file in ipairs(event.files) do
+    if file.path==v.FILE and tostring(file.version)==v.VERSION and file.sha256==v.SHA then
+      assert(db():exec("INSERT INTO task_results VALUES(?,?,?,?,?,?)",
+        {v.ID,event.id,v.DECISION,v.FILE,v.VERSION,v.SHA}))
+      return
+    end
+  end
+  error("File changed. Review the artifact again")
+end
+
+function M.result(id,archive,files,copies)
+  if not archive or not copies then return end
+  local link=assert(db():query("SELECT * FROM task_results WHERE task=? AND event=?",{id,archive}))[1]
+  if not link then return end
+  for i,file in ipairs(files) do
+    if file.path==link.path and file.sha256==link.digest and tostring(file.version)==link.version then
+      return {decision=link.decision,copy=copies[i],version=link.version}
+    end
+  end
 end
 
 function M.choose_mail(v)

@@ -10,6 +10,8 @@ local function db()
   assert(store:exec([[CREATE TABLE IF NOT EXISTS task_runs (
     id TEXT PRIMARY KEY, task TEXT, role TEXT, rev TEXT, alias TEXT UNIQUE,
     member TEXT DEFAULT '', instance TEXT DEFAULT '', state TEXT DEFAULT 'starting')]], {}))
+  assert(store:exec([[CREATE TABLE IF NOT EXISTS task_launch_profiles (
+    run TEXT PRIMARY KEY, approval TEXT, parent TEXT)]],{}))
   return store
 end
 
@@ -231,6 +233,7 @@ local function resume(v, first)
   local name = "task-" .. id:lower()
   assert(db():exec("INSERT INTO task_runs(id,task,role,rev,alias) VALUES(?,?,?,?,?)",
     {id,v.ID,v.ROLE,plan.revision,name}))
+  assert(db():exec("INSERT INTO task_launch_profiles VALUES(?,?,?)",{id,plan.approval,plan.parent}))
   local brief = "Task " .. v.ID .. " / " .. v.ROLE .. "\n" .. plan.summary .. skill
   local model = c.model ~= "default" and c.model or nil
   if first then brief = nil end
@@ -339,9 +342,19 @@ function M.executor(member)
   return lines
 end
 
+local function recovery(workspace,seat)
+  if workspace.archived then return "Restore the archived worktree" end
+  if seat and (workspace.kind~=seat.kind or workspace.model~=seat.model) then
+    return "Review the changed agent or model"
+  end
+  local ok,path=pcall(remuda.fs.realpath,workspace.dir.."/.")
+  if not ok or path~=workspace.dir then return "Check the original folder" end
+end
+
 function M.list(id)
   local team = teams.get(id)
-  local result = {}
+  local result,seats = {},{}
+  for _,seat in ipairs(team.roles) do seats[seat.role]=seat end
   for _,row in ipairs(assert(db():query("SELECT role,config,rev FROM task_execution WHERE task=? ORDER BY role",{id}))) do
     local run = latest(id,row.role)
     local workspace = json.decode(row.config)
@@ -349,9 +362,13 @@ function M.list(id)
       return active(run) or existing_member(roles.find(id,row.role),workspace)
     end)
     local status = not known and "check session" or agent and "running" or "inactive"
+    local token=approval(id,row.role,row.rev,team)
+    local profile=run and assert(db():query("SELECT * FROM task_launch_profiles WHERE run=?",{run.id}))[1]
     result[#result+1] = {role=row.role, workspace=workspace, revision=row.rev,
+      recovery=recovery(workspace,seats[row.role]), launched_by=profile and profile.parent,
+      changed=profile and profile.approval~=token or false,
       previous=run and run.id or "-",
-      approval=approval(id,row.role,row.rev,team),last=known and agent and agent.session_name or run and run.alias, status=status,
+      approval=token,last=known and agent and agent.session_name or run and run.alias, status=status,
       run=known and agent and run and agent.id==run.member and run.id or nil,
       attempt=run and run.state=="starting" and run.id or nil,
       instance=known and agent and agent.instance_id or nil, executor=known and agent and agent.id or nil}

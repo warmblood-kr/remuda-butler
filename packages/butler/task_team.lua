@@ -155,8 +155,14 @@ local function load_version(kind,key)
   return value, entry.sha256
 end
 
-function M.apply(v)
-  local pattern, pattern_hash = load_version("teams",v.PATTERN)
+local function load_team(key)
+  local id=key:match("^local:(%w+)$")
+  if id then return remuda.butler.task_flow.pair(id) end
+  return load_version("teams",key)
+end
+
+function M.compose(v)
+  local pattern, pattern_hash = load_team(v.PATTERN)
   validate(pattern)
   local current = M.get(v.ID)
   assert(not current.guidance or #current.guidance==0,"Remove local rules before replacing the team")
@@ -168,12 +174,23 @@ function M.apply(v)
     end
   end
   retain(pattern,current.roles)
-  if v.GUIDE=="-" then
-    return save(v.ID,{roles=pattern.roles,pattern=v.PATTERN,pattern_hash=pattern_hash})
+  local plan={roles=pattern.roles,pattern=v.PATTERN,pattern_hash=pattern_hash}
+  if v.GUIDE~="-" then
+    local guide, hash = load_version("projects",v.GUIDE)
+    plan.guide,plan.guide_hash,plan.instructions=v.GUIDE,hash,text(guide.instructions)
   end
-  local guide, guide_hash = load_version("projects",v.GUIDE)
-  return save(v.ID,{roles=pattern.roles,pattern=v.PATTERN,guide=v.GUIDE,
-    pattern_hash=pattern_hash,guide_hash=guide_hash,instructions=text(guide.instructions)})
+  validate(plan)
+  local stamps={"review",current.version or "-",pattern_hash,plan.guide_hash or "-"}
+  for _,seat in ipairs(current.roles) do
+    stamps[#stamps+1]=table.concat({seat.role,seat.kind,seat.model},":")
+  end
+  return {team=plan,token=table.concat(stamps,"|")}
+end
+
+function M.apply(v)
+  local proposal=M.compose(v)
+  assert(not v.TOKEN or v.TOKEN==proposal.token,"Team or product changed. Preview again")
+  return save(v.ID,proposal.team)
 end
 
 function M.versions(kind)

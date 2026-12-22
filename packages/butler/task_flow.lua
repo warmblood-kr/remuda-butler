@@ -80,6 +80,16 @@ function M.method(v)
   return save("method",v.NAME,remuda.json.encode(result))
 end
 
+function M.pair(id)
+  local item=assert(choice("method",id),"Choose a saved method")
+  return remuda.json.decode(item.body),id
+end
+
+function M.methods()
+  return remuda.json.array(assert(db():query(
+    "SELECT id,label FROM task_choices WHERE category='method' ORDER BY rowid DESC LIMIT 50",{})))
+end
+
 function M.choices()
   return remuda.json.array(assert(db():query(
     "SELECT * FROM task_choices WHERE category IN ('rule','method') ORDER BY rowid DESC LIMIT 50",{})))

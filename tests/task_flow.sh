@@ -47,6 +47,8 @@ task choose "$id" "$token" assistant "$reply" - -
 if task choose "$id" "$(ticket)" assistant "$reply" - -; then exit 1; fi
 task browse "$id" | grep -q "$reply"
 r -e 'remuda._butler_operator_inbox.task_reply=remuda._test_lookup'
+task thread "$id" assistant | grep -q '금요일 워크숍'
+if task thread "$id" other; then exit 1; fi
 echo "F0 one private request"
 rule=$(task remember "$id" Workshop "Use KST")
 [[ $(task remember "$id" Workshop "Use KST") == "$rule" ]]
@@ -88,6 +90,16 @@ r -e "local rows=remuda.butler.task_roles.db():query([[SELECT body FROM task_cho
  local text=rows[1].body
  assert(text:find('Check dates') and not text:find('KST') and not text:find('Thursday') and not text:find('work%-'))
  assert(#remuda.json.decode(text).roles==2)"
+blank=$(task create Reuse | awk 'NR==1 {print $1}')
+guide=$(task guide "$guided" Workshop 'Use the calendar')
+plan=$(task compose "$blank" "local:$method" "$guide")
+[[ $plan == *'Use the calendar'* && $plan == *'Write concisely'* && $plan != *'Calendar confirmed'* ]]
+token=$(r -e "return remuda.butler.task_team.compose({ID='$blank',PATTERN='local:$method',GUIDE='$guide'}).token")
+if task apply "$blank" "local:$method" - "$token"; then exit 1; fi
+task apply "$blank" "local:$method" "$guide" "$token"
+if task apply "$blank" "local:$method" "$guide" "$token"; then exit 1; fi
+r -e "local t=remuda.butler.task_team.get('$blank');assert(#t.roles==2 and t.instructions=='Use the calendar')
+ assert(#remuda.butler.task_execution.list('$blank')==0)"
 echo 'F3 reusable method'
 newkey=$(ticket)
 launch=$(task begin "$newkey" "$method" 'Product launch')
@@ -130,8 +142,15 @@ member "$guided" assistant "$writer" "'take','$guided','$revision','$writer'" | 
 member "$guided" assistant "$writer" "'answer','$guided','$revision','$writer','Final draft Thursday at 2pm'"
 final=$(r -e 'return remuda._butler_new_ulid()')
 task adopt "$guided" "$final" "$revision" "$writer" "$decision" 'Use the approved time'
-printf 'Final draft Thursday at 2pm'  | task save "$guided" draft.md -
-task complete "$guided"
+printf 'Earlier draft' | task save "$guided" draft.md -
+artifact=$(printf 'Final draft Thursday at 2pm' | task save "$guided" draft.md -)
+file=${artifact#remuda:///}
+read -r ver sha <<< "$(r -e "local x=remuda.vfs.stat('$artifact'); return x.version..' '..x.sha256")"
+if task finish "$guided" "$final" "$file" "$ver" wrong; then exit 1; fi
+if task finish "$guided" "$decision" "$file" "$ver" "$sha"; then exit 1; fi
+task finish "$guided" "$final" "$file" "$ver" "$sha"
+task browse "$guided" | grep -q '"result":{'
+task browse | grep -q '"state":"completed"'
 if task record "$guided" "$key" 'closed'; then exit 1; fi
 r -e 'remuda._butler_reconcile = function() end; for _, s in ipairs(remuda.ls()) do pcall(remuda.close, s.name) end'
 r stop -f
@@ -146,6 +165,7 @@ page=$(task browse "$guided")
 task browse | grep -q 'Check dates'
 
 task reopen "$guided"
+task browse "$guided" | grep -q '"result":{'
 [[ $(run_for "$guided" assistant) == "$writer" ]]
 r -e 'remuda._butler_agent_builders.codex=function() return {"/bin/sh","-c","sleep 120"} end'
 follow=$(r -e 'return remuda._butler_new_ulid()')

@@ -34,9 +34,14 @@ end
 
 -- Cache only immutable title bytes, keyed by the digest in this listing.
 local names, cached = {}, 0
-local function catalog()
-  local lines = {}
+local function catalog(with_state)
+  local lines,events = {},{}
   for _, row in ipairs(check(remuda.vfs.list(prefix))) do
+    local event=with_state and row.path:match("^tasks/([^/]+)/%.task/events/")
+    if event then
+      events[event]=events[event] or {}
+      table.insert(events[event],row)
+    end
     local id = row.path:match("^tasks/([^/]+)/%.task/TASK%.md$")
     if remuda._butler_identity.is_ulid(id) then
       local ok, name = false, nil
@@ -53,6 +58,12 @@ local function catalog()
         end
       end
       lines[#lines + 1] = {id = id, title = ok and name or "[unavailable]"}
+    end
+  end
+  if with_state then
+    for _,item in ipairs(lines) do
+      local ok,head=pcall(remuda.butler.task_history.load,root(item.id),events[item.id] or {})
+      item.state=ok and head.state or "Check history"
     end
   end
   table.sort(lines, function(a, b) return a.id > b.id end)
@@ -151,33 +162,47 @@ local function save(id, name, body)
   return uri
 end
 
+local function conversation_item(binding,message)
+  if message.receipt_of then return end
+  local boundary=utf8.offset(message.text,65537)
+  local direct=message.thread_id==binding.assignment and message.in_reply_to==binding.assignment
+    and message.from and message.from.id==binding.original and #message.text<=4096
+  return {source=direct and message.message_id or nil,
+    text=boundary and message.text:sub(1,boundary-1) .. "…" or message.text,
+    truncated=boundary~=nil, original=message.message_id==binding.assignment,
+    sender=message.from and message.from.id}
+end
+
 local function latest_message(binding)
-  local assignment=binding.assignment
-  local ok, page = pcall(remuda._butler_operator_inbox.task_history,assignment)
+  local ok,page=pcall(remuda._butler_operator_inbox.task_history,binding.assignment)
   if not ok then return end
   for i=#page.messages,1,-1 do
-    local message = page.messages[i]
-    if not message.receipt_of then
-      local boundary = utf8.offset(message.text,65537)
-      local direct=message.thread_id==assignment and message.in_reply_to==assignment
-        and message.from and message.from.id==binding.original and #message.text<=4096
-      return {source=direct and message.message_id or nil,text=boundary and message.text:sub(1,boundary-1) .. "…" or message.text,
-        truncated=boundary~=nil,original=message.message_id==assignment}
-    end
+    local item=conversation_item(binding,page.messages[i])
+    if item then return item end
   end
 end
 
-local function browse(id, principal, before)
+local function thread(v)
+  local binding=assert(roles.find(v.ID,v.ROLE),"Check this assignment")
+  local before=v.BEFORE and assert(math.tointeger(v.BEFORE),"Invalid cursor")
+  assert(not before or before>0,"Invalid cursor")
+  local page=remuda._butler_operator_inbox.task_history(binding.assignment,before)
+  local messages={}
+  for _,m in ipairs(page.messages) do
+    local item=conversation_item(binding,m)
+    if item then messages[#messages+1]=item end
+  end
+  return {role=v.ROLE,messages=remuda.json.array(messages),
+    older=page.previous_before_seq and tostring(page.previous_before_seq)}
+end
+
+local function browse(id, principal, before, proposal, conversation)
   check(not before or principal.tag=='operator', 'Journal pages require the local operator')
   local operator=principal.tag=="operator" and remuda._butler_simple_inbox
   if not id then
-    local items=catalog()
+    local items=catalog(operator)
     if operator then
       remuda.butler.task_flow.titles(items)
-      for _,item in ipairs(items) do
-        local ok,head=pcall(history.load,root(item.id))
-        item.state=ok and head.state or "Check history"
-      end
       remuda.butler.task_journal.progress(items)
     end
     return remuda.json.encode({tasks=remuda.json.array(items),choices=operator and remuda.butler.task_flow.choices() or nil,start_ticket=operator and remuda._butler_operator_inbox.enabled() and remuda._butler_new_ulid() or nil})
@@ -189,8 +214,11 @@ local function browse(id, principal, before)
     name=item.title
   end
   local head, _, reviewed, archive = history.load(path)
-  local files = {}
+  local files,versions = {},{}
   for _, row in ipairs(check(remuda.vfs.list(path .. "artifacts/"))) do
+    if operator and row["local"] and #row.conflicts==0 then
+      versions[#versions+1]={path=row.path,version=tostring(row.version),sha=row.sha256}
+    end
     files[#files + 1] = "remuda:///" .. row.path
   end
   local bindings = {}
@@ -213,6 +241,10 @@ local function browse(id, principal, before)
     role_folders = principal.tag == "operator" or nil,
     journal = principal.tag == "operator" and remuda.butler.task_evidence.attach(id,remuda.butler.task_journal.list(id,before)) or nil,
     copies = ok and copies or nil,
+    proposal=proposal, conversation=conversation, threads=operator and true or nil,
+    methods=operator and remuda.butler.task_flow.methods() or nil,
+    versions=operator and remuda.json.array(versions) or nil,
+    result=operator and ok and remuda.butler.task_journal.result(id,archive,reviewed,copies) or nil,
     patterns = principal.tag == "operator" and remuda.butler.task_team.versions("teams") or nil,
     guides = principal.tag == "operator" and remuda.butler.task_team.versions("projects") or nil,
     team = principal.tag == "operator" and remuda.butler.task_team.get(id) or nil,
@@ -279,6 +311,10 @@ local actions = {
   seat = open_role(remuda.butler.task_team.seat),
   pattern = open_role(remuda.butler.task_team.pattern),
   guide = open_role(remuda.butler.task_team.guide),
+  thread = function(v,p) return browse(v.ID,p,nil,nil,thread(v)) end,
+  compose = open_role(function(v,p)
+    return browse(v.ID,p,nil,remuda.butler.task_team.compose(v))
+  end),
   apply = open_role(remuda.butler.task_team.apply),
   retire = retire,
   isolate = open_role(execution.isolate),
@@ -304,6 +340,11 @@ local actions = {
     check(v.INPUT == "-", "Use - to read the artifact from stdin")
     return save(v.ID, v.NAME, stdin)
   end,
+  finish = open_role(function(v)
+    return history.transition(existing(v.ID),"completed",write,function(event)
+      remuda.butler.task_journal.pin(v,event)
+    end)
+  end),
   complete = function(v) return history.transition(existing(v.ID), "completed", write) end,
   reopen = function(v) return history.transition(existing(v.ID), "open", write) end,
 }
@@ -343,7 +384,9 @@ M.spec = {name = "remuda butler task", verbs = {
   seat = spec("Edit one role. Use - for no leader or peers", "ID","ROLE","KIND","MODEL","REPORT","PEERS","PROMPT","SKILL?"),
   pattern = spec("Publish this role graph to Drive", "ID","NAME"),
   guide = spec("Publish approved project guidance to Drive", "ID","NAME","TEXT"),
-  apply = spec("Bind team and project versions. Use - for no guide", "ID","PATTERN","GUIDE"),
+  thread = spec("Read a local assignment page","ID","ROLE","BEFORE?"),
+  compose = spec("Preview a team and optional product","ID","PATTERN","GUIDE"),
+  apply = spec("Bind team and project versions. Use - for no guide", "ID","PATTERN","GUIDE","TOKEN?"),
   isolate = spec("Create a dedicated detached worktree", "ID","ROLE","DIR","KIND","MODEL?"),
   retire = spec("Close a checked execution or archive its inactive dedicated worktree", "ID","ROLE","REVISION"),
   restore = spec("Move an archived worktree back", "ID","ROLE","REVISION"),
@@ -365,6 +408,7 @@ M.spec = {name = "remuda butler task", verbs = {
   link = spec("Link an original operator assignment", "ID", "ROLE", "MESSAGE"),
   recall = spec("Read a linked assignment or operator thread", "ID", "MESSAGE", "BEFORE?"),
   save = spec("Save a new artifact version from stdin using -", "ID", "NAME", "INPUT"),
+  finish = spec("Complete with this reviewed file", "ID","DECISION","FILE","VERSION","SHA"),
   complete = spec("Record completion and the artifact inventory", "ID"),
   reopen = spec("Reopen without replaying messages", "ID"),
 }}
