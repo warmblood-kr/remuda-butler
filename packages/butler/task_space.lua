@@ -198,6 +198,7 @@ local function browse(id, principal, before)
   if not ok then warnings[#warnings+1] = "Review copies unavailable. Keep the workspace." end
   return remuda.json.encode({id = id, title = name, state = head.state,
     flow = operator and true or nil,
+    delivery = operator and remuda.butler.task_flow.delivery(id) or nil,
     restore_team = principal.tag=="operator" or nil,
     role_folders = principal.tag == "operator" or nil,
     journal = principal.tag == "operator" and remuda.butler.task_evidence.attach(id,remuda.butler.task_journal.list(id,before)) or nil,
@@ -238,7 +239,8 @@ local function retire(v)
 end
 
 local function start(v)
-  return link(v.ID,"assistant",execution.start(v))
+  local message=execution.start(v)
+  if message then return link(v.ID,"assistant",message) end
 end
 
 local actions = {
@@ -255,7 +257,8 @@ local actions = {
   pickup = open_role(remuda.butler.task_review.pickup),
   follow = open_role(remuda.butler.task_journal.follow),
   record = open_role(remuda.butler.task_journal.record),
-  start = open_role(start),
+  start = open_role(function(v) return start(v) or "Starting. Confirm delivery once ready." end),
+  deliver = open_role(function(v) return remuda.butler.task_flow.deliver(v,start) end),
   reconcile = open_role(execution.reconcile),
   seat = open_role(remuda.butler.task_team.seat),
   pattern = open_role(remuda.butler.task_team.pattern),
@@ -311,6 +314,7 @@ M.spec = {name = "remuda butler task", verbs = {
   method = spec("Save a private review method","ID","NAME","WRITE","REVIEW","VERSION"),
   remember = spec("Save one local instruction","ID","NAME","TEXT"),
   begin = spec("Start once in a fresh local workspace","TICKET","KIND","TEXT","RULE?"),
+  deliver = spec("Deliver after exact launch registration","ID","TICKET"),
   start = spec("Start a local task in an existing folder", "ID","DIR","KIND","TEXT"),
   reconcile = spec("Check an interrupted launch without repeating it", "ID","ROLE","ATTEMPT"),
   seat = spec("Edit one role. Use - for no leader or peers", "ID","ROLE","KIND","MODEL","REPORT","PEERS","PROMPT"),

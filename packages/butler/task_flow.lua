@@ -94,17 +94,48 @@ function M.begin(v,create,start)
   local prior=assert(store:query("SELECT * FROM task_starts WHERE ticket=?",{v.TICKET}))[1]
   if prior then
     assert(prior.kind==v.KIND and prior.request==request,"Refresh Tasks before starting another request")
-    assert(prior.state=="sent","Delivery uncertain. Inspect Tasks before retrying: "..prior.task)
     return prior.task
   end
   local id=remuda._butler_new_ulid()
   assert(store:exec("INSERT INTO task_starts VALUES(?,?,?,?,?)",{v.TICKET,id,v.KIND,request,"pending"}))
   create("Task "..id:sub(-8),id)
   if pair then remuda.butler.task_team.install_pair(id,pair) end
-  start({ID=id,KIND=kind,TEXT=request,DIR=M.workspace()})
-  if pair then start_reviewer(id) end
-  assert(store:exec("UPDATE task_starts SET state='sent' WHERE ticket=?",{v.TICKET}))
+  if start({ID=id,KIND=kind,TEXT=request,DIR=M.workspace()}) then
+    assert(store:exec("UPDATE task_starts SET state='sent' WHERE ticket=?",{v.TICKET}))
+    if pair then start_reviewer(id) end
+  else
+    local plan=remuda.butler.task_execution.list(id)[1]
+    assert(store:exec("UPDATE task_starts SET state=? WHERE ticket=?",{plan.previous,v.TICKET}))
+  end
   return id
+end
+
+function M.delivery(id)
+  local row=assert(db():query("SELECT ticket,request,state FROM task_starts WHERE task=? AND state!='sent'",{id}))[1]
+  if not row then return end
+  local status=remuda._butler_bus.launch_failures or {}
+  local plan=remuda.butler.task_execution.list(id)[1]
+  row.ready=plan and plan.run==row.state or false
+  row.failed=plan and plan.last and status[plan.last]~=nil or false
+  return row
+end
+
+-- Called only by a local operator after a nonblocking launch. Never from
+-- a timer or browse, and never resume a different generation to send mail.
+function M.deliver(v,start)
+  local store=db()
+  local row=assert(store:query("SELECT * FROM task_starts WHERE task=? AND ticket=?",{v.ID,v.TICKET}))[1]
+  assert(row and remuda._butler_identity.is_ulid(row.state),"Check delivery before continuing")
+  local run=remuda.butler.task_execution.verified(v.ID,"assistant",row.state)
+  local plan=remuda.butler.task_execution.preview({ID=v.ID,ROLE="assistant"})
+  assert(plan.revision==run.rev and plan.session==run.alias,"Workspace changed")
+  local kind,_,pair=resolve(row.kind,"")
+  assert(not pair or remuda.butler.task_team.get(v.ID).route==pair.route,"Review the team again")
+  assert(store:exec("UPDATE task_starts SET state='pending' WHERE ticket=?",{v.TICKET}))
+  assert(start({ID=v.ID,KIND=kind,TEXT=row.request,DIR=plan.workspace.dir}))
+  assert(store:exec("UPDATE task_starts SET state='sent' WHERE ticket=?",{v.TICKET}))
+  if pair then start_reviewer(v.ID) end
+  return v.ID
 end
 
 -- A fresh reviewer gets a separate directory and an invitation to one

@@ -77,3 +77,20 @@ check_pair "$both"
 task browse "$both" | grep -q 'Use KST'
 if task preview "$both" reviewer | grep -q 'Use KST'; then exit 1; fi
 echo 'F4 independent workspace and method'
+# Hold the real registration callback until after begin returns.
+r -e 'local impl=remuda._butler_launch_impl;local orig=impl.launch_agent
+  impl.launch_agent=function(...)
+    local args=table.pack(...)
+    impl.launch_agent=orig
+    remuda._flow_finish=function() return orig(table.unpack(args,1,args.n)) end
+    return "launching "..args[2]
+  end'
+delaykey=$(ticket)
+delayed=$(task begin "$delaykey" codex 'Deferred request')
+if task deliver "$delayed" "$delaykey"; then exit 1; fi
+r -e 'remuda._flow_finish()'
+task browse "$delayed" | grep -q '"ready":true'
+task deliver "$delayed" "$delaykey"
+if task deliver "$delayed" "$delaykey"; then exit 1; fi
+task browse "$delayed" | grep -q '"original":true'
+echo 'Deferred launch binds once'

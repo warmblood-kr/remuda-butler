@@ -224,11 +224,18 @@ local function resume(v, first)
   local brief = "Task " .. v.ID .. " / " .. v.ROLE .. "\n" .. plan.summary
   local model = c.model ~= "default" and c.model or nil
   if first then brief = nil end
-  remuda._butler_launch_impl.launch_agent(c.kind,name,c.dir,model,plan.parent,brief)
-  local agent = remuda._butler_bus.agents[name]
-  assert(live(agent), "Check the pending session before retrying: " .. name)
-  assert(db():exec("UPDATE task_runs SET state='running',member=?,instance=? WHERE id=?",
-    {agent.id,agent.instance_id,id}))
+  local function registered(actual,instance)
+    local run=assert(latest(v.ID,v.ROLE))
+    local agent=remuda._butler_bus.agents[name]
+    assert(actual==name and run.id==id and run.state=="starting" and live(agent)
+      and agent.instance_id==instance and agent.cwd==c.dir,"Registration changed")
+    assert(db():exec("UPDATE task_runs SET state='running',member=?,instance=? WHERE id=? AND state='starting'",
+      {agent.id,instance,id}))
+  end
+  local result=remuda._butler_launch_impl.launch_agent(c.kind,name,c.dir,model,plan.parent,brief,
+    nil,nil,nil,nil,registered)
+  if result=="launching "..name then return name,"pending" end
+  assert(latest(v.ID,v.ROLE).state=="running","Check the pending session before retrying: "..name)
   if c.folder then return name end
   local ok, stamp = pcall(tree.snapshot,c.dir)
   if ok and stamp ~= "" then
@@ -249,7 +256,8 @@ function M.activate(v)
 end
 
 function M.resume_review(v)
-  local alias = M.activate(v)
+  local alias,pending = M.activate(v)
+  if pending then return nil end
   local run = latest(v.ID,v.ROLE)
   assert(run and run.alias==alias, "Check the linked member before sharing")
   return run.id
@@ -272,7 +280,8 @@ function M.start(v)
     "Review the original workspace")
   assert(not prior or prior.state=="closed" or plan.session, "Continue the previous task instead")
   v.REVISION = plan.approval
-  local alias = resume(v,true)
+  local alias,pending = resume(v,true)
+  if pending then return nil end
   local run = latest(v.ID,v.ROLE)
   assert(run.alias == alias and active(run), "Check the original execution")
   local sent = remuda._butler_operator_inbox.run({kind="send",session=alias,instance_id=run.instance,

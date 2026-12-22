@@ -100,7 +100,7 @@ local function trust_env()
 end
 
 local FIRST_TASK_TYPE_LIMIT = 8192
-local function launch_agent(kind, requested_name, cwd, model, parent, task, relaunch_identity, fresh_trusted_cwd, profile, relaunch_context)
+local function launch_agent(kind, requested_name, cwd, model, parent, task, relaunch_identity, fresh_trusted_cwd, profile, relaunch_context, on_registered)
   local candidates = kind and { kind } or configured_agent_order()
   local compatible = {}
   for _, candidate in ipairs(candidates) do
@@ -1098,7 +1098,12 @@ local function launch_agent(kind, requested_name, cwd, model, parent, task, rela
   local result
   choose(candidates, choose_opts, function(actual, selected_kind, attempts, instance_id)
     local ok, value = pcall(finish, actual, selected_kind, attempts, instance_id)
-    if ok then result = value
+    if ok then
+      result = value
+      if on_registered and actual and value==actual then
+        local bound,reason=pcall(on_registered,actual,instance_id)
+        if not bound then _butler_session_trace("task_registration_failed",name..": "..tostring(reason)) end
+      end
     else
       bus.launch_failures = bus.launch_failures or {}
       bus.launch_failures[name] = { attempts = attempts, error = tostring(value) }
