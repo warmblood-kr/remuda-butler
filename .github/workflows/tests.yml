@@ -153,6 +153,8 @@ jobs:
         run: |
           bash tests/butler_task_space.sh &
           task_suite=$!
+          bash tests/task_flow.sh &
+          flow_suite=$!
           bash tests/butler_simple_inbox_acceptance.sh
           bash tests/butler_task_handoff.sh
           bash tests/butler_inbox_db_loss.sh
@@ -161,6 +163,7 @@ jobs:
           bash tests/relay_intake_shadow.sh
           bash tests/relay_0003_upgrade.sh
           wait "$task_suite"
+          wait "$flow_suite"
 
   sqlite-liveness:
     runs-on: ubuntu-latest

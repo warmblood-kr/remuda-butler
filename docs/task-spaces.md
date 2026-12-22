@@ -18,9 +18,38 @@ Starting with the browser would tie routing to a transient alias. Establish the
 persistent path first. Team shutdown and removal of disposable worktrees require
 separate local ownership and preservation checks even after completion.
 
+## From a first draft to a reusable review
+
+In the local Browser choose **Drive → Tasks → New task**. With a configured
+operator Inbox, enter one request and choose **Start with Codex**. Use
+**Agent, guidance and team…** for Claude Code, OpenCode, or a saved method.
+You need an installed, signed-in agent. Your request goes to the selected
+writer. The local list uses a short excerpt, while Drive gets a generic title
+and assignment references. Existing folders are untouched. A dedicated working
+directory does not restrict an agent's OS permissions.
+
+Use **Refresh** to check for registration and replies. If the agent is slow,
+**Deliver saved request** becomes available for the exact registered writer.
+Check the Inbox before attempting any uncertain operation. **Copy message**
+copies the displayed message. A queued request is not an answer.
+
+* Choose **Save guidance on this computer** and enter just the reusable rule.
+  Select it explicitly on a later request. It is sent to the writer only.
+* Put a draft and any schedule details in **Add private note**. Choose
+  **Add reviewer for this note** and check the saved text. The reviewer starts
+  with the writer’s agent and model. If registration
+  is delayed, refresh and invite the reviewer when ready. Use **Prepare
+  revision for writer** to edit the handoff, then invite the writer.
+* **Save writer and reviewer** records these two roles, their models and
+  fresh instructions locally. Choose **Start both** on another request.
+  Review remains operator-directed. Files, original prompts and permissions
+  do not transfer with the method. Only the latest 50 choices are shown.
+* Completion keeps the journal and artifacts. Reopening does not start
+  sessions. Use a follow-up and resume just the role that needs to respond.
+
 ## Start with a local folder
 
-In the local Browser choose **Drive → Tasks → New**. Use a short, shareable
+In the local Browser choose **Drive → Tasks → New task**. Expand options and choose **Create shared title**. Use a short, shareable
 title. Choose **Start work here**, select a trusted folder, check the agent
 and replace the suggested request if necessary. Confirm once. The folder
 can be an ordinary directory. The assistant receives the request in its

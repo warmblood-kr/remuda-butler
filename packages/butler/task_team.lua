@@ -75,6 +75,12 @@ local function save(id,team)
   return team.version
 end
 
+function M.install_pair(id,pair)
+  assert(pair.route=="writer-review-revise-operator" and #pair.roles==2,"Unknown review method")
+  assert(#M.get(id).roles==0,"Keep the original team")
+  return save(id,pair)
+end
+
 function M.seat(v)
   local team = M.get(v.ID)
   local item = {role=v.ROLE,kind=v.KIND,model=v.MODEL,report=v.REPORT,peers=v.PEERS,prompt=v.PROMPT}

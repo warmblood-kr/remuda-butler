@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+set -euo pipefail
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+REMUDA_BIN=${REMUDA_BIN:-remuda}
+REMUDA_BIN=$(command -v "$REMUDA_BIN")
+source "$REPO/tests/lib/isolated_env.sh"
+isolated_env_prepare tsgui default
+export REMUDA_NO_UPDATE_CHECK=1
+export REMUDA_BUTLER_OPERATOR_MAILBOX_ID=01ARZ3NDEKTSV4RRFFQ69G5FAV
+
+mod="$XDG_DATA_HOME/remuda/mods/butler"
+mkdir -p "$mod"
+cp -R "$REPO/extension.toml" "$REPO/packages" "$mod/"
+r() { "$REMUDA_BIN" -s "$S" "$@"; }
+r daemon >"$T/daemon.log" 2>&1 &
+ISOLATED_DAEMON_PID=$!
+for _ in $(seq 70); do [[ -S "$REMUDA_RUNTIME_DIR/remuda/$S.sock" ]] && break; sleep 0.1; done
+isolated_env_check_daemon
+r cluster init --no-listen
+r -e 'remuda._butler_argv={"/bin/sh","-c","sleep 450"};remuda._butler_skip_relay=true;remuda._butler_readiness_timeout=1;remuda.exec("butler");remuda._butler_agent_builders.codex=function() return {"/bin/sh","-c","sleep 450"} end' >/dev/null
+task() { r butler task "$@"; }
+ticket() { task browse | sed -n 's/.*"start_ticket":"\([[:alnum:]]*\)".*/\1/p'; }
+key=$(ticket)
+id=$(task begin "$key" codex '금요일 워크숍')
+[[ -n $id && $(task begin "$key" codex '금요일 워크숍') == "$id" ]]
+if task begin "$key" codex other; then exit 1; fi
+task browse "$id" | grep -q '금요일 워크숍'
+[[ $(task list | wc -l) -eq 1 ]]
+if task list | grep -q '워크숍'; then exit 1; fi
+echo "F0 one private request"
+rule=$(task remember "$id" Workshop "Use KST")
+[[ $(task remember "$id" Workshop "Use KST") == "$rule" ]]
+guided=$(task begin "$(ticket)" codex 'Next workshop' "$rule")
+task browse "$guided" | grep -q 'Use KST'
+if task browse "$id" | grep -q 'Use KST'; then exit 1; fi
+if task begin "$(ticket)" codex 'unknown' wrong; then exit 1; fi
+echo 'F1 scoped guidance'
+entry=$(r -e 'return remuda._butler_new_ulid()')
+task record "$guided" "$entry" 'Draft Friday; schedule Thursday'
+run_for() { r -e "return remuda.butler.task_roles.db():query([[SELECT id FROM task_runs WHERE task=? AND role=? ORDER BY rowid DESC]],{'$1','$2'})[1].id"; }
+writer=$(run_for "$guided" assistant)
+if task reviewer "$guided" "$entry" wrong -; then exit 1; fi
+task reviewer "$guided" "$entry" "$writer" -
+if task reviewer "$guided" "$entry" "$writer" -; then exit 1; fi
+[[ $writer == "$(run_for "$guided" assistant)" ]]
+review=$(run_for "$guided" reviewer)
+member() {
+ r -e "local a=remuda.butler.task_execution.verified('$1','$2','$3');local m=remuda.butler.task_space;return m.cli(remuda.cli.parse(m.spec,{$4}),{tag='member',id=a.member,instance_id=a.instance})"
+}
+question=$(member "$guided" reviewer "$review" "'take','$guided','$entry','$review'")
+[[ $question == *'schedule Thursday'* && $question != *'Use KST'* ]]
+member "$guided" reviewer "$review" "'answer','$guided','$entry','$review','Use Thursday'"
+task browse "$guided" | grep -q 'Use Thursday'
+echo 'F2 reviewer'
+version=$(r -e "return remuda.butler.task_team.get('$guided').version")
+if task method "$guided" Pair Draft Review stale; then exit 1; fi
+method=$(task method "$guided" Pair 'Write concisely' 'Check dates' "$version")
+r -e "local rows=remuda.butler.task_roles.db():query([[SELECT body FROM task_choices WHERE id=?]],{'$method'})
+ local text=rows[1].body
+ assert(text:find('Check dates') and not text:find('KST') and not text:find('Thursday') and not text:find('work%-'))
+ assert(#remuda.json.decode(text).roles==2)"
+echo 'F3 reusable method'
+newkey=$(ticket)
+launch=$(task begin "$newkey" "$method" 'Product launch')
+[[ $(task begin "$newkey" "$method" 'Product launch') == "$launch" ]]
+check_pair() {
+ local page
+ page=$(task browse "$1")
+ [[ $(grep -o '"status":"running"' <<< "$page" | wc -l) -eq 2 ]]
+ [[ $page == *"Write concisely"* && $page == *"Check dates"* && $page != *'Thursday'* ]]
+ [[ $(run_for "$1" assistant) != "$writer" && $(run_for "$1" reviewer) != "$review" ]]
+}
+check_pair "$launch"
+if task browse "$launch" | grep -q 'Use KST'; then exit 1; fi
+both=$(task begin "$(ticket)" "$method" 'Workshop two' "$rule")
+check_pair "$both"
+task browse "$both" | grep -q 'Use KST'
+if task preview "$both" reviewer | grep -q 'Use KST'; then exit 1; fi
+echo 'F4 independent workspace and method'
+# Hold the real registration callback until after begin returns.
+r -e 'local impl=remuda._butler_launch_impl;local orig=impl.launch_agent
+  impl.launch_agent=function(...)
+    local args=table.pack(...)
+    impl.launch_agent=orig
+    remuda._flow_finish=function() return orig(table.unpack(args,1,args.n)) end
+    return "launching "..args[2]
+  end'
+delaykey=$(ticket)
+delayed=$(task begin "$delaykey" codex 'Deferred request')
+if task deliver "$delayed" "$delaykey"; then exit 1; fi
+r -e 'remuda._flow_finish()'
+task browse "$delayed" | grep -q '"ready":true'
+task deliver "$delayed" "$delaykey"
+if task deliver "$delayed" "$delaykey"; then exit 1; fi
+task browse "$delayed" | grep -q '"original":true'
+echo 'Deferred launch binds once'
+revision=$(r -e 'return remuda._butler_new_ulid()')
+task record "$guided" "$revision" "Revise the invitation: Thursday"
+task invite "$guided" "$revision" assistant "$writer"
+member "$guided" assistant "$writer" "'take','$guided','$revision','$writer'" | grep -q 'Thursday'
+member "$guided" assistant "$writer" "'answer','$guided','$revision','$writer','Final draft Thursday at 2pm'"
+printf 'Final draft Thursday at 2pm' | task save "$guided" draft.md -
+task complete "$guided"
+if task record "$guided" "$key" 'closed'; then exit 1; fi
+r -e 'remuda._butler_reconcile = function() end; for _, s in ipairs(remuda.ls()) do pcall(remuda.close, s.name) end'
+r stop -f
+wait "$ISOLATED_DAEMON_PID" || true
+r daemon >"$T/restart.log" 2>&1 &
+ISOLATED_DAEMON_PID=$!
+for _ in $(seq 70); do [[ -S "$REMUDA_RUNTIME_DIR/remuda/$S.sock" ]] && break; sleep 0.1; done
+isolated_env_check_daemon
+page=$(task browse "$guided")
+[[ $page == *'Final draft Thursday at 2pm'* && $page == *'draft.md'* && $page != *'"status":"running"'* ]]
+task browse | grep -q 'Check dates'
+task reopen "$guided"
+[[ $(run_for "$guided" assistant) == "$writer" ]]
+r -e 'remuda._butler_agent_builders.codex=function() return {"/bin/sh","-c","sleep 120"} end'
+follow=$(r -e 'return remuda._butler_new_ulid()')
+task follow "$guided" "$follow" "$revision" 'Change to 3pm'
+approval=$(r -e "return remuda.butler.task_execution.preview({ID='$guided',ROLE='assistant'}).approval")
+task pickup "$guided" assistant "$follow" "$approval" "$writer"
+replacement=$(run_for "$guided" assistant)
+[[ $replacement != "$writer" && $(run_for "$guided" reviewer) == "$review" ]]
+member "$guided" assistant "$replacement" "'take','$guided','$follow','$replacement'" | grep -q 'Final draft Thursday at 2pm'
+member "$guided" assistant "$replacement" "'answer','$guided','$follow','$replacement','Thursday at 3pm'"
+task browse "$guided" | grep -q 'Thursday at 3pm'
+echo "F5 restart and revise"

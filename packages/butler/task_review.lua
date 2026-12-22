@@ -48,6 +48,7 @@ function M.pickup(v)
   assert(pending.role==v.ROLE and pending.answer=="","Check this question again")
   journal.body(v)
   v.RUN = remuda.butler.task_execution.resume_review(v)
+  if not v.RUN then return "Starting reviewer. Refresh and invite once ready." end
   return M.invite(v)
 end
 
