@@ -156,7 +156,12 @@ task brief "$guided" "$follow" "$final" assistant 'Final draft Thursday at 2pm. 
 if task brief "$guided" "$follow" "$final" assistant 'other'; then exit 1; fi
 task browse "$guided" | grep -q "\"decision\":\"$final\""
 approval=$(r -e "return remuda.butler.task_execution.preview({ID='$guided',ROLE='assistant'}).approval")
-task pickup "$guided" assistant "$follow" "$approval" "$writer"
+task activate "$guided" assistant "$approval" "$writer"
+newrun=$(run_for "$guided" assistant)
+if member "$guided" assistant "$newrun" "'take','$guided','$follow','$newrun'"; then exit 1; fi
+sent=$(task invite "$guided" "$follow" assistant "$newrun")
+[[ $sent == "$(task invite "$guided" "$follow" assistant "$newrun")" ]]
+if task invite "$guided" "$follow" assistant "$writer"; then exit 1; fi
 replacement=$(run_for "$guided" assistant)
 [[ $replacement != "$writer" && $(run_for "$guided" reviewer) == "$review" ]]
 brief=$(member "$guided" assistant "$replacement" "'take','$guided','$follow','$replacement'")
