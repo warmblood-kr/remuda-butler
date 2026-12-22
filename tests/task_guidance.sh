@@ -76,3 +76,30 @@ r -e "local rows=remuda.butler.task_execution.list('$a');assert(#rows==4)
  local preview=remuda.butler.task_execution.preview({ID='$a',ROLE='reviewer'})
  assert(preview.summary:find('Validate dates') and preview.reporting=='online')"
 echo 'G5 four seats; missing skill repaired without replacing siblings'
+
+# Changing the next launch plan must leave live seats in place.
+seat "$a" editor lead
+r -e "for _,row in ipairs(remuda.butler.task_execution.list('$a')) do
+ assert(row.changed and row.run and row.launched_by and not row.recovery) end"
+r -e 'remuda._butler_reconcile=function() end; for _,s in ipairs(remuda.ls()) do pcall(remuda.close,s.name) end'
+r stop -f
+wait "$ISOLATED_DAEMON_PID" || true
+r daemon >"$T/restart.log" 2>&1 &
+ISOLATED_DAEMON_PID=$!
+for _ in $(seq 70); do [[ -S "$REMUDA_RUNTIME_DIR/remuda/$S.sock" ]] && break; sleep 0.1; done
+isolated_env_check_daemon
+task browse "$a" | grep -q '"changed":true'
+r -e 'remuda._butler_agent_builders.codex=function() return {"/bin/sh","-c","sleep 120"} end'
+r -e "local e=remuda.butler.task_execution
+ local rows=e.list('$a');assert(#rows==4)
+ for _,row in ipairs(rows) do
+   assert(not row.run and not row.recovery)
+   if row.role=='editor' then
+     remuda._editor_dir=row.workspace.dir
+     e.activate({ID='$a',ROLE=row.role,REVISION=row.approval,PREVIOUS=row.previous})
+   end
+ end"
+r -e "for _,row in ipairs(remuda.butler.task_execution.list('$a')) do
+ if row.role=='editor' then assert(row.run and not row.changed and row.workspace.dir==remuda._editor_dir)
+ else assert(not row.run) end end"
+echo 'H5 restored only the requested role after daemon restart'
