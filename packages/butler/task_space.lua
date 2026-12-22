@@ -170,12 +170,16 @@ local function browse(id, principal, before)
   if not id then
     local items=catalog()
     if operator then
-      for _,item in ipairs(items) do item.title=remuda.butler.task_flow.title(item.id) or item.title end
+      remuda.butler.task_flow.titles(items)
     end
-    return remuda.json.encode({tasks=remuda.json.array(items),start_ticket=operator and remuda._butler_new_ulid() or nil})
+    return remuda.json.encode({tasks=remuda.json.array(items),choices=operator and remuda.butler.task_flow.choices() or nil,start_ticket=operator and remuda._butler_new_ulid() or nil})
   end
   local path, name = existing(id)
-  if operator then name=remuda.butler.task_flow.title(id) or name end
+  if operator then
+    local item={id=id,title=name}
+    remuda.butler.task_flow.titles({item})
+    name=item.title
+  end
   local head, _, reviewed, archive = history.load(path)
   local files = {}
   for _, row in ipairs(check(remuda.vfs.list(path .. "artifacts/"))) do
@@ -193,6 +197,7 @@ local function browse(id, principal, before)
   local warnings = history.compare(path,reviewed)
   if not ok then warnings[#warnings+1] = "Review copies unavailable. Keep the workspace." end
   return remuda.json.encode({id = id, title = name, state = head.state,
+    flow = operator and true or nil,
     restore_team = principal.tag=="operator" or nil,
     role_folders = principal.tag == "operator" or nil,
     journal = principal.tag == "operator" and remuda.butler.task_evidence.attach(id,remuda.butler.task_journal.list(id,before)) or nil,
@@ -237,6 +242,7 @@ local function start(v)
 end
 
 local actions = {
+  remember = open_role(remuda.butler.task_flow.remember),
   begin = function(v) return remuda.butler.task_flow.begin(v,create,start) end,
   queue = open_role(remuda.butler.task_review.queue),
   invite = open_role(remuda.butler.task_review.invite),
@@ -299,7 +305,8 @@ M.spec = {name = "remuda butler task", verbs = {
   pickup = spec("Resume and invite one role", "ID","ROLE","ENTRY","REVISION","PREVIOUS"),
   follow = spec("Queue a follow-up for the same role", "ID","ENTRY","PARENT","TEXT"),
   record = spec("Save a private operator entry using the browse ticket", "ID","ENTRY","TEXT"),
-  begin = spec("Start once in a fresh local workspace","TICKET","KIND","TEXT"),
+  remember = spec("Save one local instruction","ID","NAME","TEXT"),
+  begin = spec("Start once in a fresh local workspace","TICKET","KIND","TEXT","RULE?"),
   start = spec("Start a local task in an existing folder", "ID","DIR","KIND","TEXT"),
   reconcile = spec("Check an interrupted launch without repeating it", "ID","ROLE","ATTEMPT"),
   seat = spec("Edit one role. Use - for no leader or peers", "ID","ROLE","KIND","MODEL","REPORT","PEERS","PROMPT"),

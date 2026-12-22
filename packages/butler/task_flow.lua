@@ -4,6 +4,8 @@ local function db()
   local store = remuda.butler.task_roles.db()
   assert(store:exec([[CREATE TABLE IF NOT EXISTS task_starts(
     ticket TEXT PRIMARY KEY, task TEXT UNIQUE, kind TEXT, request TEXT, state TEXT)]],{}))
+  assert(store:exec([[CREATE TABLE IF NOT EXISTS task_choices(
+    id TEXT PRIMARY KEY, category TEXT, label TEXT, body TEXT, UNIQUE(category,label,body))]],{}))
   return store
 end
 
@@ -15,27 +17,62 @@ function M.workspace()
   return dir
 end
 
+local function choice(category,id)
+  if not id or id=="-" then return end
+  local rows=assert(db():query("SELECT * FROM task_choices WHERE category=? AND id=?",{category,id}))
+  return assert(rows[1],"Refresh saved choices")
+end
+
+local function save(category,label,body)
+  assert(label:match("%S") and #label<=96 and not label:find("%c"),"Use a short name")
+  local store=db()
+  assert(store:exec("INSERT OR IGNORE INTO task_choices VALUES(?,?,?,?)",
+    {remuda._butler_new_ulid(),category,label,body}))
+  return assert(store:query("SELECT id FROM task_choices WHERE category=? AND label=? AND body=?",
+    {category,label,body}))[1].id
+end
+
+function M.remember(v)
+  remuda.butler.task_journal.check_text(v.TEXT)
+  return save("rule",v.NAME,v.TEXT)
+end
+
+function M.choices()
+  return remuda.json.array(assert(db():query(
+    "SELECT * FROM task_choices ORDER BY rowid DESC LIMIT 50",{})))
+end
+
 function M.begin(v,create,start)
   assert(remuda._butler_identity.is_ulid(v.TICKET), "Refresh Tasks")
   assert(({codex=true,claude=true,opencode=true})[v.KIND], "Choose an installed agent")
   assert(v.TEXT:match("%S") and #v.TEXT<=4096, "Describe the work in up to 4096 bytes")
+  local rule=choice("rule",v.RULE)
+  local request=v.TEXT
+  if rule then
+    request=request.."\n\nGuidance ("..rule.label..")\n"..rule.body
+    assert(#request<=4096,"Shorten the request or guidance")
+  end
   local store=db()
   local prior=assert(store:query("SELECT * FROM task_starts WHERE ticket=?",{v.TICKET}))[1]
   if prior then
-    assert(prior.kind==v.KIND and prior.request==v.TEXT,"Refresh Tasks before starting another request")
+    assert(prior.kind==v.KIND and prior.request==request,"Refresh Tasks before starting another request")
     assert(prior.state=="sent","Delivery uncertain. Inspect Tasks before retrying: "..prior.task)
     return prior.task
   end
   local id=remuda._butler_new_ulid()
-  assert(store:exec("INSERT INTO task_starts VALUES(?,?,?,?,?)",{v.TICKET,id,v.KIND,v.TEXT,"pending"}))
+  assert(store:exec("INSERT INTO task_starts VALUES(?,?,?,?,?)",{v.TICKET,id,v.KIND,request,"pending"}))
   create("Task "..id:sub(-8),id)
-  start({ID=id,KIND=v.KIND,TEXT=v.TEXT,DIR=M.workspace()})
+  start({ID=id,KIND=v.KIND,TEXT=request,DIR=M.workspace()})
   assert(store:exec("UPDATE task_starts SET state='sent' WHERE ticket=?",{v.TICKET}))
   return id
 end
 
-function M.title(id)
-  local row=assert(db():query("SELECT request FROM task_starts WHERE task=?",{id}))[1]
-  if row then return row.request:sub(1,(utf8.offset(row.request,61) or #row.request+1)-1) end
+function M.titles(items)
+  local by_id={}
+  for _,item in ipairs(items) do by_id[item.id]=item end
+  for _,row in ipairs(assert(db():query("SELECT task,substr(request,1,60) AS title FROM task_starts",{}))) do
+    local item=by_id[row.task]
+    if item then item.title=row.title:match("^[^\n]+") or item.title end
+  end
 end
 remuda.butler.task_flow=M

@@ -28,3 +28,10 @@ task browse "$id" | grep -q '금요일 워크숍'
 [[ $(task list | wc -l) -eq 1 ]]
 if task list | grep -q '워크숍'; then exit 1; fi
 echo "F0 one private request"
+rule=$(task remember "$id" Workshop "Use KST")
+[[ $(task remember "$id" Workshop "Use KST") == "$rule" ]]
+guided=$(task begin "$(ticket)" codex 'Next workshop' "$rule")
+task browse "$guided" | grep -q 'Use KST'
+if task browse "$id" | grep -q 'Use KST'; then exit 1; fi
+if task begin "$(ticket)" codex 'unknown' wrong; then exit 1; fi
+echo 'F1 scoped guidance'
