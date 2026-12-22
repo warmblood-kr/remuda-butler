@@ -281,7 +281,7 @@ M.spec = {name = "remuda butler task", verbs = {
   seat = spec("Edit one role. Use - for no leader or peers", "ID","ROLE","KIND","MODEL","REPORT","PEERS","PROMPT"),
   pattern = spec("Publish this role graph to Drive", "ID","NAME"),
   guide = spec("Publish approved project guidance to Drive", "ID","NAME","TEXT"),
-  apply = spec("Bind independent pattern and guide versions", "ID","PATTERN","GUIDE"),
+  apply = spec("Bind team and project versions. Use - for no guide", "ID","PATTERN","GUIDE"),
   isolate = spec("Create a dedicated detached worktree", "ID","ROLE","DIR","KIND","MODEL?"),
   retire = spec("Close a checked execution or archive its inactive dedicated worktree", "ID","ROLE","REVISION"),
   restore = spec("Move an archived worktree back", "ID","ROLE","REVISION"),

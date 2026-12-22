@@ -82,6 +82,8 @@ pattern=$(task pattern "$id" developers)
 guide=$(task guide "$id" alpha "Only product A")
 other=$(task guide "$second" beta "Only product B")
 task apply "$id" "$pattern" "$guide"
+task apply "$second" "$pattern" -
+task browse "$second" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d["team"]["roles"])==4 and "guide" not in d["team"] and not d["executions"]'
 task apply "$second" "$pattern" "$other"
 task browse "$second" | grep 'Only product B' | grep 'pattern_hash' | grep 'guide_hash'
 if task browse "$id" | grep -F 'Only product B'; then exit 1; fi
