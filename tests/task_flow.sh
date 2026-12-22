@@ -60,3 +60,20 @@ r -e "local rows=remuda.butler.task_roles.db():query([[SELECT body FROM task_cho
  assert(text:find('Check dates') and not text:find('KST') and not text:find('Thursday') and not text:find('work%-'))
  assert(#remuda.json.decode(text).roles==2)"
 echo 'F3 reusable method'
+newkey=$(ticket)
+launch=$(task begin "$newkey" "$method" 'Product launch')
+[[ $(task begin "$newkey" "$method" 'Product launch') == "$launch" ]]
+check_pair() {
+ local page
+ page=$(task browse "$1")
+ [[ $(grep -o '"status":"running"' <<< "$page" | wc -l) -eq 2 ]]
+ [[ $page == *"Write concisely"* && $page == *"Check dates"* && $page != *'Thursday'* ]]
+ [[ $(run_for "$1" assistant) != "$writer" && $(run_for "$1" reviewer) != "$review" ]]
+}
+check_pair "$launch"
+if task browse "$launch" | grep -q 'Use KST'; then exit 1; fi
+both=$(task begin "$(ticket)" "$method" 'Workshop two' "$rule")
+check_pair "$both"
+task browse "$both" | grep -q 'Use KST'
+if task preview "$both" reviewer | grep -q 'Use KST'; then exit 1; fi
+echo 'F4 independent workspace and method'

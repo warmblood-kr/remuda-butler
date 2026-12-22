@@ -60,16 +60,36 @@ function M.choices()
     "SELECT * FROM task_choices ORDER BY rowid DESC LIMIT 50",{})))
 end
 
+local function resolve(kind,request)
+  if ({codex=true,claude=true,opencode=true})[kind] then return kind,request end
+  local method=assert(choice("method",kind),"Choose an agent or method")
+  local pair=remuda.json.decode(method.body)
+  for _,seat in ipairs(pair.roles) do
+    if seat.role=="assistant" then
+      return seat.kind,request.."\n\nWriter instruction\n"..seat.prompt,pair
+    end
+  end
+  error("Missing writer")
+end
+
+local function start_reviewer(id)
+  local execution=remuda.butler.task_execution
+  local v={ID=id,ROLE="reviewer",DIR=M.workspace()}
+  execution.folder(v)
+  v.REVISION=execution.preview(v).approval
+  v.PREVIOUS="-"
+  return execution.activate(v)
+end
+
 function M.begin(v,create,start)
   assert(remuda._butler_identity.is_ulid(v.TICKET), "Refresh Tasks")
-  assert(({codex=true,claude=true,opencode=true})[v.KIND], "Choose an installed agent")
   assert(v.TEXT:match("%S") and #v.TEXT<=4096, "Describe the work in up to 4096 bytes")
   local rule=choice("rule",v.RULE)
-  local request=v.TEXT
+  local kind,request,pair=resolve(v.KIND,v.TEXT)
   if rule then
     request=request.."\n\nGuidance ("..rule.label..")\n"..rule.body
-    assert(#request<=4096,"Shorten the request or guidance")
   end
+  assert(#request<=4096,"Shorten the request or guidance")
   local store=db()
   local prior=assert(store:query("SELECT * FROM task_starts WHERE ticket=?",{v.TICKET}))[1]
   if prior then
@@ -80,7 +100,9 @@ function M.begin(v,create,start)
   local id=remuda._butler_new_ulid()
   assert(store:exec("INSERT INTO task_starts VALUES(?,?,?,?,?)",{v.TICKET,id,v.KIND,request,"pending"}))
   create("Task "..id:sub(-8),id)
-  start({ID=id,KIND=v.KIND,TEXT=request,DIR=M.workspace()})
+  if pair then remuda.butler.task_team.install_pair(id,pair) end
+  start({ID=id,KIND=kind,TEXT=request,DIR=M.workspace()})
+  if pair then start_reviewer(id) end
   assert(store:exec("UPDATE task_starts SET state='sent' WHERE ticket=?",{v.TICKET}))
   return id
 end
