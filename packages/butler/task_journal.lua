@@ -125,6 +125,16 @@ function M.adopt(v)
   return v.TICKET
 end
 
+-- Only the operator-edited excerpt is queued. Never forward the whole
+-- decision, private reason, or task history to a replacement execution.
+function M.continue_from(v)
+  local chosen=decisions(v.ID)[1]
+  assert(chosen and chosen.ticket==v.DECISION,"Review the latest choice first")
+  assert(remuda.butler.task_team.role(v.ID,v.ROLE),"Select an existing team role")
+  M.record(v)
+  return remuda.butler.task_review.queue(v)
+end
+
 function M.list(id,before)
   local store = db()
   local pending = pending_count(store,id)
