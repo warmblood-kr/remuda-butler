@@ -167,7 +167,7 @@ local function latest_message(binding)
   end
 end
 
-local function browse(id, principal, before)
+local function browse(id, principal, before, proposal)
   check(not before or principal.tag=='operator', 'Journal pages require the local operator')
   local operator=principal.tag=="operator" and remuda._butler_simple_inbox
   if not id then
@@ -216,6 +216,8 @@ local function browse(id, principal, before)
     role_folders = principal.tag == "operator" or nil,
     journal = principal.tag == "operator" and remuda.butler.task_evidence.attach(id,remuda.butler.task_journal.list(id,before)) or nil,
     copies = ok and copies or nil,
+    proposal=proposal,
+    methods=operator and remuda.butler.task_flow.methods() or nil,
     versions=operator and remuda.json.array(versions) or nil,
     result=operator and ok and remuda.butler.task_journal.result(id,archive,reviewed,copies) or nil,
     patterns = principal.tag == "operator" and remuda.butler.task_team.versions("teams") or nil,
@@ -284,6 +286,9 @@ local actions = {
   seat = open_role(remuda.butler.task_team.seat),
   pattern = open_role(remuda.butler.task_team.pattern),
   guide = open_role(remuda.butler.task_team.guide),
+  compose = open_role(function(v,p)
+    return browse(v.ID,p,nil,remuda.butler.task_team.compose(v))
+  end),
   apply = open_role(remuda.butler.task_team.apply),
   retire = retire,
   isolate = open_role(execution.isolate),
@@ -353,7 +358,8 @@ M.spec = {name = "remuda butler task", verbs = {
   seat = spec("Edit one role. Use - for no leader or peers", "ID","ROLE","KIND","MODEL","REPORT","PEERS","PROMPT","SKILL?"),
   pattern = spec("Publish this role graph to Drive", "ID","NAME"),
   guide = spec("Publish approved project guidance to Drive", "ID","NAME","TEXT"),
-  apply = spec("Bind team and project versions. Use - for no guide", "ID","PATTERN","GUIDE"),
+  compose = spec("Preview a team and optional product","ID","PATTERN","GUIDE"),
+  apply = spec("Bind team and project versions. Use - for no guide", "ID","PATTERN","GUIDE","TOKEN?"),
   isolate = spec("Create a dedicated detached worktree", "ID","ROLE","DIR","KIND","MODEL?"),
   retire = spec("Close a checked execution or archive its inactive dedicated worktree", "ID","ROLE","REVISION"),
   restore = spec("Move an archived worktree back", "ID","ROLE","REVISION"),

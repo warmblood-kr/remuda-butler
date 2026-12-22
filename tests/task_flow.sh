@@ -88,6 +88,16 @@ r -e "local rows=remuda.butler.task_roles.db():query([[SELECT body FROM task_cho
  local text=rows[1].body
  assert(text:find('Check dates') and not text:find('KST') and not text:find('Thursday') and not text:find('work%-'))
  assert(#remuda.json.decode(text).roles==2)"
+blank=$(task create Reuse | awk 'NR==1 {print $1}')
+guide=$(task guide "$guided" Workshop 'Use the calendar')
+plan=$(task compose "$blank" "local:$method" "$guide")
+[[ $plan == *'Use the calendar'* && $plan == *'Write concisely'* && $plan != *'Calendar confirmed'* ]]
+token=$(r -e "return remuda.butler.task_team.compose({ID='$blank',PATTERN='local:$method',GUIDE='$guide'}).token")
+if task apply "$blank" "local:$method" - "$token"; then exit 1; fi
+task apply "$blank" "local:$method" "$guide" "$token"
+if task apply "$blank" "local:$method" "$guide" "$token"; then exit 1; fi
+r -e "local t=remuda.butler.task_team.get('$blank');assert(#t.roles==2 and t.instructions=='Use the calendar')
+ assert(#remuda.butler.task_execution.list('$blank')==0)"
 echo 'F3 reusable method'
 newkey=$(ticket)
 launch=$(task begin "$newkey" "$method" 'Product launch')
