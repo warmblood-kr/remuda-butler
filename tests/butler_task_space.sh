@@ -155,8 +155,26 @@ for attempt in 1 2; do task start "$plain" "$T/plain" codex "Check local setup";
 task browse "$plain" | grep -F 'Check local setup' | grep -F '"status":"running"'
 if task start "$plain" "$T/plain" codex "Different request"; then exit 1; fi
 [[ $(task browse "$plain" | grep -o '"status":"running"' | wc -l) -eq 1 ]]
-task complete "$plain"
 plain_rev=$(task browse "$plain" | sed -n 's/.*"revision":"\([^"]*\)".*/\1/p')
+mkdir "$T/review"
+echo keep > "$T/review/user.txt"
+if task folder "$plain" review "$T/review"; then exit 1; fi
+task seat "$plain" review codex default - - "Check the local notes"
+if task folder "$plain" review "$T/plain"; then exit 1; fi
+if task folder "$plain" review "$repo"; then exit 1; fi
+if member_task alice "'folder','$plain','review','$T/review'"; then exit 1; fi
+folder_rev=$(task folder "$plain" review "$T/review")
+folder_ok=$(approval "$plain" review)
+mkdir "$T/review/.git"
+if task resume "$plain" review "$folder_ok"; then exit 1; fi
+rmdir "$T/review/.git"
+task preview "$plain" review | grep -F "Check the local notes"
+task resume "$plain" review "$folder_ok"
+if task folder "$plain" review "$T/review"; then exit 1; fi
+[[ $(task browse "$plain" | grep -o '"status":"running"' | wc -l) -eq 2 ]]
+task complete "$plain"
+if task retire "$plain" review "$folder_rev"; then exit 1; fi
+grep -F keep "$T/review/user.txt"
 if task retire "$plain" assistant "$plain_rev"; then exit 1; fi
 [[ -d "$T/plain" ]]
 if member_task alice "'browse','$plain'" | grep 'Check local setup'; then exit 1; fi
@@ -205,6 +223,8 @@ for _ in $(seq 70); do [[ -S "$REMUDA_RUNTIME_DIR/remuda/$S.sock" ]] && break; s
 isolated_env_check_daemon
 task context "$id" developer | grep -F "Check Windows"
 task browse "$id" | grep -F 'inactive'
+task retire "$plain" review "$folder_rev" | grep -F 'Kept existing workspace'
+grep -F keep "$T/review/user.txt"
 r -e 'remuda._butler_agent_builders.codex = function() return {"/bin/sh","-c","sleep 150"} end' >/dev/null
 if [[ -f "$repo/.codex/config.toml" ]]; then
   cp "$repo/.codex/config.toml" "$T/saved"

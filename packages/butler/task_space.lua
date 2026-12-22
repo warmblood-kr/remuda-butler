@@ -185,6 +185,7 @@ local function browse(id, principal, before)
   local warnings = history.compare(path,reviewed)
   if not ok then warnings[#warnings+1] = "Review copies unavailable. Keep the workspace." end
   return remuda.json.encode({id = id, title = name, state = head.state,
+    role_folders = principal.tag == "operator" or nil,
     journal = principal.tag == "operator" and remuda.butler.task_journal.list(id,before) or nil,
     copies = ok and copies or nil,
     patterns = principal.tag == "operator" and remuda.butler.task_team.versions("teams") or nil,
@@ -240,6 +241,7 @@ local actions = {
   retire = retire,
   isolate = open_role(execution.isolate),
   restore = open_role(execution.restore),
+  folder = open_role(execution.folder),
   prepare = open_role(execution.prepare),
   preview = open_role(function(v) return remuda.json.encode(execution.preview(v)) end),
   resume = open_role(execution.resume),
@@ -286,6 +288,7 @@ M.spec = {name = "remuda butler task", verbs = {
   isolate = spec("Create a dedicated detached worktree", "ID","ROLE","DIR","KIND","MODEL?"),
   retire = spec("Close a checked execution or archive its inactive dedicated worktree", "ID","ROLE","REVISION"),
   restore = spec("Move an archived worktree back", "ID","ROLE","REVISION"),
+  folder = spec("Prepare a configured role in a separate existing non-Git folder", "ID","ROLE","DIR"),
   prepare = spec("Inspect a clean local Git worktree", "ID","ROLE","DIR","KIND","MODEL?"),
   preview = spec("Check a role before launch", "ID","ROLE"),
   resume = spec("Resume a previewed role", "ID","ROLE","REVISION"),

@@ -176,3 +176,19 @@ If the journal includes an `older` cursor, run
 `remuda butler task browse ID CURSOR` to see the preceding page. Use the
 returned cursor each time. The pending count covers the entire task. New notes
 do not shift the page boundary. Omit the cursor to return to recent entries.
+
+## Add a reviewer without Git
+
+Choose an existing trusted folder distinct from the assistant's directory.
+The role uses the configured agent, model and instructions. This grants the
+agent normal access to its working environment. A separate directory is not
+a sandbox. No files are copied automatically.
+
+    remuda butler task seat ID review codex default - - "Review the notes"
+    remuda butler task folder ID review /absolute/review-folder
+    remuda butler task preview ID review
+    remuda butler task resume ID review APPROVAL
+
+Preparing the folder does not launch the reviewer. Check the preview before
+using its approval value. Use prepare or isolate for Git worktrees. Closing a
+role in a plain folder keeps the directory and its files.
