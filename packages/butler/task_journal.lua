@@ -1,0 +1,25 @@
+-- Operator records stay in local SQLite, never in the replicated Task manifest.
+local M = {}
+local function db()
+  local store = remuda.butler.task_roles.db()
+  assert(store:exec([[CREATE TABLE IF NOT EXISTS task_journal (
+    task TEXT, entry TEXT, body TEXT, PRIMARY KEY(task,entry))]], {}))
+  return store
+end
+
+function M.record(v)
+  assert(remuda._butler_identity.is_ulid(v.ENTRY), "Use the entry key from task browse")
+  assert(#v.TEXT <= 4096 and v.TEXT:match("%S"), "Write up to 4096 bytes")
+  local store = db()
+  assert(store:exec("INSERT OR IGNORE INTO task_journal VALUES(?,?,?)",{v.ID,v.ENTRY,v.TEXT}))
+  local row = assert(store:query("SELECT body FROM task_journal WHERE task=? AND entry=?",{v.ID,v.ENTRY}))[1]
+  assert(row and row.body == v.TEXT, "Entry already used. Refresh the task.")
+  return v.ENTRY
+end
+
+function M.list(id)
+  local rows = assert(db():query([[SELECT entry,body FROM task_journal
+    WHERE task=? ORDER BY rowid DESC LIMIT 50]], {id}))
+  return {ticket=remuda._butler_new_ulid(), entries=remuda.json.array(rows)}
+end
+remuda.butler.task_journal = M

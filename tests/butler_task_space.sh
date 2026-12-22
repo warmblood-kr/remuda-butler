@@ -37,6 +37,12 @@ task link "$id" developer "$msg"
 member_task() {
   r -e "local a=remuda._butler_bus.agents['$1']; local m=remuda.butler.task_space; return m.cli(remuda.cli.parse(m.spec,{$2}),{tag='member',id=a.id})"
 }
+ticket=$(task browse "$second" | python3 -c 'import json,sys; print(json.load(sys.stdin)["journal"]["ticket"])')
+for i in 1 2; do task record "$second" "$ticket" "private reminder"; done
+if task record "$second" "$ticket" "replaced"; then exit 1; fi
+if member_task alice "'record','$second','$ticket','private reminder'"; then exit 1; fi
+if member_task alice "'browse','$second'" | grep -F 'private reminder'; then exit 1; fi
+task browse "$second" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d["journal"]["entries"])==1 and not d["executions"]'
 instance=$(fixture selected)
 handoff() { r butler task-handoff "$1" bob --instance "$instance" --request-id old-1 --json "Read notes"; }
 if handoff "$id"; then exit 1; fi
@@ -87,6 +93,7 @@ task complete "$second"
 archived=$(task retire "$second" reviewer "$own")
 [[ -d "$archived" && -d "$repo" ]]
 task reopen "$second"
+task browse "$second" | grep -F "private reminder"
 restore_rev=$(task browse "$second" | sed -n 's/.*"revision":"\([^"]*\)".*/\1/p')
 task restore "$second" reviewer "$restore_rev"
 task preview "$second" reviewer | grep -F 'Only product B'

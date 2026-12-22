@@ -184,6 +184,7 @@ local function browse(id, principal)
   local warnings = history.compare(path,reviewed)
   if not ok then warnings[#warnings+1] = "Review copies unavailable. Keep the workspace." end
   return remuda.json.encode({id = id, title = name, state = head.state,
+    journal = principal.tag == "operator" and remuda.butler.task_journal.list(id) or nil,
     copies = ok and copies or nil,
     patterns = principal.tag == "operator" and remuda.butler.task_team.versions("teams") or nil,
     guides = principal.tag == "operator" and remuda.butler.task_team.versions("projects") or nil,
@@ -221,6 +222,7 @@ local function retire(v)
 end
 
 local actions = {
+  record = open_role(remuda.butler.task_journal.record),
   start = open_role(function(v)
     local message = execution.start(v)
     return link(v.ID, "assistant", message)
@@ -265,6 +267,7 @@ local function spec(about, ...)
 end
 
 M.spec = {name = "remuda butler task", verbs = {
+  record = spec("Save a private operator entry using the browse ticket", "ID","ENTRY","TEXT"),
   start = spec("Start a local task in an existing folder", "ID","DIR","KIND","TEXT"),
   reconcile = spec("Check an interrupted launch without repeating it", "ID","ROLE","ATTEMPT"),
   seat = spec("Edit one role. Use - for no leader or peers", "ID","ROLE","KIND","MODEL","REPORT","PEERS","PROMPT"),
