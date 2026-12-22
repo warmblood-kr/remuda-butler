@@ -82,6 +82,7 @@ local function start_reviewer(id)
 end
 
 function M.begin(v,create,start)
+  remuda._butler_operator_inbox.configured_owner()
   assert(remuda._butler_identity.is_ulid(v.TICKET), "Refresh Tasks")
   assert(v.TEXT:match("%S") and #v.TEXT<=4096, "Describe the work in up to 4096 bytes")
   local rule=choice("rule",v.RULE)
@@ -130,7 +131,15 @@ function M.deliver(v,start)
   local plan=remuda.butler.task_execution.preview({ID=v.ID,ROLE="assistant"})
   assert(plan.revision==run.rev and plan.session==run.alias,"Workspace changed")
   local kind,_,pair=resolve(row.kind,"")
-  assert(not pair or remuda.butler.task_team.get(v.ID).route==pair.route,"Review the team again")
+  local team=remuda.butler.task_team.get(v.ID)
+  if pair then
+    assert(team.route==pair.route and not team.instructions and #team.roles==#pair.roles,"Review the team again")
+    for i,seat in ipairs(pair.roles) do
+      for key,value in pairs(seat) do assert(team.roles[i][key]==value,"Review the changed role") end
+    end
+  else
+    assert(not team.version,"Review the team again")
+  end
   assert(store:exec("UPDATE task_starts SET state='pending' WHERE ticket=?",{v.TICKET}))
   assert(start({ID=v.ID,KIND=kind,TEXT=row.request,DIR=plan.workspace.dir}))
   assert(store:exec("UPDATE task_starts SET state='sent' WHERE ticket=?",{v.TICKET}))
@@ -143,6 +152,8 @@ end
 function M.reviewer(v)
   local b=remuda.butler
   b.task_journal.body(v)
+  assert(not assert(b.task_journal.db():query("SELECT 1 FROM task_reviews WHERE task=? AND entry=? LIMIT 1",
+    {v.ID,v.ENTRY}))[1],"Choose an unassigned note")
   b.task_execution.verified(v.ID,"assistant",v.WRITER)
   local team=b.task_team.get(v.ID)
   if not team.version then team.roles=b.task_execution.prepared_roles(v.ID) end
@@ -162,6 +173,12 @@ function M.reviewer(v)
 end
 
 function M.titles(items)
+  if #items==1 then
+    local item=items[1]
+    local row=assert(db():query("SELECT substr(request,1,60) AS title FROM task_starts WHERE task=?",{item.id}))[1]
+    if row then item.title=row.title:match("^[^\n]+") or item.title end
+    return
+  end
   local by_id={}
   for _,item in ipairs(items) do by_id[item.id]=item end
   for _,row in ipairs(assert(db():query("SELECT task,substr(request,1,60) AS title FROM task_starts",{}))) do

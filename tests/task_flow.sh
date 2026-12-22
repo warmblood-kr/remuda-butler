@@ -94,3 +94,34 @@ task deliver "$delayed" "$delaykey"
 if task deliver "$delayed" "$delaykey"; then exit 1; fi
 task browse "$delayed" | grep -q '"original":true'
 echo 'Deferred launch binds once'
+revision=$(r -e 'return remuda._butler_new_ulid()')
+task record "$guided" "$revision" "Revise the invitation: Thursday"
+task invite "$guided" "$revision" assistant "$writer"
+member "$guided" assistant "$writer" "'take','$guided','$revision','$writer'" | grep -q 'Thursday'
+member "$guided" assistant "$writer" "'answer','$guided','$revision','$writer','Final draft Thursday at 2pm'"
+printf 'Final draft Thursday at 2pm' | task save "$guided" draft.md -
+task complete "$guided"
+if task record "$guided" "$key" 'closed'; then exit 1; fi
+r -e 'remuda._butler_reconcile = function() end; for _, s in ipairs(remuda.ls()) do pcall(remuda.close, s.name) end'
+r stop -f
+wait "$ISOLATED_DAEMON_PID" || true
+r daemon >"$T/restart.log" 2>&1 &
+ISOLATED_DAEMON_PID=$!
+for _ in $(seq 70); do [[ -S "$REMUDA_RUNTIME_DIR/remuda/$S.sock" ]] && break; sleep 0.1; done
+isolated_env_check_daemon
+page=$(task browse "$guided")
+[[ $page == *'Final draft Thursday at 2pm'* && $page == *'draft.md'* && $page != *'"status":"running"'* ]]
+task browse | grep -q 'Check dates'
+task reopen "$guided"
+[[ $(run_for "$guided" assistant) == "$writer" ]]
+r -e 'remuda._butler_agent_builders.codex=function() return {"/bin/sh","-c","sleep 120"} end'
+follow=$(r -e 'return remuda._butler_new_ulid()')
+task follow "$guided" "$follow" "$revision" 'Change to 3pm'
+approval=$(r -e "return remuda.butler.task_execution.preview({ID='$guided',ROLE='assistant'}).approval")
+task pickup "$guided" assistant "$follow" "$approval" "$writer"
+replacement=$(run_for "$guided" assistant)
+[[ $replacement != "$writer" && $(run_for "$guided" reviewer) == "$review" ]]
+member "$guided" assistant "$replacement" "'take','$guided','$follow','$replacement'" | grep -q 'Final draft Thursday at 2pm'
+member "$guided" assistant "$replacement" "'answer','$guided','$follow','$replacement','Thursday at 3pm'"
+task browse "$guided" | grep -q 'Thursday at 3pm'
+echo "F5 restart and revise"

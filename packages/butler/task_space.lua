@@ -172,7 +172,7 @@ local function browse(id, principal, before)
     if operator then
       remuda.butler.task_flow.titles(items)
     end
-    return remuda.json.encode({tasks=remuda.json.array(items),choices=operator and remuda.butler.task_flow.choices() or nil,start_ticket=operator and remuda._butler_new_ulid() or nil})
+    return remuda.json.encode({tasks=remuda.json.array(items),choices=operator and remuda.butler.task_flow.choices() or nil,start_ticket=operator and remuda._butler_operator_inbox.enabled() and remuda._butler_new_ulid() or nil})
   end
   local path, name = existing(id)
   if operator then
