@@ -36,7 +36,8 @@ copies the displayed message. A queued request is not an answer.
 * Choose **Save guidance on this computer** and enter just the reusable rule.
   Select it explicitly on a later request. It is sent to the writer only.
 * Put a draft and any schedule details in **Add private note**. Choose
-  **Add reviewer for this note** and check the saved text. If registration
+  **Add reviewer for this note** and check the saved text. The reviewer starts
+  with the writer’s agent and model. If registration
   is delayed, refresh and invite the reviewer when ready. Use **Prepare
   revision for writer** to edit the handoff, then invite the writer.
 * **Save writer and reviewer** records these two roles, their models and

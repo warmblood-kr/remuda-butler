@@ -160,7 +160,7 @@ function M.reviewer(v)
   assert(#team.roles==1 and team.roles[1].role=="assistant" and not team.instructions,
     "Refresh the team before adding a reviewer")
   assert((team.version or "-")==v.VERSION,"Team changed")
-  local role={ID=v.ID,ROLE="reviewer",KIND="codex",MODEL="default",REPORT="assistant",
+  local role={ID=v.ID,ROLE="reviewer",KIND=team.roles[1].kind,MODEL=team.roles[1].model,REPORT="assistant",
     PEERS="-",PROMPT="Review the invited text. Return corrections to the operator using task answer."}
   role.DIR=M.workspace()
   b.task_team.seat(role)
