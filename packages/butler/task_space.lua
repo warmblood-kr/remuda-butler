@@ -164,7 +164,8 @@ local function latest_message(assignment)
   end
 end
 
-local function browse(id, principal)
+local function browse(id, principal, before)
+  check(not before or principal.tag=='operator', 'Journal pages require the local operator')
   if not id then return remuda.json.encode({tasks = remuda.json.array(catalog())}) end
   local path, name = existing(id)
   local head, _, reviewed, archive = history.load(path)
@@ -184,7 +185,7 @@ local function browse(id, principal)
   local warnings = history.compare(path,reviewed)
   if not ok then warnings[#warnings+1] = "Review copies unavailable. Keep the workspace." end
   return remuda.json.encode({id = id, title = name, state = head.state,
-    journal = principal.tag == "operator" and remuda.butler.task_journal.list(id) or nil,
+    journal = principal.tag == "operator" and remuda.butler.task_journal.list(id,before) or nil,
     copies = ok and copies or nil,
     patterns = principal.tag == "operator" and remuda.butler.task_team.versions("teams") or nil,
     guides = principal.tag == "operator" and remuda.butler.task_team.versions("projects") or nil,
@@ -249,7 +250,7 @@ local actions = {
   create = function(v) return create(v.TITLE) end,
   list = list,
   mine = function(_, principal) return mine(principal) end,
-  browse = function(v,p) return browse(v.ID,p) end,
+  browse = function(v,p) return browse(v.ID,p,v.BEFORE) end,
   show = function(v) return show(v.ID) end,
   link = function(v) return link(v.ID, v.ROLE, v.MESSAGE) end,
   recall = function(v, principal) return recall(v.ID, v.MESSAGE, v.BEFORE, principal) end,
@@ -295,7 +296,7 @@ M.spec = {name = "remuda butler task", verbs = {
   create = spec("Create a Drive task with a quoted title", "TITLE"),
   list = spec("List task IDs and titles"),
   mine = spec("Find assignments for this Butler member"),
-  browse = spec("Return the task list or detail as JSON", "ID?"),
+  browse = spec("Return the task list or detail as JSON, optionally before an entry", "ID?", "BEFORE?"),
   show = spec("Show state, artifacts and assignment references", "ID"),
   link = spec("Link an original operator assignment", "ID", "ROLE", "MESSAGE"),
   recall = spec("Read a linked assignment or operator thread", "ID", "MESSAGE", "BEFORE?"),
