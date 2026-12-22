@@ -192,6 +192,7 @@ first=$(printf 'v1' | task save "$id" notes.md -)
 if printf 'oops' | task save "$id" ../bad -; then exit 1; fi
 task complete "$id"
 task complete "$id"
+[[ $(task show "$id" | grep -c '  completed$') == 1 ]]
 if printf 'oops' | task save "$id" notes.md -; then exit 1; fi
 task show "$id" | grep -F '[completed]'
 task browse "$id" | grep -F "completed"
@@ -295,7 +296,7 @@ task resume "$team" review "$(approval "$team" review)"
 task preview "$team" review | grep '"reporting":"pending"'
 [[ $(task browse "$team" | grep -o '"status":"running"' | wc -l) -eq 1 ]]
 task browse "$team" | grep 'review.md' | grep -F '"warnings":[]'
-[[ $(task show "$id" | grep -c '  completed$') == 1 ]]
+[[ $(task show "$id" | grep -c '  completed$') == 2 ]]
 fork=01ARZ3NDEKTSV4RRFFQ69G5FAW
 printf '{"id":"%s","parent":"root","state":"completed"}' "$fork" >"$T/fork"
 r vfs put "$T/fork" "remuda:///tasks/$id/.task/events/$fork.json" || [[ $? == 75 ]]
