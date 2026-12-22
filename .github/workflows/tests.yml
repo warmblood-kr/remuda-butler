@@ -164,6 +164,7 @@ jobs:
           bash tests/relay_0003_upgrade.sh
           wait "$task_suite"
           wait "$flow_suite"
+          bash tests/task_guidance.sh
 
   sqlite-liveness:
     runs-on: ubuntu-latest

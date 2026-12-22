@@ -199,7 +199,7 @@ function M.preview(v)
   local parent, route = reporting(v.ID,seat)
   if seat then
     assert(c.kind == seat.kind and c.model == seat.model, "Prepare this role with its changed agent settings")
-    summary = table.concat({seat.prompt, team.instructions or "", summary,
+    summary = table.concat({seat.prompt, teams.instructions(team,v.ROLE), summary,
       "Reports to: " .. seat.report .. " (" .. route .. "). Collaborators: " .. seat.peers}, "\n")
   end
   local run = latest(v.ID,v.ROLE)

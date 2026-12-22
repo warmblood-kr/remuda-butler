@@ -197,6 +197,7 @@ local function browse(id, principal, before)
   local warnings = history.compare(path,reviewed)
   if not ok then warnings[#warnings+1] = "Review copies unavailable. Keep the workspace." end
   return remuda.json.encode({id = id, title = name, state = head.state,
+    library = operator and remuda.butler.task_flow.library() or nil,
     flow = operator and true or nil,
     delivery = operator and remuda.butler.task_flow.delivery(id) or nil,
     restore_team = principal.tag=="operator" or nil,
@@ -256,6 +257,8 @@ local actions = {
   approve = open_role(remuda.butler.task_evidence.approve),
   pickup = open_role(remuda.butler.task_review.pickup),
   follow = open_role(remuda.butler.task_journal.follow),
+  learn = open_role(remuda.butler.task_flow.learn),
+  configure = open_role(remuda.butler.task_flow.use_rule),
   brief = open_role(remuda.butler.task_journal.continue_from),
   adopt = open_role(remuda.butler.task_journal.adopt),
   record = open_role(remuda.butler.task_journal.record),
@@ -311,6 +314,8 @@ M.spec = {name = "remuda butler task", verbs = {
   approve = spec("Approve this exact comparison", "ID","ENTRY","TICKET"),
   pickup = spec("Resume and invite one role", "ID","ROLE","ENTRY","REVISION","PREVIOUS"),
   follow = spec("Queue a follow-up for the same role", "ID","ENTRY","PARENT","TEXT"),
+  learn = spec("Save local product, process or role guidance","ID","SCOPE","NAME","TEXT"),
+  configure = spec("Toggle one saved rule for future launches","ID","KEY","VERSION"),
   brief = spec("Queue only the reviewed excerpt","ID","ENTRY","DECISION","ROLE","TEXT"),
   adopt = spec("Choose this exact private result", "ID","TICKET","ENTRY","RUN","PRIOR","REASON"),
   record = spec("Save a private operator entry using the browse ticket", "ID","ENTRY","TEXT"),

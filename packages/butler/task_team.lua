@@ -75,6 +75,36 @@ local function save(id,team)
   return team.version
 end
 
+function M.toggle(v,rule)
+  local team=M.get(v.ID)
+  assert((team.version or "-")==v.VERSION,"Review the latest guidance first")
+  assert(#team.roles>0,"Define a role before applying guidance")
+  local target=rule.scope:match("^role:(.+)$")
+  if target then assert(M.role(v.ID,target),"Unknown role") end
+  local keep,scope=json.array({}),rule.scope
+  for _,prior in ipairs(team.guidance or {}) do
+    if prior.scope==scope then
+      assert(prior.id==rule.id,"Remove the current rule for this scope first")
+      rule=nil
+    else
+      keep[#keep+1]=prior
+    end
+  end
+  if rule then keep[#keep+1]=rule end
+  team.guidance=keep
+  return save(v.ID,team)
+end
+
+function M.instructions(team,role)
+  local parts={team.instructions or ""}
+  for _,rule in ipairs(team.guidance or {}) do
+    if rule.scope=="product" or rule.scope=="process" or rule.scope=="role:"..role then
+      parts[#parts+1]=rule.scope.." / "..rule.label.." — "..rule.body
+    end
+  end
+  return table.concat(parts,"\n")
+end
+
 function M.install_pair(id,pair)
   assert(pair.route=="writer-review-revise-operator" and #pair.roles==2,"Unknown review method")
   assert(#M.get(id).roles==0,"Keep the original team")
@@ -127,6 +157,7 @@ function M.apply(v)
   local pattern, pattern_hash = load_version("teams",v.PATTERN)
   validate(pattern)
   local current = M.get(v.ID)
+  assert(not current.guidance or #current.guidance==0,"Remove local rules before replacing the team")
   retain(current,remuda.butler.task_execution.prepared_roles(v.ID))
   for _,old in ipairs(current.roles) do
     for _,new in ipairs(pattern.roles) do

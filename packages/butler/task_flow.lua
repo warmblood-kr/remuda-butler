@@ -32,6 +32,30 @@ local function save(category,label,body)
     {category,label,body}))[1].id
 end
 
+-- Local rules are copied into the selected task, never into a published pattern.
+function M.learn(v)
+  local role=v.SCOPE:match("^role:([%w_-]+)$")
+  if role then
+    assert(remuda.butler.task_team.role(v.ID,role),"Choose a role on this task")
+  else
+    assert(v.SCOPE=="product" or v.SCOPE=="process","Choose product, process or role:NAME")
+  end
+  remuda.butler.task_journal.check_text(v.TEXT)
+  return save("scope/"..v.SCOPE,v.NAME,v.TEXT)
+end
+
+function M.library()
+  local rows=assert(db():query([[SELECT id,substr(category,7) AS scope,label,body
+    FROM task_choices WHERE category LIKE 'scope/%' ORDER BY rowid DESC LIMIT 20]],{}))
+  return remuda.json.array(rows)
+end
+
+function M.use_rule(v)
+  local rule=assert(db():query([[SELECT id,substr(category,7) AS scope,label,body
+    FROM task_choices WHERE category LIKE 'scope/%' AND id=?]],{v.KEY}))[1]
+  return remuda.butler.task_team.toggle(v,assert(rule,"Refresh the rules"))
+end
+
 function M.remember(v)
   remuda.butler.task_journal.check_text(v.TEXT)
   return save("rule",v.NAME,v.TEXT)
@@ -57,7 +81,7 @@ end
 
 function M.choices()
   return remuda.json.array(assert(db():query(
-    "SELECT * FROM task_choices ORDER BY rowid DESC LIMIT 50",{})))
+    "SELECT * FROM task_choices WHERE category IN ('rule','method') ORDER BY rowid DESC LIMIT 50",{})))
 end
 
 local function resolve(kind,request)
