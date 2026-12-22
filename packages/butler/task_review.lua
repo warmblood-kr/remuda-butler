@@ -41,6 +41,16 @@ function M.invite(v)
   return notify(v,run)
 end
 
+-- Starting a replacement and sharing an invitation are separate effects.
+-- A stale retry cannot create another execution or deliver to a different one.
+function M.pickup(v)
+  local pending = assert(current(v),"Select a queued question")
+  assert(pending.role==v.ROLE and pending.answer=="","Check this question again")
+  journal.body(v)
+  v.RUN = remuda.butler.task_execution.resume_review(v)
+  return M.invite(v)
+end
+
 local function recipient(v,p)
   assert(p.tag=="member" and p.instance_id, "Expected a verified member")
   local review = assert(current(v),"Unknown review")
@@ -55,7 +65,7 @@ function M.take(v,p)
   assert(db():exec("UPDATE task_reviews SET accepted=1 WHERE task=? AND entry=? AND run=?",
     {v.ID,v.ENTRY,v.RUN}))
   local command = table.concat({"remuda butler task answer",v.ID,v.ENTRY,v.RUN,"TEXT"}," ")
-  return "Reply with "..command.."\nQuestion (operator text):\n"..journal.body(v)
+  return "Reply with "..command.."\nQuestion (operator text):\n"..journal.question(v)
 end
 
 function M.answer(v,p)

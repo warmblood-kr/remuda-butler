@@ -22,6 +22,18 @@ local function config(id, role)
   return json.decode(row.config), row.rev
 end
 
+-- A solo execution predates the first explicit team snapshot.
+function M.prepared_roles(id)
+  local seats = {}
+  for _,row in ipairs(assert(db():query(
+    "SELECT role,config FROM task_execution WHERE task=? ORDER BY role",{id}))) do
+    local c = json.decode(row.config)
+    seats[#seats+1] = {role=row.role,kind=c.kind,model=c.model,report="-",peers="-",
+      prompt="Continue the existing task."}
+  end
+  return seats
+end
+
 local function latest(id,role)
   return assert(db():query([[SELECT * FROM task_runs WHERE task=? AND role=?
     ORDER BY rowid DESC LIMIT 1]], {id,role}))[1]
@@ -230,6 +242,15 @@ function M.resume(v)
   return resume(v, false)
 end
 
+function M.resume_review(v)
+  local previous = latest(v.ID,v.ROLE)
+  assert((previous and previous.id or "-")==v.PREVIOUS, "Refresh the current execution first")
+  local alias = M.resume(v)
+  local run = latest(v.ID,v.ROLE)
+  assert(run and run.alias==alias, "Check the linked member before sharing")
+  return run.id
+end
+
 -- Keep the original request in the local operator Inbox. Never infer a launch
 -- command from the shared task title, or send a second copy through the PTY.
 function M.start(v)
@@ -287,6 +308,7 @@ function M.list(id)
     end)
     local status = not known and "check session" or agent and "running" or "inactive"
     result[#result+1] = {role=row.role, workspace=workspace, revision=row.rev,
+      previous=run and run.id or "-",
       approval=approval(id,row.role,row.rev,team),last=known and agent and agent.session_name or run and run.alias, status=status,
       run=known and agent and run and agent.id==run.member and run.id or nil,
       attempt=run and run.state=="starting" and run.id or nil,
