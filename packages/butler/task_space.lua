@@ -166,7 +166,7 @@ local function conversation_item(binding,message)
   if message.receipt_of then return end
   local boundary=utf8.offset(message.text,65537)
   local direct=message.thread_id==binding.assignment and message.in_reply_to==binding.assignment
-    and message.from and message.from.id==binding.original and #message.text<=4096
+    and message.from and message.from.id==binding.original
   return {source=direct and message.message_id or nil,
     text=boundary and message.text:sub(1,boundary-1) .. "…" or message.text,
     truncated=boundary~=nil, original=message.message_id==binding.assignment,
@@ -225,8 +225,8 @@ local function browse(id, principal, before, proposal, conversation)
   for _,row in ipairs(roles.rows(id)) do
     if principal.tag == "operator" or principal.id == row.member then
       local summary = roles.context({ID=id, ROLE=row.role}, principal)
-      local conversation = principal.tag == "operator" and latest_message(row) or nil
-      bindings[#bindings+1] = {role=row.role, member=row.member, summary=summary, conversation=conversation}
+      local latest = principal.tag == "operator" and latest_message(row) or nil
+      bindings[#bindings+1] = {role=row.role, member=row.member, summary=summary, conversation=latest}
     end
   end
   local ok, copies = pcall(history.copies,path,reviewed,archive)
@@ -241,7 +241,7 @@ local function browse(id, principal, before, proposal, conversation)
     role_folders = principal.tag == "operator" or nil,
     journal = principal.tag == "operator" and remuda.butler.task_evidence.attach(id,remuda.butler.task_journal.list(id,before)) or nil,
     copies = ok and copies or nil,
-    proposal=proposal, conversation=conversation, threads=operator and true or nil,
+    drafts=operator and true or nil, proposal=proposal, conversation=conversation, threads=operator and true or nil,
     methods=operator and remuda.butler.task_flow.methods() or nil,
     versions=operator and remuda.json.array(versions) or nil,
     result=operator and ok and remuda.butler.task_journal.result(id,archive,reviewed,copies) or nil,
@@ -288,6 +288,7 @@ end
 local actions = {
   rename = function(v) existing(v.ID); return remuda.butler.task_flow.rename(v) end,
   reviewer = open_role(remuda.butler.task_flow.reviewer),
+  template = open_role(remuda.butler.task_flow.template),
   method = open_role(remuda.butler.task_flow.method),
   remember = open_role(remuda.butler.task_flow.remember),
   begin = function(v) return remuda.butler.task_flow.begin(v,create,start) end,
@@ -298,12 +299,20 @@ local actions = {
   prove = open_role(remuda.butler.task_review.prove),
   approve = open_role(remuda.butler.task_evidence.approve),
   pickup = open_role(remuda.butler.task_review.pickup),
+  revise = open_role(remuda.butler.task_journal.revise),
   follow = open_role(remuda.butler.task_journal.follow),
   learn = open_role(remuda.butler.task_flow.learn),
   configure = open_role(remuda.butler.task_flow.use_rule),
   brief = open_role(remuda.butler.task_journal.continue_from),
   choose = open_role(remuda.butler.task_journal.choose_mail),
   adopt = open_role(remuda.butler.task_journal.adopt),
+  excerpt = open_role(remuda.butler.task_journal.excerpt),
+  draft = open_role(function(v,p)
+    local assignment=execution.assignment(v)
+    local binding=roles.find(v.ID,v.ROLE)
+    local m=remuda._butler_operator_inbox.task_reply(assignment,v.MESSAGE)
+    return browse(v.ID,p,nil,nil,{focused=true,role=v.ROLE,messages=remuda.json.array({conversation_item(binding,m)})})
+  end),
   record = open_role(remuda.butler.task_journal.record),
   start = open_role(function(v) return start(v) or "Starting. Confirm delivery once ready." end),
   deliver = open_role(function(v) return remuda.butler.task_flow.deliver(v,start) end),
@@ -340,6 +349,10 @@ local actions = {
     check(v.INPUT == "-", "Use - to read the artifact from stdin")
     return save(v.ID, v.NAME, stdin)
   end,
+  export = open_role(function(v)
+    local body=remuda.butler.task_journal.chosen_text(v)
+    return save(v.ID,"result.txt",body)
+  end),
   finish = open_role(function(v)
     return history.transition(existing(v.ID),"completed",write,function(event)
       remuda.butler.task_journal.pin(v,event)
@@ -366,15 +379,19 @@ M.spec = {name = "remuda butler task", verbs = {
   prove = spec("Attach two matching task test logs", "ID","ENTRY","RUN","BASELINE","CANDIDATE"),
   approve = spec("Approve this exact comparison", "ID","ENTRY","TICKET"),
   pickup = spec("Resume and invite one role", "ID","ROLE","ENTRY","REVISION","PREVIOUS"),
+  revise = spec("Prepare a private revision for the writer","ID","ENTRY","PARENT","RUN","TEXT"),
   follow = spec("Queue a follow-up for the same role", "ID","ENTRY","PARENT","TEXT"),
   learn = spec("Save local product, process or role guidance","ID","SCOPE","NAME","TEXT"),
   configure = spec("Toggle one saved rule for future launches","ID","KEY","VERSION"),
   brief = spec("Queue only the reviewed excerpt","ID","ENTRY","DECISION","ROLE","TEXT"),
+  excerpt = spec("Save a private excerpt for review","ID","ENTRY","ROLE","MESSAGE","TEXT"),
+  draft = spec("Inspect an exact reply without reading it","ID","ROLE","MESSAGE"),
   choose = spec("Choose an original Inbox reply","ID","TICKET","ROLE","MESSAGE","PRIOR","REASON"),
   adopt = spec("Choose this exact private result", "ID","TICKET","ENTRY","RUN","PRIOR","REASON"),
   record = spec("Save a private operator entry using the browse ticket", "ID","ENTRY","TEXT"),
   rename = spec("Name this task on this computer","ID","NAME"),
   reviewer = spec("Invite a new reviewer to one selected note","ID","ENTRY","WRITER","VERSION"),
+  template = spec("Save selected role instructions and team locally","ID","NAME","PROMPTS","VERSION"),
   method = spec("Save a private review method","ID","NAME","WRITE","REVIEW","VERSION"),
   remember = spec("Save one local instruction","ID","NAME","TEXT"),
   begin = spec("Start once in a fresh local workspace","TICKET","KIND","TEXT","RULE?"),
@@ -408,6 +425,7 @@ M.spec = {name = "remuda butler task", verbs = {
   link = spec("Link an original operator assignment", "ID", "ROLE", "MESSAGE"),
   recall = spec("Read a linked assignment or operator thread", "ID", "MESSAGE", "BEFORE?"),
   save = spec("Save a new artifact version from stdin using -", "ID", "NAME", "INPUT"),
+  export = spec("Share only the chosen text as a new Drive artifact","ID","DECISION"),
   finish = spec("Complete with this reviewed file", "ID","DECISION","FILE","VERSION","SHA"),
   complete = spec("Record completion and the artifact inventory", "ID"),
   reopen = spec("Reopen without replaying messages", "ID"),

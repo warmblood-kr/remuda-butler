@@ -328,3 +328,32 @@ or shared team pattern with an optional product guide. Inspect all retained
 roles before confirming. Refresh to discard. Applying settings does not
 start agents. Local rules are selected separately. Publishing a team
 shares its role prompts, including prompts imported from a saved method.
+
+## From a first reply to the next project
+
+On the local desktop, Tasks watches for the first answer while the list is
+open and you are not composing another request. Select a row showing a new
+reply to open its latest matching message. Use **All replies in this
+assignment** for other candidates or **Refresh** to return to task details.
+Opening this view does not mark mail read. The indicator counts direct
+answers still available to choose or excerpt, independently of read receipts.
+
+**Prepare for review** saves an edited excerpt privately, up to 4096 bytes.
+It does not choose a result or send mail. From that note add a reviewer or
+invite an existing one. After the reviewer replies, **Prepare revision for
+writer** keeps the source review and execution locally. Edit the brief before
+saving. If needed, start a replacement without sharing, then review the
+recipient and invite separately. Only the approved brief goes to the writer.
+Check the Inbox instead of repeating an operation after an unknown outcome.
+
+Choose a result, then **Save chosen text on Drive** to create a new shared
+result.txt. Check the text before confirming. Your reason stays private.
+Review the version and choose **Complete with this file** separately.
+
+In team settings, **Save team on this computer** keeps the roles, models,
+skills and relationships. Enter comma-separated role names to retain their
+prompts or leave the dash for generic prompts. The private template excludes
+product guidance, mail, folders and running sessions. On a new task, use
+**Preview team and product…** to combine the saved team with another guide.
+Applying the settings leaves launch under your control. Publishing the team
+later will share its role prompts.

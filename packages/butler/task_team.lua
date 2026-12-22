@@ -157,7 +157,7 @@ end
 
 local function load_team(key)
   local id=key:match("^local:(%w+)$")
-  if id then return remuda.butler.task_flow.pair(id) end
+  if id then return remuda.butler.task_flow.local_team(id) end
   return load_version("teams",key)
 end
 
