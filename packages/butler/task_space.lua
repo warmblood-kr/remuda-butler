@@ -151,14 +151,17 @@ local function save(id, name, body)
   return uri
 end
 
-local function latest_message(assignment)
+local function latest_message(binding)
+  local assignment=binding.assignment
   local ok, page = pcall(remuda._butler_operator_inbox.task_history,assignment)
   if not ok then return end
   for i=#page.messages,1,-1 do
     local message = page.messages[i]
     if not message.receipt_of then
       local boundary = utf8.offset(message.text,65537)
-      return {text=boundary and message.text:sub(1,boundary-1) .. "…" or message.text,
+      local direct=message.thread_id==assignment and message.in_reply_to==assignment
+        and message.from and message.from.id==binding.original and #message.text<=4096
+      return {source=direct and message.message_id or nil,text=boundary and message.text:sub(1,boundary-1) .. "…" or message.text,
         truncated=boundary~=nil,original=message.message_id==assignment}
     end
   end
@@ -193,7 +196,7 @@ local function browse(id, principal, before)
   for _,row in ipairs(roles.rows(id)) do
     if principal.tag == "operator" or principal.id == row.member then
       local summary = roles.context({ID=id, ROLE=row.role}, principal)
-      local conversation = principal.tag == "operator" and latest_message(row.assignment) or nil
+      local conversation = principal.tag == "operator" and latest_message(row) or nil
       bindings[#bindings+1] = {role=row.role, member=row.member, summary=summary, conversation=conversation}
     end
   end
@@ -266,6 +269,7 @@ local actions = {
   learn = open_role(remuda.butler.task_flow.learn),
   configure = open_role(remuda.butler.task_flow.use_rule),
   brief = open_role(remuda.butler.task_journal.continue_from),
+  choose = open_role(remuda.butler.task_journal.choose_mail),
   adopt = open_role(remuda.butler.task_journal.adopt),
   record = open_role(remuda.butler.task_journal.record),
   start = open_role(function(v) return start(v) or "Starting. Confirm delivery once ready." end),
@@ -324,6 +328,7 @@ M.spec = {name = "remuda butler task", verbs = {
   learn = spec("Save local product, process or role guidance","ID","SCOPE","NAME","TEXT"),
   configure = spec("Toggle one saved rule for future launches","ID","KEY","VERSION"),
   brief = spec("Queue only the reviewed excerpt","ID","ENTRY","DECISION","ROLE","TEXT"),
+  choose = spec("Choose an original Inbox reply","ID","TICKET","ROLE","MESSAGE","PRIOR","REASON"),
   adopt = spec("Choose this exact private result", "ID","TICKET","ENTRY","RUN","PRIOR","REASON"),
   record = spec("Save a private operator entry using the browse ticket", "ID","ENTRY","TEXT"),
   rename = spec("Name this task on this computer","ID","NAME"),

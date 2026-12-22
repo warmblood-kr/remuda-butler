@@ -619,6 +619,16 @@ function M.task_history(id, before)
   return history(from, {thread_id = id, before_seq = before or math.maxinteger})
 end
 
+-- Read without marking mail read or generating a receipt.
+function M.task_reply(assignment, id)
+  local from = owner()
+  local _, recipient = original_assignment(from, message_id(assignment))
+  local m = projection(find(from.id,id),from.id)
+  assert(m.thread_id==assignment and m.in_reply_to==assignment and not m.receipt_of
+    and m.from.id==recipient, "Select a direct answer from the original recipient")
+  return m
+end
+
 local function handoff_receipt(message)
   local recipient = message.to[1]
   return remuda.json.encode({

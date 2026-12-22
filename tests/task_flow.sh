@@ -30,6 +30,23 @@ if task list | grep -q '워크숍'; then exit 1; fi
 task rename "$id" "Private workshop"
 task browse | grep -q "Private workshop"
 if task list | grep -q "Private workshop"; then exit 1; fi
+# A request is not a reply. Exercise journal persistence with a deterministic
+# replacement for the already-verified operator lookup.
+original=$(r -e "return remuda.butler.task_roles.rows('$id')[1].assignment")
+token=$(ticket)
+if task choose "$id" "$token" assistant "$original" - -; then exit 1; fi
+reply=$(ticket)
+r -e "local mail=remuda._butler_operator_inbox
+ remuda._test_lookup=mail.task_reply
+ mail.task_reply=function(a,m)
+   assert(a=='$original' and m=='$reply')
+   return {text='Chosen public draft',from={id='writer'}}
+ end"
+task choose "$id" "$token" assistant "$reply" - -
+task choose "$id" "$token" assistant "$reply" - -
+if task choose "$id" "$(ticket)" assistant "$reply" - -; then exit 1; fi
+task browse "$id" | grep -q "$reply"
+r -e 'remuda._butler_operator_inbox.task_reply=remuda._test_lookup'
 echo "F0 one private request"
 rule=$(task remember "$id" Workshop "Use KST")
 [[ $(task remember "$id" Workshop "Use KST") == "$rule" ]]
