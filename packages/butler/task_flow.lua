@@ -32,6 +32,30 @@ local function save(category,label,body)
     {category,label,body}))[1].id
 end
 
+-- Local rules are copied into the selected task, never into a published pattern.
+function M.learn(v)
+  local role=v.SCOPE:match("^role:([%w_-]+)$")
+  if role then
+    assert(remuda.butler.task_team.role(v.ID,role),"Choose a role on this task")
+  else
+    assert(v.SCOPE=="product" or v.SCOPE=="process","Choose product, process or role:NAME")
+  end
+  remuda.butler.task_journal.check_text(v.TEXT)
+  return save("scope/"..v.SCOPE,v.NAME,v.TEXT)
+end
+
+function M.library()
+  local rows=assert(db():query([[SELECT id,substr(category,7) AS scope,label,body
+    FROM task_choices WHERE category LIKE 'scope/%' ORDER BY rowid DESC LIMIT 20]],{}))
+  return remuda.json.array(rows)
+end
+
+function M.use_rule(v)
+  local rule=assert(db():query([[SELECT id,substr(category,7) AS scope,label,body
+    FROM task_choices WHERE category LIKE 'scope/%' AND id=?]],{v.KEY}))[1]
+  return remuda.butler.task_team.toggle(v,assert(rule,"Refresh the rules"))
+end
+
 function M.remember(v)
   remuda.butler.task_journal.check_text(v.TEXT)
   return save("rule",v.NAME,v.TEXT)
@@ -50,14 +74,14 @@ function M.method(v)
     assert(seat.report==parent and seat.peers=="-","Use the writer-reviewer reporting order")
     remuda.butler.task_journal.check_text(prompt)
     result.roles[#result.roles+1]={role=seat.role,kind=seat.kind,model=seat.model,
-      report=parent,peers="-",prompt=prompt}
+      report=parent,peers="-",prompt=prompt,skill=seat.skill}
   end
   return save("method",v.NAME,remuda.json.encode(result))
 end
 
 function M.choices()
   return remuda.json.array(assert(db():query(
-    "SELECT * FROM task_choices ORDER BY rowid DESC LIMIT 50",{})))
+    "SELECT * FROM task_choices WHERE category IN ('rule','method') ORDER BY rowid DESC LIMIT 50",{})))
 end
 
 local function resolve(kind,request)
@@ -66,7 +90,8 @@ local function resolve(kind,request)
   local pair=remuda.json.decode(method.body)
   for _,seat in ipairs(pair.roles) do
     if seat.role=="assistant" then
-      return seat.kind,request.."\n\nWriter instruction\n"..seat.prompt,pair
+      local skill=seat.skill and ("\nRequested skill: remuda:///butler/skills/"..seat.skill..".md") or ""
+      return seat.kind,request.."\n\nWriter instruction\n"..seat.prompt..skill,pair
     end
   end
   error("Missing writer")
@@ -133,8 +158,9 @@ function M.deliver(v,start)
   local kind,_,pair=resolve(row.kind,"")
   local team=remuda.butler.task_team.get(v.ID)
   if pair then
-    assert(team.route==pair.route and not team.instructions and #team.roles==#pair.roles,"Review the team again")
+    assert(team.route==pair.route and not team.instructions and not team.guidance and #team.roles==#pair.roles,"Review the team again")
     for i,seat in ipairs(pair.roles) do
+      assert(seat.skill==team.roles[i].skill,"Review the changed skill")
       for key,value in pairs(seat) do assert(team.roles[i][key]==value,"Review the changed role") end
     end
   else

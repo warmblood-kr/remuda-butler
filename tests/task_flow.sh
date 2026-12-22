@@ -52,6 +52,15 @@ question=$(member "$guided" reviewer "$review" "'take','$guided','$entry','$revi
 member "$guided" reviewer "$review" "'answer','$guided','$entry','$review','Use Thursday'"
 task browse "$guided" | grep -q 'Use Thursday'
 echo 'F2 reviewer'
+decision=$(r -e 'return remuda._butler_new_ulid()')
+if task adopt "$guided" "$decision" "$entry" "$writer" - wrong; then exit 1; fi
+task adopt "$guided" "$decision" "$entry" "$review" - 'Calendar confirmed'
+task adopt "$guided" "$decision" "$entry" "$review" - 'Calendar confirmed'
+if task adopt "$guided" "$key" "$entry" - - stale; then exit 1; fi
+task browse "$guided" | grep -q 'Calendar confirmed'
+if task browse "$id" | grep -q 'Calendar confirmed'; then exit 1; fi
+echo 'G2 exact decision, stale choice refused'
+
 version=$(r -e "return remuda.butler.task_team.get('$guided').version")
 if task method "$guided" Pair Draft Review stale; then exit 1; fi
 method=$(task method "$guided" Pair 'Write concisely' 'Check dates' "$version")
@@ -99,7 +108,9 @@ task record "$guided" "$revision" "Revise the invitation: Thursday"
 task invite "$guided" "$revision" assistant "$writer"
 member "$guided" assistant "$writer" "'take','$guided','$revision','$writer'" | grep -q 'Thursday'
 member "$guided" assistant "$writer" "'answer','$guided','$revision','$writer','Final draft Thursday at 2pm'"
-printf 'Final draft Thursday at 2pm' | task save "$guided" draft.md -
+final=$(r -e 'return remuda._butler_new_ulid()')
+task adopt "$guided" "$final" "$revision" "$writer" "$decision" 'Use the approved time'
+printf 'Final draft Thursday at 2pm'  | task save "$guided" draft.md -
 task complete "$guided"
 if task record "$guided" "$key" 'closed'; then exit 1; fi
 r -e 'remuda._butler_reconcile = function() end; for _, s in ipairs(remuda.ls()) do pcall(remuda.close, s.name) end'
@@ -111,17 +122,27 @@ for _ in $(seq 70); do [[ -S "$REMUDA_RUNTIME_DIR/remuda/$S.sock" ]] && break; s
 isolated_env_check_daemon
 page=$(task browse "$guided")
 [[ $page == *'Final draft Thursday at 2pm'* && $page == *'draft.md'* && $page != *'"status":"running"'* ]]
+[[ $page == *"Use the approved time"* && $page == *"Calendar confirmed"* ]]
 task browse | grep -q 'Check dates'
+
 task reopen "$guided"
 [[ $(run_for "$guided" assistant) == "$writer" ]]
 r -e 'remuda._butler_agent_builders.codex=function() return {"/bin/sh","-c","sleep 120"} end'
 follow=$(r -e 'return remuda._butler_new_ulid()')
-task follow "$guided" "$follow" "$revision" 'Change to 3pm'
+if task brief "$guided" "$follow" "$decision" assistant stale; then exit 1; fi
+task brief "$guided" "$follow" "$final" assistant 'Final draft Thursday at 2pm. Change to 3pm'
+
+task brief "$guided" "$follow" "$final" assistant 'Final draft Thursday at 2pm. Change to 3pm'
+if task brief "$guided" "$follow" "$final" assistant 'other'; then exit 1; fi
+task browse "$guided" | grep -q "\"decision\":\"$final\""
 approval=$(r -e "return remuda.butler.task_execution.preview({ID='$guided',ROLE='assistant'}).approval")
 task pickup "$guided" assistant "$follow" "$approval" "$writer"
 replacement=$(run_for "$guided" assistant)
 [[ $replacement != "$writer" && $(run_for "$guided" reviewer) == "$review" ]]
-member "$guided" assistant "$replacement" "'take','$guided','$follow','$replacement'" | grep -q 'Final draft Thursday at 2pm'
+brief=$(member "$guided" assistant "$replacement" "'take','$guided','$follow','$replacement'")
+[[ $brief == *'Final draft Thursday at 2pm'* && $brief != *'Use the approved time'* && $brief != *'Calendar confirmed'* ]]
+echo 'G3 private decision survives restart; only approved excerpt handed off'
+
 member "$guided" assistant "$replacement" "'answer','$guided','$follow','$replacement','Thursday at 3pm'"
 task browse "$guided" | grep -q 'Thursday at 3pm'
 echo "F5 restart and revise"
