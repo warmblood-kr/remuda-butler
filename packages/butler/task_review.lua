@@ -1,12 +1,7 @@
 -- One review per immutable entry. A new execution requires a fresh invitation.
 local M = {}
-local function db()
-  local store = remuda.butler.task_roles.db()
-  assert(store:exec([[CREATE TABLE IF NOT EXISTS task_reviews (
-    task TEXT, entry TEXT, role TEXT, run TEXT, invitation TEXT DEFAULT '',
-    accepted INTEGER DEFAULT 0, answer TEXT DEFAULT '', PRIMARY KEY(task,entry,run))]], {}))
-  return store
-end
+local journal = remuda.butler.task_journal
+local db = journal.db
 
 local function current(v)
   return assert(db():query([[SELECT * FROM task_reviews WHERE task=? AND entry=?
@@ -14,7 +9,7 @@ local function current(v)
 end
 
 function M.queue(v)
-  remuda.butler.task_journal.body(v)
+  journal.body(v)
   assert(remuda.butler.task_team.role(v.ID,v.ROLE), "Select an existing team role")
   local prior = current(v)
   assert(not prior or (prior.role==v.ROLE and prior.run==""), "Review already assigned")
@@ -35,7 +30,7 @@ local function notify(v, run)
 end
 
 function M.invite(v)
-  remuda.butler.task_journal.body(v)
+  journal.body(v)
   local run = remuda.butler.task_execution.verified(v.ID,v.ROLE,v.RUN)
   local prior = current(v)
   if prior and prior.run == run.id and prior.invitation ~= "" then return prior.invitation end
@@ -60,23 +55,17 @@ function M.take(v,p)
   assert(db():exec("UPDATE task_reviews SET accepted=1 WHERE task=? AND entry=? AND run=?",
     {v.ID,v.ENTRY,v.RUN}))
   local command = table.concat({"remuda butler task answer",v.ID,v.ENTRY,v.RUN,"TEXT"}," ")
-  return "Reply with "..command.."\nQuestion (operator text):\n"..remuda.butler.task_journal.body(v)
+  return "Reply with "..command.."\nQuestion (operator text):\n"..journal.body(v)
 end
 
 function M.answer(v,p)
   local review = recipient(v,p)
   assert(tonumber(review.accepted)==1,"Accept the review first")
-  assert(#v.TEXT<=4096 and v.TEXT:match("%S"),"Write up to 4096 bytes")
+  journal.check_text(v.TEXT)
   assert(review.answer=="" or review.answer==v.TEXT,"Answer already recorded")
   assert(db():exec([[UPDATE task_reviews SET answer=? WHERE task=? AND entry=? AND run=? AND answer='']],
     {v.TEXT,v.ID,v.ENTRY,v.RUN}))
   return v.ENTRY
-end
-
-function M.pending(id)
-  local result = assert(db():query([[SELECT count(*) AS pending FROM task_reviews WHERE answer=''
-    AND rowid IN (SELECT max(rowid) FROM task_reviews WHERE task=? GROUP BY entry)]], {id}))
-  return tonumber(result[1].pending)
 end
 
 remuda.butler.task_review = M
