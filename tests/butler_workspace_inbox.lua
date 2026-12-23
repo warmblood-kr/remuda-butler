@@ -1,0 +1,65 @@
+local inbox = dofile('packages/butler/workspace_inbox.lua')
+local authorized = {'a', 'b'}
+local function eq(actual, expected)
+  assert(actual == expected, ('expected %s; got %s'):format(tostring(expected), tostring(actual)))
+end
+local function entry(id, time)
+  return {message_id=id, created_at=time, is_read=false}
+end
+local function page(rows, previous, newest, more)
+  return {status='ok', value={messages=rows, previous_before_seq=previous, newest_seq=newest, next_after_seq=more}}
+end
+
+local calls = inbox.plan({kind='history', direction='recent'}, authorized)
+eq(#calls, 2)
+for _, call in ipairs(calls) do
+  eq(call.operation.kind, 'history')
+  eq(call.operation.thread_id, nil)
+  eq(call.operation.after_seq, nil)
+end
+local a, b = entry('same', '2026-12-23T00:00:00Z'), entry('same', '2026-12-23T00:00:00Z')
+local result = inbox.finish({kind='history', direction='recent'}, calls, {
+  page({a, a}, 8, 12), page({b}, 41, 41),
+}, authorized)
+eq(#result.messages, 2)
+eq(result.messages[1].source, 'a')
+eq(result.messages[2].source, 'b')
+eq(result.messages[1].message.is_read, false)
+eq(result.cursors.a.before_seq, 8)
+eq(result.cursors.b.before_seq, 41)
+
+local request = {kind='history', direction='older', cursors=result.cursors}
+request.cursors.private = {before_seq=2}
+calls = inbox.plan(request, authorized)
+eq(#calls, 2)
+eq(calls[1].operation.before_seq, 8)
+eq(calls[2].operation.before_seq, 41)
+local partial = inbox.finish(request, calls, {
+  page({entry('older', '2026-12-22T00:00:00Z')}, nil, 7), {status='unavailable'},
+}, authorized)
+eq(partial.cursors.a.before_seq, nil)
+eq(partial.cursors.a.newest_seq, 12)
+eq(partial.cursors.b.before_seq, 41)
+eq(partial.coverage.b, 'unavailable')
+eq(partial.coverage.private, nil)
+local resumed = inbox.plan({kind='history', direction='older', cursors=partial.cursors}, authorized)
+eq(#resumed, 1)
+eq(resumed[1].source, 'b')
+eq(resumed[1].operation.before_seq, 41)
+
+local single = inbox.plan({kind='history', direction='recent'}, {'default'})
+eq(#single, 1)
+eq(single[1].source, 'default')
+
+local reply = {kind='reply_all', source='b', message_id='anchor', text='reply', request_id='id-1'}
+calls = inbox.plan(reply, authorized)
+eq(#calls, 1)
+eq(calls[1].source, 'b')
+eq(calls[1].operation.message_id, 'anchor')
+eq(calls[1].request_id, 'id-1')
+eq(inbox.finish(reply, calls, {{status='uncertain'}}).status, 'uncertain')
+eq(inbox.finish(reply, calls, {{status='ok', value={message_id='sent'}}}).value.message_id, 'sent')
+reply.source = 'private'
+eq(#inbox.plan(reply, authorized), 0)
+eq(inbox.finish(reply, {}, {}).status, 'denied')
+print('workspace inbox composition: PASS')
