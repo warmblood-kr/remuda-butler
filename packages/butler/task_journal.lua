@@ -251,29 +251,63 @@ function M.continue_from(v)
   return v.ENTRY
 end
 
+-- Launch reports belong to this daemon. Never attribute an old attempt's
+-- failure to a replacement, or expose its diagnostics in the task index.
+local function mark_launch_failures(store,index)
+  local failures=remuda._butler_bus.launch_failures
+  if not failures or not next(failures) then return end
+  local attempts=assert(store:query([[SELECT s.task,r.alias FROM task_starts s
+    JOIN task_runs r ON r.id=s.state AND r.task=s.task
+    WHERE r.role='assistant' AND r.state='starting' AND r.rowid=(
+      SELECT max(rowid) FROM task_runs WHERE task=s.task AND role=r.role)]],{}))
+  for _,row in ipairs(attempts) do
+    local item=index[row.task]
+    if item and item.check_delivery and failures[row.alias] then item.launch_failed=true end
+  end
+end
+
 -- Aggregate committed message headers and review attempts without reading bodies.
 function M.progress(items)
   local index={}
   for _,item in ipairs(items) do index[item.id]=item end
   local store=remuda.butler.task_execution.current_assignments()
   db()
-  local waiting=assert(store:query([[SELECT r.task FROM task_current_assignments r
+  -- These facts survive session exit. Neither implies that an agent is working.
+  local flags=assert(store:query([[SELECT DISTINCT task,'chosen' AS flag FROM task_decisions
+    UNION ALL SELECT task,'check_delivery' FROM task_starts WHERE state<>'sent']],{}))
+  for _,row in ipairs(flags) do
+    local item=index[row.task]
+    if item and (item.state=="open" or (item.state=="completed" and row.flag=="chosen")) then
+      item[row.flag]=true
+    end
+  end
+  mark_launch_failures(store,index)
+  local waiting=assert(store:query([[SELECT r.task,w.alias,w.member,w.instance,b.run
+    FROM task_current_assignments r
+    LEFT JOIN task_current_writers w ON w.task=r.task AND w.assignment=r.assignment
+    LEFT JOIN task_work_starts b ON b.task=w.task AND b.assignment=w.assignment AND b.run=w.run
     JOIN task_starts s ON s.task=r.task AND s.state='sent'
     WHERE r.role='assistant'
       AND NOT EXISTS (SELECT 1 FROM task_sources x WHERE x.task=r.task)
       AND NOT EXISTS (SELECT 1 FROM task_excerpts e WHERE e.task=r.task)]],{}))
   for _,row in ipairs(waiting) do
     local task=index[row.task]
-    if task and task.state=="open" then task.waiting=true end
+    if task and task.state=="open" then
+      task.waiting=true
+      if row.run and remuda.butler.task_execution.writer_live(row) then task.work_started=true end
+    end
   end
   for _,answer in ipairs(remuda._butler_operator_inbox.task_answers(db())) do
     local item=index[answer.task]
     if item and item.state=="open" then
       item.waiting=nil
+      item.work_started=nil
       item.answer=item.answer or {role=answer.role,message=answer.message,count=0}
       item.answer.count=item.answer.count+1
     end
   end
+  remuda.butler.task_questions.progress(index)
+  remuda.butler.task_blockers.progress(index)
   local rows=assert(db():query([[SELECT task,
     CASE WHEN answer<>'' THEN 'answered' WHEN run='' THEN 'unsent'
       WHEN accepted=1 THEN 'accepted' WHEN invitation='' THEN 'check delivery'

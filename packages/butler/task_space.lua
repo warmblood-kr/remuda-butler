@@ -112,7 +112,7 @@ end
 local function mine(principal)
   check(principal.tag == "member", "Run task mine from a registered Butler member")
   local lines, linked = roles.mine(principal.id)
-  for _,line in ipairs(execution.executor(principal.id)) do lines[#lines+1] = line end
+  for _,line in ipairs(execution.executor(principal)) do lines[#lines+1] = line end
   for _, row in ipairs(check(remuda.vfs.list(prefix))) do
     local id, role, member, msg = row.path:match("^tasks/(%w+)/%.task/team/([%w_-]+)/(%w+)/(%w+)%.json$")
     if not linked[msg] and member == principal.id and remuda._butler_identity.is_ulid(id) and remuda._butler_identity.is_ulid(msg) then
@@ -235,6 +235,8 @@ local function browse(id, principal, before, proposal, conversation)
   return remuda.json.encode({id = id, title = name, state = head.state,
     library = operator and remuda.butler.task_flow.library() or nil,
     flow = operator and true or nil, local_title = operator and true or nil,
+    blocker = operator and remuda.butler.task_blockers.detail(id) or nil,
+    inquiry = operator and remuda.butler.task_questions.detail(id) or nil,
     delivery = operator and remuda.butler.task_flow.delivery(id) or nil,
     fresh_team = operator and true or nil,
     restore_team = principal.tag=="operator" or nil,
@@ -294,6 +296,11 @@ local actions = {
   begin = function(v) return remuda.butler.task_flow.begin(v,create,start) end,
   queue = open_role(remuda.butler.task_review.queue),
   invite = open_role(remuda.butler.task_review.invite),
+  block = open_role(remuda.butler.task_blockers.block),
+  unblock = open_role(remuda.butler.task_blockers.unblock),
+  ask = open_role(remuda.butler.task_questions.ask),
+  resolve = open_role(remuda.butler.task_questions.resolve),
+  started = open_role(execution.started),
   take = open_role(remuda.butler.task_review.take),
   answer = open_role(remuda.butler.task_review.answer),
   prove = open_role(remuda.butler.task_review.prove),
@@ -374,6 +381,11 @@ end
 M.spec = {name = "remuda butler task", verbs = {
   queue = spec("Mark a note for later review without sharing it", "ID","ENTRY","ROLE"),
   invite = spec("Invite one verified execution to review a note", "ID","ENTRY","ROLE","RUN"),
+  block = spec("Report an obstacle","ID","ASSIGNMENT","RUN","BLOCK","OWNER","REASON","CONDITION"),
+  unblock = spec("Record how this obstacle was cleared","ID","BLOCK","TEXT"),
+  ask = spec("Ask the operator for a decision","ID","ASSIGNMENT","RUN","QUESTION","TEXT","EVIDENCE"),
+  resolve = spec("Answer this writer question once","ID","QUESTION","TEXT"),
+  started = spec("Report starting your assigned work","ID","ASSIGNMENT","RUN"),
   take = spec("Accept and read a review as its recipient", "ID","ENTRY","RUN"),
   answer = spec("Answer an accepted question", "ID","ENTRY","RUN","TEXT"),
   prove = spec("Attach two matching task test logs", "ID","ENTRY","RUN","BASELINE","CANDIDATE"),
@@ -451,7 +463,7 @@ function M.cli(report, principal, stdin)
     return remuda.fail("Unknown Butler caller", 1)
   end
   local shared = {create=true, list=true, mine=true, browse=true, show=true, recall=true,
-    take=true, prove=true, answer=true, save=true, context=true, accept=true}
+    block=true, unblock=true, ask=true, started=true, take=true, prove=true, answer=true, save=true, context=true, accept=true}
   if principal.tag ~= "operator" and not shared[report.verb] then
     return remuda.fail("This task action requires the local operator", 1)
   end
