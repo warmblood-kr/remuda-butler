@@ -498,6 +498,18 @@ end
 
 local THREAD_VIEW = thread_view_sql('envelope', 'message_id')
 
+function M.operator_thread_has_group(db, operator, root)
+  -- Include old local scopes if this same store changed cluster identity.
+  local rows, err = db:query([[SELECT 1 FROM managed_threads
+    WHERE substr(scope, -length(?2) - 1) = '/' || ?2
+    UNION ALL
+    SELECT 1 FROM readable_inbox WHERE recipient = ?1 AND ]] .. THREAD_VIEW .. [[ = ?2
+      AND json_extract(envelope, '$.mail_version') = 3
+    LIMIT 1]], {operator, root})
+  if not rows then return nil, err end
+  return rows[1] ~= nil
+end
+
 function M.operator_page(db, operator, peer, cursor, limit, thread, backward)
   local sql = [[SELECT seq, message_id, envelope, body, is_read FROM readable_inbox
     WHERE recipient = ?]]
