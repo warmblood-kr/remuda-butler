@@ -24,6 +24,11 @@ function M.plan(request, sources)
           operation={kind='reply_all', message_id=request.message_id, text=request.text}}
         break
       end
+    elseif request.kind == 'scoped' then
+      if source == request.source then
+        calls[1] = {source=source, operation=request.operation, request_id=request.request_id}
+        break
+      end
     elseif request.kind == 'history' then
       local op = history_call(request.direction, (request.cursors or {})[source])
       if op then calls[#calls+1] = {source=source, operation=op} end
@@ -65,7 +70,7 @@ local function chronological(left, right)
 end
 
 function M.finish(request, calls, outcomes, sources)
-  if request.kind == 'reply_all' then
+  if request.kind == 'reply_all' or request.kind == 'scoped' then
     return outcomes[1] or {status='denied'}
   end
   local result = {messages=array({}), topics=array({}), cursors={}, coverage={}, more_newer=false}
