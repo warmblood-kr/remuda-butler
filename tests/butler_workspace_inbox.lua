@@ -72,4 +72,21 @@ eq(selected_result.value.messages[1], a)
 selected.source = 'ungranted'
 eq(#inbox.plan(selected, authorized), 0)
 eq(inbox.finish(selected, {}, {}, authorized).status, 'denied')
+local events = {kind='reply_events', cursors={a={after_seq=9,watched={'one'}},
+  b={after_seq=40,watched={'two'}}, private={after_seq=50,watched={'secret'}}}}
+calls = inbox.plan(events, authorized)
+eq(#calls, 2)
+eq(calls[1].operation.after_seq, 9)
+eq(calls[1].operation.watched[1], 'one')
+eq(calls[2].operation.after_seq, 40)
+eq(calls[2].operation.watched[1], 'two')
+local notices = inbox.finish(events, calls, {
+  {status='ok',value={after_seq=12,events={},resolved={'one'}}}, {status='deferred'},
+}, authorized)
+eq(notices.coverage.a, 'ok')
+eq(notices.coverage.b, 'deferred')
+eq(notices.coverage.private, nil)
+eq(#notices.pages, 1)
+eq(notices.pages[1].source, 'a')
+eq(notices.pages[1].value.resolved[1], 'one')
 print('workspace inbox composition: PASS')
