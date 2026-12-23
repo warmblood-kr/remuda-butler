@@ -391,7 +391,24 @@ local function thread_admission_cases(run, group_root, a, b, c)
     assert(mail.operator_message(current.id,id), 'active session did not receive the shared reply')
     local shown=run({kind='open',message_id=id})
     assert(shown.thread_id==root and shown.in_reply_to==root and shown.text==command.text)
-    local later=run({kind='reply_all',message_id=id,text='Follow up with current participants'}).message_id
+    local workspace=assert(remuda._butler_workspace_inbox_v1)
+    local request={kind='reply_all',source='first',message_id=id,
+      text='Follow up with current participants',request_id=key..'-reply-all'}
+    local sources={'first','second'}
+    local calls=workspace.plan(request,sources)
+    assert(#calls==1 and calls[1].source=='first')
+    local operation=calls[1].operation
+    operation.request_id=calls[1].request_id
+    local committed=run(operation)
+    local lost=workspace.finish(request,calls,{{status='uncertain'}},sources)
+    assert(lost.status=='uncertain','a lost acknowledgment was reported as success')
+    local replayed=run(operation)
+    local later=workspace.finish(request,calls,{{status='ok',value=replayed}},sources).value.message_id
+    assert(later==committed.message_id,'request replay created a duplicate group reply')
+    operation.text='A different body with the same request ID'
+    assert(not pcall(run,operation),'different content reused a committed request ID')
+    request.source='ungranted'
+    assert(#workspace.plan(request,sources)==0,'an unauthorized source reached dispatch')
     assert(mail.operator_message(current.id,later) and mail.operator_message(added.id,later))
     assert(run({kind='open',message_id=later}).thread_id==root)
     local selected=run({kind='thread_send',message_id=id,recipients={to(added)},
@@ -1310,6 +1327,26 @@ local function operator_history_cases()
   local read_receipt=remuda.json.decode(remuda.json.encode(incoming))
   read_receipt.receipt_of=read_root
   copy_for(operator.id,mail.new_message_id(),read_receipt,'Unread receipt excluded from the badge')
+  local workspace=assert(remuda._butler_workspace_inbox_v1)
+  local sources={'first','second'}
+  local request={kind='history',direction='recent'}
+  local calls=workspace.plan(request,sources)
+  local count="SELECT COUNT(*) AS total FROM read_receipt_intents"
+  local intents=assert(db:query(count))[1].total
+  -- Each scoped invocation uses the real SQLite query. Simulate a failing
+  -- transport for the second source after it has obtained its own cursor.
+  local first=run(calls[1].operation)
+  local second=run(calls[2].operation)
+  local recent=workspace.finish(request,calls,{{status='ok',value=first},{status='ok',value=second}},sources)
+  assert(#recent.messages==#first.messages+#second.messages,'equal IDs in distinct sources were collapsed')
+  assert(recent.cursors.first.before_seq==first.previous_before_seq)
+  request={kind='history',direction='older',cursors=recent.cursors}
+  calls=workspace.plan(request,sources)
+  local older=workspace.finish(request,calls,
+    {{status='ok',value=run(calls[1].operation)},{status='unavailable'}},sources)
+  assert(older.cursors.second.before_seq==recent.cursors.second.before_seq,'offline source cursor advanced')
+  assert(assert(db:query(count))[1].total==intents,'browsing created a read receipt')
+  assert(mail.operator_message(operator.id,read_root).is_read==0,'browsing marked an unread message')
   local recent_unread=run({kind='history'})
   assert(recent_unread.thread_unread_count==nil, 'list should not report a thread read')
   assert(topic(recent_unread,read_root).unread_count==13,

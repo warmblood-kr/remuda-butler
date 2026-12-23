@@ -238,3 +238,4 @@ deep tests/lua/butler_recovery_plan_test.lua
 fast tests/butler_topic_setup.lua
 deep tests/lua/butler_topic_setup_isolation_test.lua
 fast tests/butler_tunnel_inbox.lua
+fast tests/butler_workspace_inbox.lua

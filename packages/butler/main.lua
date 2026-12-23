@@ -733,6 +733,7 @@ remuda._butler_operator_mail_config = {
   take_notice = take_delivery_notice_result,
 }
 remuda.exec("butler/operator_mail")
+remuda.exec("butler/workspace_inbox")
 -- Durable read-receipt delivery is a separate module: the A1 read path records
 -- intents, and this drains them through the local mailbox. The file-only
 -- fallback stays explicit: without SQLite intents there is nothing to drain.
