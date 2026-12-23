@@ -62,4 +62,14 @@ eq(inbox.finish(reply, calls, {{status='ok', value={message_id='sent'}}}).value.
 reply.source = 'private'
 eq(#inbox.plan(reply, authorized), 0)
 eq(inbox.finish(reply, {}, {}).status, 'denied')
+local selected = {kind='scoped', source='b', operation={kind='list', session='agent', instance_id='i'}}
+calls = inbox.plan(selected, authorized)
+eq(#calls, 1)
+eq(calls[1].source, 'b')
+eq(calls[1].operation.instance_id, 'i')
+local selected_result = inbox.finish(selected, calls, {page({a}, nil, 3)}, authorized)
+eq(selected_result.value.messages[1], a)
+selected.source = 'ungranted'
+eq(#inbox.plan(selected, authorized), 0)
+eq(inbox.finish(selected, {}, {}, authorized).status, 'denied')
 print('workspace inbox composition: PASS')
