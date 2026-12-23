@@ -29,6 +29,10 @@ function M.plan(request, sources)
         calls[1] = {source=source, operation=request.operation, request_id=request.request_id}
         break
       end
+    elseif request.kind == 'reply_events' then
+      local cursor = (request.cursors or {})[source] or {}
+      calls[#calls+1] = {source=source, operation={kind='reply_events', after_seq=cursor.after_seq,
+        watched=cursor.watched or array({})}}
     elseif request.kind == 'history' then
       local op = history_call(request.direction, (request.cursors or {})[source])
       if op then calls[#calls+1] = {source=source, operation=op} end
@@ -69,7 +73,20 @@ local function chronological(left, right)
   return a.message_id < b.message_id
 end
 
+local function reply_events(calls, outcomes)
+  local output = {pages=array({}), coverage={}}
+  for index, call in ipairs(calls) do
+    local outcome, source = outcomes[index], call.source
+    output.coverage[source] = outcome.status
+    if outcome.status == 'ok' then
+      output.pages[#output.pages+1] = {source=source, value=outcome.value}
+    end
+  end
+  return output
+end
+
 function M.finish(request, calls, outcomes, sources)
+  if request.kind == 'reply_events' then return reply_events(calls, outcomes) end
   if request.kind == 'reply_all' or request.kind == 'scoped' then
     return outcomes[1] or {status='denied'}
   end

@@ -1347,6 +1347,16 @@ local function operator_history_cases()
   assert(older.cursors.second.before_seq==recent.cursors.second.before_seq,'offline source cursor advanced')
   assert(assert(db:query(count))[1].total==intents,'browsing created a read receipt')
   assert(mail.operator_message(operator.id,read_root).is_read==0,'browsing marked an unread message')
+  local event_request={kind='reply_events', cursors={first={after_seq=0,watched={read_root}},
+    second={after_seq=0,watched={other_topic}}}}
+  calls=workspace.plan(event_request,sources)
+  local direct=run(calls[1].operation)
+  local events=workspace.finish(event_request,calls,
+    {{status='ok',value=direct},{status='deferred'}},sources)
+  assert(#events.pages==1 and events.pages[1].source=='first')
+  assert(events.pages[1].value.after_seq==direct.after_seq and events.coverage.second=='deferred')
+  assert(mail.operator_message(operator.id,read_root).is_read==0,'polling reply events marked mail read')
+  assert(assert(db:query(count))[1].total==intents,'polling reply events created a read receipt')
   local recent_unread=run({kind='history'})
   assert(recent_unread.thread_unread_count==nil, 'list should not report a thread read')
   assert(topic(recent_unread,read_root).unread_count==13,
