@@ -774,12 +774,13 @@ local function reply_context(parent)
   return references, subject
 end
 
-local function reply(caller, parent_id, text, as_operator, deliver, deliver_peer, deliver_group)
+local function reply(caller, parent_id, text, as_operator, deliver, deliver_peer, deliver_group, pinned_parent)
   caller = address(caller)
   local allowed, why = may_resend(caller, parent_id, as_operator)
   if not allowed then return nil, why end
-  local parent = find_message(parent_id)
-  if not parent then return nil, "message " .. parent_id .. " cannot be read" end
+  -- Guarded workspace replies have already verified the authoritative parent.
+  local parent = pinned_parent or find_message(parent_id)
+  if not parent or parent.id ~= parent_id then return nil, "message " .. parent_id .. " cannot be read" end
   if parent.mail_version == 3 and deliver_group then
     return deliver_group(caller, parent, text), nil, parent.from
   end
