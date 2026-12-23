@@ -35,9 +35,16 @@ function M.plan(request, sources)
       local cursor = (request.cursors or {})[source] or {}
       calls[#calls+1] = {source=source, operation={kind='reply_events', after_seq=cursor.after_seq,
         watched=cursor.watched or array({})}}
-    elseif request.kind == 'history' then
-      local op = history_call(request.direction, (request.cursors or {})[source])
-      if op then calls[#calls+1] = {source=source, operation=op} end
+    elseif request.kind == 'history' or request.kind == 'session_history' then
+      local target = request.target
+      local scope = target and target.sources[source]
+      if not target or scope then
+        local op = history_call(request.direction, (request.cursors or {})[source])
+        if op and scope then
+          op.session, op.instance_id, op.node = target.session, target.instance_id, scope.node
+        end
+        if op then calls[#calls+1] = {source=source, operation=op} end
+      end
     else
       error('unsupported workspace inbox operation', 0)
     end
