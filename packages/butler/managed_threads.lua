@@ -282,9 +282,8 @@ local function author_selection(parent, self)
   return {{address=peer.wire_address(parent.from, self), role="to"}}
 end
 
-local function stage(scope, revision, state, actor, parent, selection, text, record, id, remote, explicit_addressing, include_current)
-  local self, receipts = peer.cluster_nodes(), cache_delivery_receipts()
-  local _, root = split(scope)
+local function project(state, actor, selection, id, self, explicit_addressing, include_current)
+  local receipts = cache_delivery_receipts()
   state = normalized_state(state, receipts)
   local addresses, updated = model.plan(state, actor, selection, id, self,
     accepted(receipts), explicit_addressing, include_current)
@@ -294,13 +293,20 @@ local function stage(scope, revision, state, actor, parent, selection, text, rec
     local address = pin.node == self and peer.target_address(pin) or peer.local_address(pin, self)
     recipients[#recipients + 1] = {address=address, role=choice.role}
   end
+  return recipients, updated, state
+end
+
+local function stage(scope, revision, state, actor, parent, selection, text, record, id, remote, explicit_addressing, include_current, verify)
+  local self = peer.cluster_nodes()
+  local _, root = split(scope)
+  local recipients, updated, normalized = project(state, actor, selection, id, self, explicit_addressing, include_current)
   if remote then
     recipients[#recipients + 1] = {address=peer.local_address(actor, self), role="to", copy=true}
   end
   local fields = {id=id, subject=group.thread_subject("Re: ", parent.subject),
     in_reply_to=parent.id, references=group.reply_references(parent), thread_scope=scope, thread_view=root,
-    thread_command_receipt=remote}
-  if updated or revision == 0 then fields.thread_head = change(scope, revision, updated or state) end
+    thread_command_receipt=remote, verify_delivery=verify and function() verify(self, recipients) end}
+  if updated or revision == 0 then fields.thread_head = change(scope, revision, updated or normalized) end
   return group.stage(peer.local_address(actor, self), recipients, text, fields, record, "reply_all")
 end
 
@@ -366,6 +372,115 @@ function M.send(from, request, parent, specs, activate)
   end
   local selection = author_only and author_selection(parent, self) or chosen(specs, self)
   return stage(scope, revision, state, actor, parent, selection, text, record, mail.new_message_id(), nil, activate, admit)
+end
+
+-- These operations are available only on the source that owns this managed head.
+local function reply_context(from, target)
+  local self = peer.cluster_nodes()
+  if target.source ~= self or target.operator_id ~= from.id then return end
+  local parent = parent_or_refuse(from, target.message_id)
+  local scope = M.scope_for(from, parent)
+  local authority, root = split(scope)
+  if authority ~= self or target.thread_id ~= root or not held(from, root)
+      or (parent.thread_view or (parent.references or {})[1] or parent.id) ~= root then return end
+  return self, scope, parent
+end
+
+local function audience(scope, revision, self, recipients)
+  local pins = {}
+  for _, recipient in ipairs(recipients) do
+    local pin = peer.wire_address(recipient.address, self)
+    if not pin.id then error("managed reply requires exact recipients", 0) end
+    pins[#pins + 1] = remuda.json.array({
+      pin.node, pin.kind, pin.session, pin.instance_id or "", pin.id, recipient.role,
+    })
+  end
+  table.sort(pins, function(left, right)
+    return table.concat(left, "\0") < table.concat(right, "\0")
+  end)
+  return remuda.json.encode(remuda.json.array({scope, revision, remuda.json.array(pins)}))
+end
+
+local function live_audience(scope, self, from)
+  local revision, state = head(scope)
+  if not state or state.replica or state.phase or state.aborted then return end
+  local actor = peer.wire_address(from, self)
+  local recipients = project(state, actor, nil, nil, self)
+  return audience(scope, revision, self, recipients), state, revision, actor
+end
+
+local function recorded_reply(from, target, action, key, self, scope, metadata)
+  local mailbox = mail.mailbox_key(from.id)
+  local prior = read(store.operator_request(db, mailbox, key))
+  if not prior or prior.metadata ~= metadata or prior.body ~= action.text then return end
+  local row = read(mail.operator_message(from.id, prior.message_id))
+  if not row or remuda.json.decode(row.delivery).role ~= "sent" then return end
+  local sent = remuda.json.decode(row.envelope)
+  if sent.from.host ~= "local" or sent.from.kind ~= "operator" or sent.from.id ~= from.id
+      or sent.thread_scope ~= scope or sent.thread_view ~= target.thread_id
+      or sent.in_reply_to ~= target.message_id or #(sent.cc or {}) ~= 0 then return end
+  local _, revision = table.unpack(remuda.json.decode(action.audience))
+  local recipients = {}
+  for _, address in ipairs(sent.to) do recipients[#recipients + 1] = {address=address, role="to"} end
+  if audience(scope, revision, self, recipients) == action.audience then return prior.message_id end
+end
+
+local function guarded_reply(from, target, action, key)
+  local self, scope, parent = reply_context(from, target)
+  if not self then return {group="read_only"} end
+  if action.mode == "prepare" then
+    local current = live_audience(scope, self, from)
+    return current and {group="ready", audience=current} or {group="read_only"}
+  end
+  if type(key) ~= "string" or not key:match("^[A-Za-z0-9_-]+$") or #key > 128
+      or key:match("^butler_mcp_") then return {group="read_only"} end
+  local text = group.text_body(action.text)
+  local metadata = remuda.json.encode(remuda.json.array({
+    "f8_group_reply_v1", self, from.id, scope, parent.id, action.audience,
+  }))
+  local function confirm()
+    return recorded_reply(from, target, action, key, self, scope, metadata)
+  end
+  if action.mode == "confirm" then
+    local id = confirm()
+    return id and {group="confirmed", message_id=id} or {group="unconfirmed"}
+  end
+  if action.mode ~= "submit" then return {group="read_only"} end
+  local mailbox = mail.mailbox_key(from.id)
+  local function prior_request()
+    local schema = read(db:query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='operator_requests'"))
+    return #schema > 0 and read(store.operator_request(db, mailbox, key))
+  end
+  if prior_request() then
+    local id = confirm()
+    return id and {group="confirmed", message_id=id} or {group="unconfirmed"}
+  end
+  local current, state, revision, actor = live_audience(scope, self, from)
+  if not current then return {group="read_only"} end
+  local stale = false
+  local function verify(writer_node, recipients)
+    -- Inside BEGIN IMMEDIATE, before staging files or writing message rows.
+    if prior_request() then error("group reply must be reconciled", 0) end
+    local origin, current_scope = reply_context(from, target)
+    if origin ~= self or current_scope ~= scope or writer_node ~= self
+        or action.audience ~= audience(scope, revision, self, recipients)
+        or action.audience ~= live_audience(scope, self, from) then
+      stale = true
+      error("the approved group audience has changed", 0)
+    end
+    read(store.prepare_operator_requests(db))
+  end
+  local ok, sent = pcall(stage, scope, revision, state, actor, parent, nil, text,
+    {id=key, metadata=metadata}, mail.new_message_id(), nil, nil, nil, verify)
+  if ok then return {group="confirmed", message_id=sent.message_id} end
+  if stale then return {group="stale"} end
+  return {group="unconfirmed"}
+end
+
+function M.guarded_reply(from, target, action, key)
+  local ok, result = pcall(guarded_reply, from, target, action, key)
+  if ok then return result end
+  return {group=action.mode == "prepare" and "read_only" or "unconfirmed"}
 end
 
 function M.remove(from, request)

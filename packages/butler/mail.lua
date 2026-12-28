@@ -1229,13 +1229,19 @@ local function queue_logical(from, recipients, text, fields, request)
     thread_view=fields.thread_view, content_type=object.content_type,
     body={object_id=object.id, bytes=object.bytes, content_type=object.content_type}}
   local json = remuda.json.encode(envelope)
-  local prepared, err = prepare_storage()
-  local write = fields.receipt and write_same_or_new or function(path, content) return write_atomic(path, content, true) end
-  if prepared then prepared, err = write(disk.objects .. object.id, text) end
-  if prepared then prepared, err = write(disk.messages .. id .. ".json", json) end
-  if not prepared then return nil, err end
+  local function write_files()
+    local prepared, err = prepare_storage()
+    local write = fields.receipt and write_same_or_new or function(path, content) return write_atomic(path, content, true) end
+    if prepared then prepared, err = write(disk.objects .. object.id, text) end
+    if prepared then prepared, err = write(disk.messages .. id .. ".json", json) end
+    return prepared, err
+  end
+  if not fields.verify_delivery then
+    local prepared, err = write_files()
+    if not prepared then return nil, err end
+  end
   local wrote, why = simple.store.deliver_logical(simple.db, file_component(from.id),
-    id, json, text, delivered_to, request, fields)
+    id, json, text, delivered_to, request, fields, fields.verify_delivery and write_files or nil)
   if not wrote then return nil, why end
   for _, delivery in ipairs(delivered_to) do
     if delivery.read == 0 then trace_inline_storage(id, delivery.recipient, delivery.inline_instance) end
