@@ -40,11 +40,13 @@ function M.is_root(message, id)
     and not message.in_reply_to and #(message.references or {}) == 0
 end
 
+local function valid_request_id(key)
+  return type(key) == "string" and #key <= 128 and key:match("^[A-Za-z0-9_-]+$")
+end
+
 local function request_record(sender, key, fields, text)
   if key == nil then return end
-  if type(key) ~= "string" or #key > 128 or not key:match("^[A-Za-z0-9_-]+$") then
-    error("invalid operator mail request ID", 0)
-  end
+  if not valid_request_id(key) then error("invalid operator mail request ID", 0) end
   local metadata = remuda.json.encode(remuda.json.array(fields))
   local prior, err = config.mail.operator_request(sender.id, key)
   if err then error("cannot read group mail request: " .. tostring(err), 0) end
@@ -232,7 +234,7 @@ local function reply_many(sender, request)
   return stage_reply(sender, original, recipients, text, record)
 end
 
-local function compose(sender, request)
+local function composition(sender, request)
   local text, subject, forward_of
   if request.kind == "forward" then
     local original, body = held_message(sender, request.message_id)
@@ -244,7 +246,70 @@ local function compose(sender, request)
     text = text_body(request.text)
     subject = subject_text(request.subject or "Message from " .. sender.alias)
   end
-  local pins = pinned_recipients(request.recipients)
+  return text, subject, forward_of, pinned_recipients(request.recipients)
+end
+
+local function matching_forward_recipients(sent, specs, origin)
+  -- Compare the actual envelope against the ordered, role-deduplicated intent
+  -- without looking up current sessions. They can exit after a valid commit.
+  local addresses, ordered = {}, {}
+  local function key(node, session, instance)
+    return (node or origin) .. "\0" .. session .. "\0" .. instance
+  end
+  for _, spec in ipairs(specs) do
+    local id = key(spec.node, spec.session, spec.instance_id)
+    if not addresses[id] then ordered[#ordered + 1] = id end
+    if addresses[id] ~= "to" then addresses[id] = spec.role end
+  end
+  local expected = {to={}, cc={}}
+  for _, id in ipairs(ordered) do
+    local role = addresses[id]
+    expected[role][#expected[role] + 1] = id
+  end
+  for _, role in ipairs({"to", "cc"}) do
+    local actual = sent[role] or {}
+    if #actual ~= #expected[role] then return false end
+    for at, recipient in ipairs(actual) do
+      local node = recipient.host:match("^cluster:(.+)$")
+      if (not node and recipient.host ~= "local")
+          or key(node, recipient.session, recipient.instance_id) ~= expected[role][at] then
+        return false
+      end
+    end
+  end
+  return true
+end
+
+local function confirmed_forward(sender, request, origin)
+  if request.kind ~= "forward" or not valid_request_id(request.request_id)
+      or request.request_id:match("^butler_mcp_") then return end
+  local simple = config.simple
+  local mailbox = config.mail.mailbox_key(sender.id)
+  -- The writer's lookup lazily creates this table. A missing ledger is
+  -- inconclusive and a confirmation must never create it.
+  local prior = simple.store.operator_request(simple.db, mailbox, request.request_id)
+  if not prior then return end
+  local text, subject, original, pins = composition(sender, request)
+  local metadata = remuda.json.encode(remuda.json.array({3, "forward", subject, original, pins}))
+  if prior.metadata ~= metadata or prior.body ~= text then return end
+  local row = config.mail.operator_message(sender.id, prior.message_id)
+  if not row or remuda.json.decode(row.delivery).role ~= "sent" then return end
+  local sent = remuda.json.decode(row.envelope)
+  if sent.id == prior.message_id and sent.from.id == sender.id and sent.from.host == "local"
+      and sent.from.kind == "operator" and sent.forward_of == original and sent.subject == subject
+      and not (sent.in_reply_to or sent.thread_scope or sent.thread_view or sent.receipt_of)
+      and #(sent.references or {}) == 0 and matching_forward_recipients(sent, request.recipients, origin) then
+    return sent.id
+  end
+end
+
+function M.confirm_forward(sender, request, origin)
+  local ok, id = pcall(confirmed_forward, sender, request, origin)
+  return ok and id or nil
+end
+
+local function compose(sender, request)
+  local text, subject, forward_of, pins = composition(sender, request)
   local record, existing = request_record(sender, request.request_id, {3, request.kind, subject, forward_of or "", pins}, text)
   if existing then return {message_id=existing} end
   local recipients, seen = {}, {}
@@ -252,6 +317,37 @@ local function compose(sender, request)
     add(remuda._butler_group_peer.target(spec), spec.role, sender, recipients, seen)
   end
   return stage(sender, recipients, text, {subject=subject, forward_of=forward_of}, record, request.kind)
+end
+
+local function forward_result(id)
+  local pending
+  local ok, states = pcall(remuda._butler_group_peer.delivery_states, id)
+  if ok then
+    for _, recipients in pairs(states) do
+      if not next(recipients) then pending = "queued"; break end
+    end
+  end
+  return {forward="committed", message_id=id, delivery=pending}
+end
+
+function M.scoped_forward(sender, target, action, key)
+  if action.mode == "prepare" then
+    if pcall(held_message, sender, target.message_id) then
+      return {forward="ready", operator_id=sender.id}
+    end
+    return {forward="read_only"}
+  end
+  if action.intent.operator_id ~= sender.id or not valid_request_id(key) or key:match("^butler_mcp_") then
+    return {forward="read_only"}
+  end
+  local request = {kind="forward", message_id=target.message_id, recipients=action.intent.recipients,
+    text=action.intent.text, request_id=key}
+  if action.mode == "confirm" then
+    local id = M.confirm_forward(sender, request, target.source)
+    return id and forward_result(id) or {forward="unconfirmed"}
+  end
+  if action.mode ~= "submit" then return {forward="read_only"} end
+  return forward_result(compose(sender, request).message_id)
 end
 
 function M.run(sender, request)
