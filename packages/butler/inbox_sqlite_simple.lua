@@ -306,8 +306,9 @@ local function record_operator_request(db, sender, id, request)
     VALUES (?, ?, ?, ?)]], {sender, request.id, request.metadata, id})
 end
 
-function M.deliver_logical(db, sender, id, envelope, body, deliveries, request, group)
+function M.deliver_logical(db, sender, id, envelope, body, deliveries, request, group, write_files)
   return transaction(db, function()
+    if group.verify_delivery then group.verify_delivery() end
     checked(db, 'exec', 'INSERT INTO simple_messages (message_id, envelope, body) VALUES (?, ?, ?)',
       {id, envelope, body})
     for _, delivery in ipairs(deliveries) do
@@ -331,6 +332,10 @@ function M.deliver_logical(db, sender, id, envelope, body, deliveries, request, 
         VALUES (?, ?, ?)]], {receipt.source, id, receipt.metadata})
     end
     if group.thread_head then save_managed_thread(db, group.thread_head) end
+    if write_files then
+      local ok, err = write_files()
+      if not ok then error(err, 0) end
+    end
   end)
 end
 

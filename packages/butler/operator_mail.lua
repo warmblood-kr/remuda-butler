@@ -581,6 +581,14 @@ local function guarded_direct_reply(request, origin, mailbox, from)
 end
 
 local function paired_inbox(request, mailbox_id, origin)
+  if type(request) == "table" and request.kind == "guarded_group_reply" then
+    local admitted, from = pcall(paired_owner, mailbox_id)
+    local managed = remuda._butler_managed_threads
+    if not admitted or not origin or origin ~= request.target.source or not managed then
+      return {group="read_only"}
+    end
+    return managed.guarded_reply(from, request.target, request.action, request.request_id)
+  end
   if type(request) == "table" and request.kind == "direct_reply" then
     local admitted, from = pcall(paired_owner, mailbox_id)
     if not admitted then return {direct="read_only"} end
