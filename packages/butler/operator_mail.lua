@@ -119,23 +119,27 @@ local function checked_subject(subject)
   return subject
 end
 
-local function existing_request(from, request, text, subject, parent)
-  if request.request_id == nil then return nil end
+local function request_record(request, subject, parent)
   local id = request.request_id
   if type(id) ~= "string" or #id > 128 or not id:match("^[A-Za-z0-9_-]+$") then
     error("invalid operator mail request ID", 0)
   end
   selection(request)
-  -- The receiver executes the lookup and subsequent write on its single Lua
-  -- image lane. The original result remains valid after the target exits.
   local fields = {1, request.kind, request.session, request.instance_id, subject or "", parent or ""}
   if request.node then fields[1], fields[7] = 2, request.node end
-  local metadata = remuda.json.encode(remuda.json.array(fields))
-  local row, err = config.mail.operator_request(from.id, id)
+  return {id = id, metadata = remuda.json.encode(remuda.json.array(fields))}
+end
+
+local function existing_request(from, request, text, subject, parent)
+  if request.request_id == nil then return nil end
+  -- The receiver executes the lookup and subsequent write on its single Lua
+  -- image lane. The original result remains valid after the target exits.
+  local record = request_record(request, subject, parent)
+  local row, err = config.mail.operator_request(from.id, record.id)
   if err then error("cannot read operator mail request: " .. tostring(err), 0) end
-  if not row then return {id = id, metadata = metadata} end
+  if not row then return record end
   if row.body == nil then error("the committed operator mail request has no sent copy", 0) end
-  if row.metadata ~= metadata or row.body ~= text then
+  if row.metadata ~= record.metadata or row.body ~= text then
     error("operator mail request ID already has different content", 0)
   end
   return nil, row.message_id
@@ -215,7 +219,7 @@ local function open(owner_id, id, receipts)
   return message
 end
 
-local function reply(from, to, id, parent, text, request)
+local function reply(from, to, id, parent, text, request, pinned_parent)
   if parent.from.id == from.id or parent.receipt_of then
     error("reply needs an incoming message from a session", 0)
   end
@@ -224,7 +228,7 @@ local function reply(from, to, id, parent, text, request)
     message.input_target = to
     return config.deliver(message)
   end
-  local message, err, recipient = config.mail.reply(from, id, text, false, deliver)
+  local message, err, recipient = config.mail.reply(from, id, text, false, deliver, nil, nil, pinned_parent)
   if not message then error(err, 0) end
   config.take_notice(message, recipient.alias)
   return message.id
@@ -421,7 +425,7 @@ local function reply_events(from, request)
   return {events = events, after_seq = seq, resolved = resolved}
 end
 
-local function dispatch(request, from)
+local function dispatch(request, from, pinned_parent)
   if type(request) ~= "table" then error("expected an operator mail request", 0) end
   if request.kind == "list" then
     return page(from, selected_target(request), request)
@@ -447,7 +451,7 @@ local function dispatch(request, from)
     return {message_id = send(from, selected_member(request), text, subject, pending).id}
   elseif request.kind == "reply" then
     local text, id = body(request.text), message_id(request.message_id)
-    local parent = remuda.json.decode(find(from.id, id).envelope)
+    local parent = pinned_parent or remuda.json.decode(find(from.id, id).envelope)
     if parent.mail_version == 3 then return remuda._butler_group_mail.reply_to(from, request, parent) end
     local remote = request.node and remuda._butler_peer_outbox.target(request)
     local pending, existing = existing_request(from, request, text, nil, id)
@@ -463,7 +467,7 @@ local function dispatch(request, from)
     if parent.from.host ~= "local" or parent.from.id ~= agent.id then
       error("the selected session did not send this message", 0)
     end
-    return {message_id = reply(from, agent, id, parent, text, pending)}
+    return {message_id = reply(from, agent, id, parent, text, pending, pinned_parent)}
   end
   return remuda._butler_group_mail.run(from, request)
 end
@@ -482,7 +486,106 @@ local function paired_owner(mailbox_id)
   return from
 end
 
-local function paired_inbox(request, mailbox_id)
+local function same_local_address(actual, expected)
+  return actual and actual.host == "local" and actual.kind == expected.kind
+    and actual.id == expected.id and actual.session == expected.session
+    and actual.instance_id == expected.instance_id
+end
+
+local function direct_envelope(from, id)
+  local row = find(from.id, id)
+  local item = remuda.json.decode(row.envelope)
+  if item.id == id and item.to and #item.to == 1 and #(item.cc or {}) == 0
+      and not (item.mail_version or item.receipt_of or item.matrix or item.peer_thread or item.reply_to
+        or item.thread_scope or item.thread_view or item.forward_of
+        or remuda.json.decode(row.delivery).resent) then
+    return item
+  end
+end
+
+local function direct_parent(from, request)
+  local parent_id = message_id(request.message_id)
+  local member = selected_member(request)
+  if request.recipient_id and request.recipient_id ~= member.id then return end
+  local parent = direct_envelope(from, parent_id)
+  if not (parent and same_local_address(parent.from, member)
+      and same_local_address(parent.to[1], from)) then return end
+  local root_id = (parent.references or {})[1] or parent.id
+  if request.thread_id and request.thread_id ~= root_id then return end
+  local root = root_id == parent.id and parent or direct_envelope(from, root_id)
+  if not root or root.in_reply_to or #(root.references or {}) ~= 0
+      or not ((same_local_address(root.from, from) and same_local_address(root.to[1], member))
+        or (same_local_address(root.from, member) and same_local_address(root.to[1], from))) then return end
+
+  -- An adopted direct root keeps its old envelope. Check stored authority and
+  -- legacy group evidence across the source mailbox, not the visible page.
+  local simple = config.simple
+  local mailbox = config.mail.mailbox_key(from.id)
+  if simple.store.operator_thread_has_group(simple.db, mailbox, root_id) == false then
+    return member, parent, root_id
+  end
+end
+
+local function confirmed_direct_reply(request, origin, mailbox_id)
+  if type(origin) ~= "string" or origin == "" or request.source ~= origin then return end
+  local from = paired_owner(mailbox_id)
+  if request.operator_id ~= from.id or request.node ~= nil then return end
+  local parent_id, text = message_id(request.message_id), body(request.text)
+  if type(request.request_id) ~= "string" or request.request_id:match("^butler_mcp_") then return end
+  local record = request_record({kind="reply", request_id=request.request_id,
+    session=request.session, instance_id=request.instance_id}, nil, parent_id)
+
+  -- Query the existing ledger directly. The writer's helper lazily creates it.
+  local simple = config.simple
+  local mailbox = config.mail.mailbox_key(from.id)
+  local row = simple.store.operator_request(simple.db, mailbox, record.id)
+  if not row or row.metadata ~= record.metadata or row.body ~= text then return end
+  local member, parent, root_id = direct_parent(from, request)
+  if not member then return end
+  local sent = direct_envelope(from, row.message_id)
+  if sent and same_local_address(sent.from, from) and same_local_address(sent.to[1], member)
+      and sent.in_reply_to == parent.id and (sent.references or {})[1] == root_id then
+    return row.message_id
+  end
+end
+
+-- Read-only evidence for an already authorized Native reply. Node admission
+-- supplies the receiver origin and mailbox.
+function M.confirm_direct_reply(request, origin, mailbox_id)
+  local ok, message = pcall(confirmed_direct_reply, request, origin, mailbox_id)
+  return ok and message or nil
+end
+
+local function guarded_direct_reply(request, origin, mailbox, from)
+  local target, action = request.target, request.action
+  if not origin or target.source ~= origin or target.operator_id ~= from.id then
+    return {direct="read_only"}
+  end
+  if action.mode == "confirm" then
+    target.text, target.request_id = action.text, request.request_id
+    local id = M.confirm_direct_reply(target, origin, mailbox)
+    return id and {direct="confirmed", message_id=id} or {direct="unconfirmed"}
+  end
+  local ok, member, parent = pcall(direct_parent, from, target)
+  if not ok or not member then return {direct="read_only"} end
+  if action.mode == "prepare" then return {direct="ready"} end
+  if action.mode ~= "submit" or type(request.request_id) ~= "string"
+      or request.request_id:match("^butler_mcp_") then
+    return {direct="read_only"}
+  end
+  -- Admission and dispatch run on the same Lua image lane. No routing or yield
+  -- separates the stored membership check from the existing Reply dispatch.
+  local sent = dispatch({kind="reply", session=target.session, instance_id=target.instance_id,
+    message_id=target.message_id, text=action.text, request_id=request.request_id}, from, parent)
+  return {direct="confirmed", message_id=sent.message_id}
+end
+
+local function paired_inbox(request, mailbox_id, origin)
+  if type(request) == "table" and request.kind == "direct_reply" then
+    local admitted, from = pcall(paired_owner, mailbox_id)
+    if not admitted then return {direct="read_only"} end
+    return guarded_direct_reply(request, origin, mailbox_id, from)
+  end
   local from = paired_owner(mailbox_id)
   if type(request) == "table" and type(request.request_id) == "string"
       and request.request_id:match("^butler_mcp_") then
