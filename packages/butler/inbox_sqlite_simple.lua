@@ -553,7 +553,8 @@ end
 -- share its display thread. Use their committed mailbox sequence for replay.
 function M.tunnel_event_page(db, owner, thread, cursor, limit, backward)
   local predicate = backward and "seq < ?3" or "seq > ?3"
-  return db:query([[SELECT seq, message_id, envelope, body, is_read FROM readable_inbox
+  return db:query([[SELECT seq, message_id, envelope, body, is_read,
+    unixepoch(json_extract(envelope, '$.created_at')) AS created_epoch FROM readable_inbox
     WHERE recipient = ?1 AND ]] .. predicate .. [[ AND (]] .. THREAD_VIEW .. [[ = ?2
       OR json_extract(envelope, '$.receipt_of') IN (
         SELECT message_id FROM readable_inbox WHERE recipient = ?1 AND ]] .. THREAD_VIEW .. [[ = ?2))

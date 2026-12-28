@@ -16,7 +16,7 @@ local function mail(id, from, to, parent)
 end
 mail("task", owner, butler)
 mail("report", butler, owner, "task")
-mail("receipt", butler, owner, "task").receipt_of = "task"
+mail("receipt", butler, owner).receipt_of = "task"
 mail("worker-report", other, owner, "task")
 mail("group", butler, owner, "task").mail_version = 3
 rows.group.envelope.cc = {}
@@ -39,6 +39,12 @@ remuda = {
         return page
       end,
       operator_read_thread=function() error("tunnel reads must leave unread state alone") end,
+      tunnel_event_page=function(id, thread, cursor, _, backward)
+        assert(id == owner.id and thread == "task" and cursor == 0 and not backward)
+        local page = {}
+        for i=1, #rows - 1 do page[#page + 1] = rows[i] end
+        return page
+      end,
     },
   },
 }
@@ -58,5 +64,12 @@ assert(#result.messages == 3)
 assert(result.messages[1].message_id == "task" and result.messages[1].kind == "instruction")
 assert(result.messages[2].message_id == "report" and result.messages[2].kind == "report")
 assert(result.messages[3].message_id == "follow-up" and result.messages[3].kind == "instruction")
+local stream = tunnel({kind="history", thread_id="task", after_seq=0}, owner.id)
+assert(#stream.events == 4)
+local delivered, reply, read, follow_up = unpack(stream.events)
+assert(delivered.kind == "delivered" and delivered.message_id == "task" and delivered.seq == 1)
+assert(reply.kind == "reply" and reply.message_id == "report" and reply.in_reply_to == "task")
+assert(read.kind == "read" and read.message_id == "receipt" and read.receipt_of == "task")
+assert(follow_up.kind == "delivered" and follow_up.message_id == "follow-up")
 local ok, err = pcall(remuda._butler_paired_inbox, {kind="send", request_id="butler_mcp_impersonation"}, owner.id)
 assert(not ok and err:find("reserved Butler tunnel request ID", 1, true))

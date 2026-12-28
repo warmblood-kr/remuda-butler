@@ -373,7 +373,9 @@ local function history(from, request, quiet)
   local count = math.min(#rows, PAGE_SIZE)
   local projected = project_rows(rows, count)
   if quiet then
-    for i = 1, count do projected[i].seq = rows[i].seq end
+    for i = 1, count do
+      projected[i].seq, projected[i].created_epoch = rows[i].seq, rows[i].created_epoch
+    end
   end
   local topics = not thread and topic_map(from.id, projected) or nil
   local mark_read = thread and not target and not before and not quiet
@@ -664,7 +666,8 @@ local function tunnel_history(from, request)
         in_reply_to=item.in_reply_to, author=item.from.session,
         created_at=item.created_at, text=item.text, kind=published and "report" or "instruction"}
     end
-    local event = {seq=item.seq, message_id=item.message_id, created_at=item.created_at}
+    local event = {seq=item.seq, message_id=item.message_id, created_at=item.created_at,
+      created_epoch=item.created_epoch}
     if published then
       event.kind, event.in_reply_to, event.text = "reply", item.in_reply_to, item.text
     elseif submitted then
@@ -678,7 +681,7 @@ local function tunnel_history(from, request)
     if event.kind then events[#events + 1] = event end
   end
   local newest = thread_page_result.newest_seq
-  if request.after_seq == nil then
+  if request.after_seq == nil and request.before_seq == nil then
     local latest, err = config.mail.tunnel_event_page(from.id, root.id, math.maxinteger, 1, true)
     if not latest then error("cannot read the Butler event position: " .. tostring(err), 0) end
     newest = latest[1] and latest[1].seq or newest
