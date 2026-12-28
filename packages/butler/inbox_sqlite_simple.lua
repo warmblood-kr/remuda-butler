@@ -549,6 +549,18 @@ function M.operator_page(db, operator, peer, cursor, limit, thread, backward)
   return db:query(sql .. (backward and ' ORDER BY seq DESC LIMIT ?' or ' ORDER BY seq LIMIT ?'), params)
 end
 
+-- Read receipts refer to the original message by receipt_of and need not
+-- share its display thread. Use their committed mailbox sequence for replay.
+function M.tunnel_event_page(db, owner, thread, cursor, limit, backward)
+  local predicate = backward and "seq < ?3" or "seq > ?3"
+  return db:query([[SELECT seq, message_id, envelope, body, is_read FROM readable_inbox
+    WHERE recipient = ?1 AND ]] .. predicate .. [[ AND (]] .. THREAD_VIEW .. [[ = ?2
+      OR json_extract(envelope, '$.receipt_of') IN (
+        SELECT message_id FROM readable_inbox WHERE recipient = ?1 AND ]] .. THREAD_VIEW .. [[ = ?2))
+    ORDER BY seq ]] .. (backward and "DESC" or "ASC") .. " LIMIT ?4",
+    {owner, thread, cursor, limit})
+end
+
 -- Group deliveries record their mailbox role. Older rows omit it, so the
 -- local sender's copy counts only when the envelope also addresses that mailbox.
 function M.received_page(db, recipient, identity, before, limit)
