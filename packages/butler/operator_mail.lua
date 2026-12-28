@@ -353,7 +353,7 @@ local function history_page(rows, projected, count, backward, topics)
   }
 end
 
-local function history(from, request)
+local function history(from, request, quiet)
   local after, before = cursor(request.after_seq), cursor(request.before_seq)
   if after and before then error("choose either an older or a newer message cursor", 0) end
   local target
@@ -365,8 +365,11 @@ local function history(from, request)
   local rows = fetch_rows(from, target, before or after, thread, backward)
   local count = math.min(#rows, PAGE_SIZE)
   local projected = project_rows(rows, count)
+  if quiet then
+    for i = 1, count do projected[i].seq = rows[i].seq end
+  end
   local topics = not thread and topic_map(from.id, projected) or nil
-  local mark_read = thread and not target and not before
+  local mark_read = thread and not target and not before and not quiet
   if thread and not target and not after and not before and count > 0 then
     local summaries, err = config.mail.operator_topics(from.id, {thread})
     if not summaries then error("cannot read the conversation topic: " .. tostring(err), 0) end
@@ -637,7 +640,10 @@ end
 
 local function tunnel_history(from, request)
   local root = tunnel_root(from, request.thread_id)
-  local thread_page_result = history(from, {thread_id=root.id, before_seq=request.before_seq or math.maxinteger})
+  local before = request.before_seq
+  if before == nil and request.after_seq == nil then before = math.maxinteger end
+  local thread_page_result = history(from,
+    {thread_id=root.id, before_seq=before, after_seq=request.after_seq}, true)
   local messages = remuda.json.array({})
   for _, item in ipairs(thread_page_result.messages) do
     local direct = not (item.recipients or item.receipt_of or item.forward_of)
@@ -647,12 +653,14 @@ local function tunnel_history(from, request)
     local submitted = direct and item.from.id == from.id and item.to.id == root.to[1].id
       and (item.message_id == root.id or tunnel_receipt(from, item.message_id))
     if published or submitted then
-      messages[#messages + 1] = {message_id=item.message_id, author=item.from.session,
+      messages[#messages + 1] = {seq=item.seq, message_id=item.message_id,
+        in_reply_to=item.in_reply_to, author=item.from.session,
         created_at=item.created_at, text=item.text, kind=published and "report" or "instruction"}
     end
   end
   return {status="accepted", thread_id=root.id, accepted_at=root.created_at,
-    messages=messages, previous_before_seq=thread_page_result.previous_before_seq}
+    messages=messages, previous_before_seq=thread_page_result.previous_before_seq,
+    newest_seq=thread_page_result.newest_seq, next_after_seq=thread_page_result.next_after_seq}
 end
 
 local function tunnel_inbox(request, mailbox_id)
