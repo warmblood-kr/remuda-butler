@@ -24,7 +24,8 @@ end
 
 if phase == "launch" then
   remuda._butler_agent_builders.codex = function()
-    return {"/bin/sh", "-c", "sleep 150"}
+    -- Drain inline PTY input across reload without replying or acknowledging mail.
+    return {"/bin/sh", "-c", [[stty raw -echo && exec perl -e 'alarm 150; 1 while sysread(STDIN, $buf, 4096)']]}
   end
   remuda.butler.project_home(os.getenv("XDG_DATA_HOME") .. "/projects")
   remuda._butler_topic_delegate("alice", "Alice's private native Task", nil, "codex", "butler")
