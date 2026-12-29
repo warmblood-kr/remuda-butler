@@ -29,7 +29,7 @@ function M.cli(args,principal)
     if report.values.ID then
       local matches={};for _,r in ipairs(rows)do if r.id==report.values.ID then matches[1]=r end end;rows=matches
     end
-    return remuda.json.encode(rows)
+    return remuda.json.encode(remuda.json.array(rows))
   end
   local disposition=report.verb=='cancel'and'cancel'or report.values.OUTCOME
   if disposition~='cancel'and disposition~='not_sent'and disposition~='delivered'then
