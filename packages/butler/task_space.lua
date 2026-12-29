@@ -262,6 +262,51 @@ local function open_role(fn)
   end
 end
 
+function M.result_events_enabled()
+  return os.getenv("REMUDA_BUTLER_TEST_RESULT_EVENTS") == "1"
+end
+
+local function publication_node()
+  for _,node in ipairs(check(remuda.cluster.nodes(),"Local publication node is unavailable")) do
+    if node.self then return node.fingerprint end
+  end
+  error("Local publication node is unavailable",0)
+end
+
+local function review_result(id, event)
+  local path = existing(id)
+  local _, _, reviewed, archive, at = history.load(path)
+  check(archive == event and type(at)=="number", "Select the current completed review")
+  local copies = history.copies(path,reviewed,archive)
+  local result = check(remuda.butler.task_journal.pinned_result(id,archive,reviewed,copies),
+    "No reviewed result is stored for this completion")
+  local row = check(remuda.vfs.stat(result.copy))
+  check(row["local"] and #row.conflicts==0 and row.sha256==result.sha256 and row.size<=65536,
+    "Review copy is unavailable or larger than 64 KiB")
+  result.text = check(remuda.vfs.read(result.copy),"Review copy is unavailable")
+  check(#result.text<=65536 and utf8.len(result.text),"Review copy must be UTF-8 text of up to 64 KiB")
+  result.timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ",at)
+  return result
+end
+
+function M.shared_result(mailbox, thread, original, event_id)
+  local journal = remuda.butler.task_journal
+  local grant = journal.result_grant(publication_node(),mailbox,thread)
+  if not grant then
+    check(not event_id,"Task result is unavailable to this publication")
+    return remuda.json.object({})
+  end
+  local id = "evt_" .. grant.event
+  check(not event_id or event_id==id,"Task result is unavailable to this publication")
+  check(roles.task_for_assignment(thread,original)==grant.task,"Task result is unavailable to this publication")
+  local ok,result = pcall(review_result,grant.task,grant.event)
+  check(ok,"Task result is unavailable to this publication")
+  result.task_id,result.event_id = grant.task,id
+  if not event_id then result.text = nil end
+  result.copy = nil
+  return result
+end
+
 local function retire(v)
   local path = existing(v.ID)
   local head, _, reviewed, archive = history.load(path)
@@ -358,6 +403,19 @@ local actions = {
       remuda.butler.task_journal.pin(v,event)
     end)
   end),
+  ["share-result"] = function(v)
+    check(M.result_events_enabled(),"Task result test publication is disabled")
+    local mailbox,original = remuda._butler_operator_inbox.task_result_thread(v.THREAD)
+    check(roles.task_for_assignment(v.THREAD,original)==v.ID,"Link this task to the original tunnel assignment first")
+    review_result(v.ID,v.EVENT)
+    remuda.butler.task_journal.share_result(publication_node(),mailbox,v.THREAD,v.ID,v.EVENT)
+    return "evt_" .. v.EVENT
+  end,
+  ["unshare-result"] = function(v)
+    local mailbox = remuda._butler_operator_inbox.task_result_thread()
+    local removed = remuda.butler.task_journal.unshare_result(publication_node(),mailbox,v.THREAD,v.ID,v.EVENT)
+    return removed and "Result grant removed" or "No active result grant"
+  end,
   complete = function(v) return history.transition(existing(v.ID), "completed", write) end,
   reopen = function(v) return history.transition(existing(v.ID), "open", write) end,
 }
@@ -427,6 +485,8 @@ M.spec = {name = "remuda butler task", verbs = {
   save = spec("Save a new artifact version from stdin using -", "ID", "NAME", "INPUT"),
   export = spec("Share only the chosen text as a new Drive artifact","ID","DECISION"),
   finish = spec("Complete with this reviewed file", "ID","DECISION","FILE","VERSION","SHA"),
+  ["share-result"] = spec("Grant an exact reviewed result to a local test publication", "ID","THREAD","EVENT"),
+  ["unshare-result"] = spec("Revoke an exact local result grant", "ID","THREAD","EVENT"),
   complete = spec("Record completion and the artifact inventory", "ID"),
   reopen = spec("Reopen without replaying messages", "ID"),
 }}

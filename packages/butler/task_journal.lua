@@ -38,6 +38,8 @@ local function db()
   assert(store:exec([[CREATE TABLE IF NOT EXISTS task_results (
     task TEXT,event TEXT,decision TEXT,path TEXT,version TEXT,digest TEXT,
     PRIMARY KEY(task,event))]],{}))
+  assert(store:exec([[CREATE TABLE IF NOT EXISTS task_result_grants (
+    node TEXT, mailbox TEXT, thread TEXT, task TEXT, event TEXT, PRIMARY KEY(node,mailbox,thread))]],{}))
   assert(store:exec([[CREATE TABLE IF NOT EXISTS task_excerpts(
     task TEXT, entry TEXT, message TEXT, role TEXT, body TEXT,
     PRIMARY KEY(task,entry), UNIQUE(task,message))]],{}))
@@ -185,15 +187,44 @@ function M.pin(v,event)
   error("File changed. Review the artifact again")
 end
 
-function M.result(id,archive,files,copies)
+function M.pinned_result(id,archive,files,copies)
   if not archive or not copies then return end
   local link=assert(db():query("SELECT * FROM task_results WHERE task=? AND event=?",{id,archive}))[1]
   if not link then return end
   for i,file in ipairs(files) do
     if file.path==link.path and file.sha256==link.digest and tostring(file.version)==link.version then
-      return {decision=link.decision,copy=copies[i],version=link.version}
+      return {decision=link.decision,copy=copies[i],version=link.version,sha256=link.digest}
     end
   end
+end
+
+function M.result(id,archive,files,copies)
+  local result = M.pinned_result(id,archive,files,copies)
+  if result then
+    result.sha256 = nil
+    return result
+  end
+end
+
+function M.result_grant(node, mailbox, thread)
+  return assert(db():query([[SELECT task,event FROM task_result_grants WHERE node=? AND mailbox=? AND thread=?]],
+    {node,mailbox,thread}))[1]
+end
+
+function M.share_result(node, mailbox, thread, task, event)
+  assert(db():exec([[INSERT OR IGNORE INTO task_result_grants VALUES(?,?,?,?,?)]],
+    {node,mailbox,thread,task,event}))
+  local grant = M.result_grant(node,mailbox,thread)
+  assert(grant and grant.task==task and grant.event==event, "Unshare the existing result first")
+end
+
+function M.unshare_result(node, mailbox, thread, task, event)
+  local grant = M.result_grant(node,mailbox,thread)
+  if not grant then return false end
+  assert(grant.task==task and grant.event==event,"A different result grant is active")
+  assert(db():exec([[DELETE FROM task_result_grants WHERE node=? AND mailbox=? AND thread=? AND task=? AND event=?]],
+    {node,mailbox,thread,task,event}))
+  return true
 end
 
 function M.choose_mail(v)
