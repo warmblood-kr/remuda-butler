@@ -774,12 +774,13 @@ local function reply_context(parent)
   return references, subject
 end
 
-local function reply(caller, parent_id, text, as_operator, deliver, deliver_peer, deliver_group)
+local function reply(caller, parent_id, text, as_operator, deliver, deliver_peer, deliver_group, pinned_parent)
   caller = address(caller)
   local allowed, why = may_resend(caller, parent_id, as_operator)
   if not allowed then return nil, why end
-  local parent = find_message(parent_id)
-  if not parent then return nil, "message " .. parent_id .. " cannot be read" end
+  -- Guarded workspace replies have already verified the authoritative parent.
+  local parent = pinned_parent or find_message(parent_id)
+  if not parent or parent.id ~= parent_id then return nil, "message " .. parent_id .. " cannot be read" end
   if parent.mail_version == 3 and deliver_group then
     return deliver_group(caller, parent, text), nil, parent.from
   end
@@ -1115,6 +1116,11 @@ local function operator_reply_events(name, after, limit)
   return simple.store.operator_reply_events(simple.db, file_component(name), name, after, limit)
 end
 
+local function tunnel_event_page(name, thread, position, limit, backward)
+  local simple = assert(config.simple, "SQLite inbox is unavailable")
+  return simple.store.tunnel_event_page(simple.db, file_component(name), thread, position, limit, backward)
+end
+
 local function operator_resolved_replies(name, watched)
   local simple = assert(config.simple)
   return simple.store.operator_resolved_replies(simple.db, file_component(name),
@@ -1228,13 +1234,19 @@ local function queue_logical(from, recipients, text, fields, request)
     thread_view=fields.thread_view, content_type=object.content_type,
     body={object_id=object.id, bytes=object.bytes, content_type=object.content_type}}
   local json = remuda.json.encode(envelope)
-  local prepared, err = prepare_storage()
-  local write = fields.receipt and write_same_or_new or function(path, content) return write_atomic(path, content, true) end
-  if prepared then prepared, err = write(disk.objects .. object.id, text) end
-  if prepared then prepared, err = write(disk.messages .. id .. ".json", json) end
-  if not prepared then return nil, err end
+  local function write_files()
+    local prepared, err = prepare_storage()
+    local write = fields.receipt and write_same_or_new or function(path, content) return write_atomic(path, content, true) end
+    if prepared then prepared, err = write(disk.objects .. object.id, text) end
+    if prepared then prepared, err = write(disk.messages .. id .. ".json", json) end
+    return prepared, err
+  end
+  if not fields.verify_delivery then
+    local prepared, err = write_files()
+    if not prepared then return nil, err end
+  end
   local wrote, why = simple.store.deliver_logical(simple.db, file_component(from.id),
-    id, json, text, delivered_to, request, fields)
+    id, json, text, delivered_to, request, fields, fields.verify_delivery and write_files or nil)
   if not wrote then return nil, why end
   for _, delivery in ipairs(delivered_to) do
     if delivery.read == 0 then trace_inline_storage(id, delivery.recipient, delivery.inline_instance) end
@@ -1477,6 +1489,7 @@ remuda._butler_mail = { mailbox = mailbox, queue = queue, accept_delivery = acce
   queue_task = queue_task, reply_context = reply_context, read_replied_message = read_replied_message,
   mailbox_key = file_component, operator_page = operator_page, operator_topics = operator_topics, operator_message = operator_message,
   operator_reply_events = operator_reply_events,
+  tunnel_event_page = tunnel_event_page,
   operator_resolved_replies = operator_resolved_replies,
   operator_read = operator_read, operator_read_thread = operator_read_thread,
   inline_candidates = inline_candidates, reserve_inline = reserve_inline,

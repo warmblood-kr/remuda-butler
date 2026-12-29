@@ -306,8 +306,9 @@ local function record_operator_request(db, sender, id, request)
     VALUES (?, ?, ?, ?)]], {sender, request.id, request.metadata, id})
 end
 
-function M.deliver_logical(db, sender, id, envelope, body, deliveries, request, group)
+function M.deliver_logical(db, sender, id, envelope, body, deliveries, request, group, write_files)
   return transaction(db, function()
+    if group.verify_delivery then group.verify_delivery() end
     checked(db, 'exec', 'INSERT INTO simple_messages (message_id, envelope, body) VALUES (?, ?, ?)',
       {id, envelope, body})
     for _, delivery in ipairs(deliveries) do
@@ -331,6 +332,10 @@ function M.deliver_logical(db, sender, id, envelope, body, deliveries, request, 
         VALUES (?, ?, ?)]], {receipt.source, id, receipt.metadata})
     end
     if group.thread_head then save_managed_thread(db, group.thread_head) end
+    if write_files then
+      local ok, err = write_files()
+      if not ok then error(err, 0) end
+    end
   end)
 end
 
@@ -498,6 +503,18 @@ end
 
 local THREAD_VIEW = thread_view_sql('envelope', 'message_id')
 
+function M.operator_thread_has_group(db, operator, root)
+  -- Include old local scopes if this same store changed cluster identity.
+  local rows, err = db:query([[SELECT 1 FROM managed_threads
+    WHERE substr(scope, -length(?2) - 1) = '/' || ?2
+    UNION ALL
+    SELECT 1 FROM readable_inbox WHERE recipient = ?1 AND ]] .. THREAD_VIEW .. [[ = ?2
+      AND json_extract(envelope, '$.mail_version') = 3
+    LIMIT 1]], {operator, root})
+  if not rows then return nil, err end
+  return rows[1] ~= nil
+end
+
 function M.operator_page(db, operator, peer, cursor, limit, thread, backward)
   local sql = [[SELECT seq, message_id, envelope, body, is_read FROM readable_inbox
     WHERE recipient = ?]]
@@ -530,6 +547,20 @@ function M.operator_page(db, operator, peer, cursor, limit, thread, backward)
   end
   params[#params + 1] = limit
   return db:query(sql .. (backward and ' ORDER BY seq DESC LIMIT ?' or ' ORDER BY seq LIMIT ?'), params)
+end
+
+-- Read receipts refer to the original message by receipt_of and need not
+-- share its display thread. Use their committed mailbox sequence for replay.
+function M.tunnel_event_page(db, owner, thread, cursor, limit, backward)
+  local predicate = backward and "seq < ?3" or "seq > ?3"
+  return db:query([[SELECT seq, message_id, envelope, body, is_read,
+    unixepoch(json_extract(envelope, '$.created_at')) AS created_epoch FROM readable_inbox
+    WHERE recipient = ?1 AND ]] .. predicate .. [[ AND (
+      (json_extract(envelope, '$.receipt_of') IS NULL AND ]] .. THREAD_VIEW .. [[ = ?2)
+      OR json_extract(envelope, '$.receipt_of') IN (
+        SELECT message_id FROM readable_inbox WHERE recipient = ?1 AND ]] .. THREAD_VIEW .. [[ = ?2))
+    ORDER BY seq ]] .. (backward and "DESC" or "ASC") .. " LIMIT ?4",
+    {owner, thread, cursor, limit})
 end
 
 -- Group deliveries record their mailbox role. Older rows omit it, so the

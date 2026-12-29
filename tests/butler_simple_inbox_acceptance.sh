@@ -36,6 +36,8 @@ if [[ ${SIMPLE_BAD_LEGACY:-0} == 1 ]]; then
   exit 0
 fi
 "$REMUDA_BIN" -s "$S" -e "remuda._qa_restart_phase=1; return dofile('$REPO/tests/butler_simple_inbox_acceptance.lua')"
+"$REMUDA_BIN" -s "$S" -e "return dofile('$REPO/tests/lib/qa_managed_group_reply.lua')"
+"$REMUDA_BIN" -s "$S" -e "return dofile('$REPO/tests/lib/qa_forward_receipt.lua')"
 "$REMUDA_BIN" -s "$S" stop "${stop_options[@]}"
 wait "$ISOLATED_DAEMON_PID" || true
 ISOLATED_DAEMON_PID=

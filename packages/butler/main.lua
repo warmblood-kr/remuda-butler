@@ -768,7 +768,7 @@ remuda._butler_peer_inbox_config = {
 }
 remuda.exec("butler/peer_inbox")
 remuda._butler_group_mail_config = {
-  principal = caller_principal, identity = identity, mail = mail,
+  principal = caller_principal, identity = identity, mail = mail, simple = simple,
   operator = remuda._butler_operator_inbox, notify = remuda._butler_cluster_mail_config.notify,
 }
 remuda.exec("butler/group_mail")

@@ -26,16 +26,19 @@ function M.load(path, listed)
     next_event[event.parent], count = event, count + 1
   end
   local head = {id = "root", state = "open"}
-  local history, reviewed, archive = {}, nil, nil
+  local history, reviewed, archive, archived_at = {}, nil, nil, nil
   while next_event[head.id] do
     local event = next_event[head.id]
     assert(event.state == (head.state == "open" and "completed" or "open"), "Invalid transition")
-    if event.files then reviewed, archive = event.files, event.copied and event.id or nil end
+    if event.files then
+      reviewed, archive = event.files, event.copied and event.id or nil
+      archived_at = archive and event.at or nil
+    end
     history[#history + 1] = event.id .. "  " .. event.state
     next_event[head.id], head, count = nil, event, count - 1
   end
   assert(count == 0, "Incomplete task history; wait for Drive sync")
-  return head, history, reviewed, archive
+  return head, history, reviewed, archive, archived_at
 end
 
 local function copy_uri(path, version, file)
