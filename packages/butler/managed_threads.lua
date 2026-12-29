@@ -271,7 +271,10 @@ function M.roster(from, id)
   local revision, state = head(scope)
   local actor = peer.wire_address(from, self)
   if not state and direct then error("this direct thread has no managed participants", 0) end
-  return roster(state or seed(root, self), revision, actor, cache_delivery_receipts())
+  local result = roster(state or seed(root, self), revision, actor, cache_delivery_receipts())
+  result.guarded_membership = result.can_manage and state ~= nil and not state.replica
+    and not state.phase and not state.aborted
+  return result
 end
 
 local function chosen(specs, self)
