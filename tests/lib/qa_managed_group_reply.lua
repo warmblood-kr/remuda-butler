@@ -49,6 +49,14 @@ local function call(mode, audience, id, text, selected)
   }, id)
   return result
 end
+local newcomer = {node=other, session='newcomer', instance_id='newcomer-instance', role='to'}
+local function admit(mode, audience, id, recipient)
+  return managed.guarded_reply(operator,target,{
+    mode='admit',recipient=recipient or newcomer,
+    intent={mode=mode,audience=audience,text='Invite a new participant'},
+  },id)
+end
+local original_admit = assert(admit('prepare').audience, 'admission must prepare a reviewed audience')
 local before=snapshot()
 local commands_before=assert(db:query('SELECT count(*) AS n FROM peer_thread_command_outbox'))[1].n
 local prior=call('prepare').audience
@@ -64,6 +72,9 @@ end
 local raced = call('submit',prior,'racing-audience')
 store.deliver_logical = deliver
 assert(intervened and raced.group=='stale' and snapshot()==before)
+local stale_admission=admit('submit',original_admit,'stale-admission')
+assert(stale_admission.admission=='stale' and snapshot()==before)
+assert(admit('confirm',original_admit,'stale-admission').admission=='unconfirmed')
 local fresh=call('prepare').audience
 assert(fresh and fresh~=prior and snapshot()==before)
 assert(call('submit',prior,'stale-audience').group=='stale' and snapshot()==before)
@@ -100,5 +111,24 @@ local replica = {source=self,operator_id=operator.id,thread_id=remote_id,message
 local after_replica=snapshot()
 assert(call('prepare',nil,nil,nil,replica).group=='read_only')
 assert(call('submit',fresh,'replica',nil,replica).group=='read_only' and snapshot()==after_replica)
+local admission = assert(admit('prepare').audience)
+local invitation = admit('submit',admission,'one-exact-admission')
+assert(invitation.admission=='confirmed' and invitation.message_id)
+local id = invitation.message_id
+local committed_head = assert(store.managed_thread(db,scope))
+assert(committed_head.revision==3)
+local invited
+for _, item in ipairs(remuda.json.decode(committed_head.state).members) do
+  if item.address.session==newcomer.session then invited=item end
+end
+assert(invited and invited.pending==id and invited.address.instance_id==newcomer.instance_id)
+local committed = snapshot()
+assert(admit('confirm',admission,'one-exact-admission').message_id==id)
+assert(admit('submit',admission,'one-exact-admission').message_id==id and snapshot()==committed)
+local wrong = {node=other,session=newcomer.session,instance_id='another-instance',role='to'}
+assert(admit('confirm',admission,'one-exact-admission',wrong).admission=='unconfirmed')
+assert(admit('prepare',nil,nil,{node=other,session=newcomer.session,instance_id=newcomer.instance_id,role='cc'})
+  .admission=='read_only')
+assert(admit('prepare').admission=='read_only','an existing pending target was presented as a new admission')
 remuda.cluster.nodes, remuda.cluster._peer_inbox_validate = saved_nodes, saved_validate
 return 'guarded Reply All passed'
