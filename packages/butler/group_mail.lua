@@ -249,7 +249,7 @@ local function composition(sender, request)
   return text, subject, forward_of, pinned_recipients(request.recipients)
 end
 
-local function matching_forward_recipients(sent, specs, origin)
+local function matching_composition_recipients(sent, specs, origin)
   -- Compare the actual envelope against the ordered, role-deduplicated intent
   -- without looking up current sessions. They can exit after a valid commit.
   local addresses, ordered = {}, {}
@@ -280,27 +280,31 @@ local function matching_forward_recipients(sent, specs, origin)
   return true
 end
 
-local function confirmed_forward(sender, request, origin)
-  if request.kind ~= "forward" or not valid_request_id(request.request_id)
-      or request.request_id:match("^butler_mcp_") then return end
+local function confirmed_composition(sender, request, origin, metadata, text, subject, original)
   local simple = config.simple
   local mailbox = config.mail.mailbox_key(sender.id)
   -- The writer's lookup lazily creates this table. A missing ledger is
   -- inconclusive and a confirmation must never create it.
   local prior = simple.store.operator_request(simple.db, mailbox, request.request_id)
   if not prior then return end
-  local text, subject, original, pins = composition(sender, request)
-  local metadata = remuda.json.encode(remuda.json.array({3, "forward", subject, original, pins}))
   if prior.metadata ~= metadata or prior.body ~= text then return end
   local row = config.mail.operator_message(sender.id, prior.message_id)
   if not row or remuda.json.decode(row.delivery).role ~= "sent" then return end
   local sent = remuda.json.decode(row.envelope)
-  if sent.id == prior.message_id and sent.from.id == sender.id and sent.from.host == "local"
+  if M.is_root(sent, prior.message_id) and sent.from.id == sender.id and sent.from.host == "local"
       and sent.from.kind == "operator" and sent.forward_of == original and sent.subject == subject
       and not (sent.in_reply_to or sent.thread_scope or sent.thread_view or sent.receipt_of)
-      and #(sent.references or {}) == 0 and matching_forward_recipients(sent, request.recipients, origin) then
+      and #(sent.references or {}) == 0 and matching_composition_recipients(sent, request.recipients, origin) then
     return sent.id
   end
+end
+
+local function confirmed_forward(sender, request, origin)
+  if request.kind ~= "forward" or not valid_request_id(request.request_id)
+      or request.request_id:match("^butler_mcp_") then return end
+  local text, subject, original, pins = composition(sender, request)
+  local metadata = remuda.json.encode(remuda.json.array({3, "forward", subject, original, pins}))
+  return confirmed_composition(sender, request, origin, metadata, text, subject, original)
 end
 
 function M.confirm_forward(sender, request, origin)
@@ -308,18 +312,22 @@ function M.confirm_forward(sender, request, origin)
   return ok and id or nil
 end
 
-local function compose(sender, request)
-  local text, subject, forward_of, pins = composition(sender, request)
-  local record, existing = request_record(sender, request.request_id, {3, request.kind, subject, forward_of or "", pins}, text)
-  if existing then return {message_id=existing} end
+local function send_composition(sender, request, text, fields, record)
   local recipients, seen = {}, {}
   for _, spec in ipairs(request.recipients) do
     add(remuda._butler_group_peer.target(spec), spec.role, sender, recipients, seen)
   end
-  return stage(sender, recipients, text, {subject=subject, forward_of=forward_of}, record, request.kind)
+  return stage(sender, recipients, text, fields, record, request.kind)
 end
 
-local function forward_result(id)
+local function compose(sender, request)
+  local text, subject, forward_of, pins = composition(sender, request)
+  local record, existing = request_record(sender, request.request_id, {3, request.kind, subject, forward_of or "", pins}, text)
+  if existing then return {message_id=existing} end
+  return send_composition(sender, request, text, {subject=subject, forward_of=forward_of}, record)
+end
+
+local function composition_delivery(id)
   local pending
   local ok, states = pcall(remuda._butler_group_peer.delivery_states, id)
   if ok then
@@ -327,7 +335,13 @@ local function forward_result(id)
       if not next(recipients) then pending = "queued"; break end
     end
   end
-  return {forward="committed", message_id=id, delivery=pending}
+  return {message_id=id, delivery=pending}
+end
+
+local function forward_result(id)
+  local result = composition_delivery(id)
+  result.forward = "committed"
+  return result
 end
 
 function M.scoped_forward(sender, target, action, key)
@@ -348,6 +362,79 @@ function M.scoped_forward(sender, target, action, key)
   end
   if action.mode ~= "submit" then return {forward="read_only"} end
   return forward_result(compose(sender, request).message_id)
+end
+
+local function current_topic(sender, topic)
+  if not topic then return true end
+  local managed = remuda._butler_managed_threads
+  if not managed then return false end
+  local looked_up, roster = pcall(managed.roster, sender, topic.parent_id)
+  return looked_up and roster.can_manage and roster.revision == topic.revision
+    and #roster.active_recipients > 0
+    and remuda.json.encode(pinned_recipients(roster.active_recipients))
+      == remuda.json.encode(pinned_recipients(topic.active))
+end
+
+local function compose_result(id)
+  if not id then return {compose="unconfirmed"} end
+  local result = composition_delivery(id)
+  result.compose = "committed"
+  return result
+end
+
+local function scoped_compose(sender, target, action, key)
+  if action.mode == "prepare" then
+    if not current_topic(sender, target.topic) then return {compose="stale"} end
+    return {compose="ready", operator_id=sender.id}
+  end
+  local intent = action.intent
+  if intent.operator_id ~= sender.id or not valid_request_id(key) or key:match("^butler_mcp_") then
+    return {compose="read_only"}
+  end
+  local request = {kind="send_many", subject=intent.subject, text=intent.text,
+    recipients=intent.recipients, request_id=key}
+  local text, subject, _, pins = composition(sender, request)
+  local metadata = remuda.json.encode(remuda.json.array({3, "scoped_compose", target.source, sender.id,
+    target.topic and target.topic.parent_id or "", target.topic and target.topic.revision or 0,
+    target.topic and pinned_recipients(target.topic.active) or "", subject, pins}))
+  local function confirmed()
+    return confirmed_composition(sender, request, target.source, metadata, text, subject)
+  end
+  if action.mode == "confirm" then return compose_result(confirmed()) end
+  if action.mode ~= "submit" then return {compose="read_only"} end
+  if not current_topic(sender, target.topic) then return {compose="stale"} end
+
+  local simple = config.simple
+  local mailbox = config.mail.mailbox_key(sender.id)
+  local function prior()
+    local rows, err = simple.db:query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='operator_requests'")
+    if not rows then return nil, err end
+    if #rows > 0 then return simple.store.operator_request(simple.db, mailbox, key) end
+  end
+  local row, err = prior()
+  if row then return compose_result(confirmed()) end
+  if err then error(tostring(err), 0) end
+  local stale = false
+  local function verify()
+    -- Run with the same SQLite writer transaction used by the shared composer.
+    if operator.configured_owner().id ~= sender.id or not current_topic(sender, target.topic) then
+      stale = true
+      error("the approved topic roster or operator changed", 0)
+    end
+    local existing, problem = prior()
+    if existing or problem then error("compose request must be reconciled", 0) end
+    local prepared, preparation_error = simple.store.prepare_operator_requests(simple.db)
+    if not prepared then error(tostring(preparation_error), 0) end
+  end
+  local ok, sent = pcall(send_composition, sender, request, text,
+    {subject=subject, verify_delivery=verify}, {id=key, metadata=metadata})
+  if ok then return compose_result(sent.message_id) end
+  return {compose=stale and "stale" or "unconfirmed"}
+end
+
+function M.scoped_compose(sender, target, action, key)
+  local ok, result = pcall(scoped_compose, sender, target, action, key)
+  return ok and result or {compose=action.mode == "prepare" and "read_only" or "unconfirmed"}
 end
 
 function M.run(sender, request)
