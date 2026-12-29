@@ -239,9 +239,14 @@ local function parent_or_refuse(from, id)
 end
 
 local function roster(state, revision, actor, receipts)
-  local result = remuda.json.array({})
+  local result, active_recipients = remuda.json.array({}), remuda.json.array({})
   for _, address in ipairs(model.active(state, accepted(receipts))) do
     result[#result + 1] = {session=address.session, node=address.node, instance_id=address.instance_id}
+    if address.instance_id then
+      active_recipients[#active_recipients + 1] = {
+        session=address.session, node=address.node, instance_id=address.instance_id, role="to",
+      }
+    end
   end
   for _, member in ipairs(state.members) do
     local address = member.address
@@ -250,7 +255,8 @@ local function roster(state, revision, actor, receipts)
         instance_id=address.instance_id, pending=true}
     end
   end
-  return {revision=revision, can_manage=model.owner(state, actor), members=result}
+  return {revision=revision, can_manage=model.owner(state, actor), members=result,
+    active_recipients=active_recipients}
 end
 
 function M.roster(from, id)
@@ -429,7 +435,12 @@ end
 local function guarded_reply(from, target, action, key, mode, specs)
   local self, scope, parent = reply_context(from, target)
   if not self then return {group="read_only"} end
-  if specs and specs[1].role ~= "to" then return {group="read_only"} end
+  if specs then
+    local pins = group.pinned_recipients(specs)
+    for _, pin in ipairs(pins) do
+      if pin[1] ~= "to" then return {group="read_only"} end
+    end
+  end
   if mode == "prepare" then
     local current = live_audience(scope, self, from, specs)
     return current and {group="ready", audience=current} or {group="read_only"}
@@ -490,6 +501,12 @@ function M.guarded_reply(from, target, action, key)
   local selected = selected_modes[action.mode]
   local mode = selected or action.mode
   local specs = selected and {action.recipient} or nil
+  if action.mode == "selected_subset" then
+    selected = true
+    specs, action = action.recipients, action.intent
+    mode = action.mode
+    if #specs < 2 then return {selected_group="read_only"} end
+  end
   local ok, result = pcall(guarded_reply, from, target, action, key, mode, specs)
   if not ok then result = {group=mode == "prepare" and "read_only" or "unconfirmed"} end
   if selected then
