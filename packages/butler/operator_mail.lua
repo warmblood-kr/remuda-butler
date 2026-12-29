@@ -617,6 +617,7 @@ local function paired_inbox(request, mailbox_id, origin)
     local admitted, from = pcall(paired_owner, mailbox_id)
     local managed = remuda._butler_managed_threads
     if not admitted or not origin or origin ~= request.target.source or not managed then
+      if request.action.mode == "explicit_recipients" then return {explicit_group="read_only"} end
       return {group="read_only"}
     end
     return managed.guarded_reply(from, request.target, request.action, request.request_id)
