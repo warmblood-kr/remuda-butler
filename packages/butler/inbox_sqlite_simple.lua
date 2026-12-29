@@ -86,6 +86,10 @@ function M.prepare_logical(db)
     state TEXT NOT NULL CHECK (json_valid(state)))]])
   checked(db, 'exec', 'CREATE INDEX IF NOT EXISTS managed_threads_pending ON managed_threads (scope) WHERE '
     .. PENDING_THREAD_PHASE)
+  checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS managed_thread_removals (
+    owner TEXT NOT NULL, request_id TEXT NOT NULL, scope TEXT NOT NULL, intent TEXT NOT NULL,
+    revision INTEGER NOT NULL, PRIMARY KEY (owner, request_id),
+    FOREIGN KEY (scope) REFERENCES managed_threads(scope))]])
   checked(db, 'exec', [[CREATE TABLE IF NOT EXISTS peer_thread_command_outbox (
     id TEXT PRIMARY KEY NOT NULL, node TEXT NOT NULL, payload TEXT NOT NULL,
     status TEXT CHECK (status IN ('accepted', 'rejected')),
@@ -265,6 +269,22 @@ function M.update_managed_thread(db, head, commands)
       local wrote, err = M.enqueue_thread_command(db, command.id, command.node, command.payload)
       if not wrote then error(err, 0) end
     end
+  end)
+end
+
+function M.managed_thread_removal(db, owner, request_id)
+  local rows, err = db:query([[SELECT scope, intent, revision FROM managed_thread_removals
+    WHERE owner = ? AND request_id = ?]], {owner, request_id})
+  if not rows then return nil, err end
+  return rows[1]
+end
+
+function M.commit_managed_thread_removal(db, owner, request_id, intent, verify)
+  return transaction(db, function()
+    local head = verify()
+    save_managed_thread(db, head)
+    checked(db, 'exec', [[INSERT INTO managed_thread_removals (owner, request_id, scope, intent, revision)
+      VALUES (?, ?, ?, ?, ?)]], {owner, request_id, head.scope, intent, head.previous_revision + 1})
   end)
 end
 

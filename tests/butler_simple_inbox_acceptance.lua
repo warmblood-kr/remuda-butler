@@ -373,6 +373,44 @@ local function group_reply_many_cases(run, root, first, second, outsider)
   return selected,id
 end
 
+local function guarded_removal_cases(run, root, owner, target_agent)
+  local managed = assert(remuda._butler_managed_threads)
+  local node = remuda._butler_managed_threads_config.peer.cluster_nodes()
+  local roster = run({kind='thread_roster',message_id=root})
+  local target = {source=node,operator_id=owner.id,thread_id=root,message_id=root}
+  local intent = {revision=roster.revision,pending=false,recipient={
+    role='to',session=target_agent.session_name,instance_id=target_agent.instance_id}}
+  local function call(mode, key)
+    return managed.guarded_remove(owner,target,{mode=mode,intent=intent},key)
+  end
+  assert(call('confirm','own-removal').removal=='unconfirmed')
+  intent.pending=true
+  assert(call('submit','same-revision-stale').removal=='stale')
+  intent.pending=false
+  assert(db:exec([[CREATE TEMP TRIGGER reject_removal_record BEFORE INSERT ON managed_thread_removals
+    BEGIN SELECT RAISE(ABORT,'isolated ledger failure'); END]],{}))
+  assert(call('submit','failed-removal').removal=='unconfirmed')
+  assert(run({kind='thread_roster',message_id=root}).revision==roster.revision)
+  assert(db:exec('DROP TRIGGER reject_removal_record',{}))
+  local confirmed = call('submit','own-removal')
+  assert(confirmed.removal=='committed' and confirmed.revision==roster.revision+1)
+  assert(call('confirm','own-removal').revision==confirmed.revision)
+  assert(call('submit','own-removal').revision==confirmed.revision)
+  assert(call('confirm','unrelated-removal').removal=='unconfirmed')
+  assert(call('submit','different-removal').removal=='stale')
+  intent.pending=true
+  assert(call('confirm','own-removal').removal=='unconfirmed')
+  intent.pending=false
+  target.operator_id='another-operator'
+  assert(call('confirm','own-removal').removal=='read_only')
+  target.operator_id=owner.id
+  target.source='other-origin'
+  assert(call('confirm','own-removal').removal=='read_only')
+  assert(#assert(db:query([[SELECT request_id FROM managed_thread_removals
+    WHERE scope=?]],{node..'/'..root}))==1)
+  assert(run({kind='thread_roster',message_id=root}).revision==confirmed.revision)
+end
+
 local function thread_admission_cases(run, group_root, a, b, c)
   local cluster, nodes = remuda.cluster, remuda.cluster.nodes
   cluster.nodes = function() return {{fingerprint='SHA256:local',self=true}} end
@@ -434,6 +472,12 @@ local function thread_admission_cases(run, group_root, a, b, c)
     local next=run({kind='reply_all',message_id=id,text='After removal'}).message_id
     assert(mail.operator_message(a.id,next) and not mail.operator_message(b.id,next))
   end)
+  local receipt_root=run({kind='send_many',subject='Removal proof',text='Dedicated removal root',
+    recipients={to(a),to(b)}}).message_id
+  local adoption=run({kind='thread_admit',message_id=receipt_root,recipients={to(c)},
+    text='Invite C to removal proof',request_id='removal-proof-admit'})
+  assert(adoption.message_id)
+  guarded_removal_cases(run,receipt_root,operator,b)
   local session_root=assert(mail.queue(member(to(a)),operator,'Earlier direct session message')).id
   check_admission(session_root,c,a,'session-direct-admission')
   check_admission(group_root,c,a,'existing-group-admission')

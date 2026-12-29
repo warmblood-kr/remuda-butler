@@ -600,6 +600,14 @@ local function paired_inbox(request, mailbox_id, origin)
     end
     return remuda._butler_group_mail.scoped_forward(from, request.target, request.action, request.request_id)
   end
+  if type(request) == "table" and request.kind == "guarded_thread_remove" then
+    local admitted, from = pcall(paired_owner, mailbox_id)
+    local managed = remuda._butler_managed_threads
+    if not admitted or not origin or origin ~= request.target.source or not managed then
+      return {removal="read_only"}
+    end
+    return managed.guarded_remove(from, request.target, request.action, request.request_id)
+  end
   if type(request) == "table" and request.kind == "guarded_group_reply" then
     local admitted, from = pcall(paired_owner, mailbox_id)
     local managed = remuda._butler_managed_threads
