@@ -401,12 +401,13 @@ local function audience(scope, revision, self, recipients)
   return remuda.json.encode(remuda.json.array({scope, revision, remuda.json.array(pins)}))
 end
 
-local function live_audience(scope, self, from)
+local function live_audience(scope, self, from, specs)
   local revision, state = head(scope)
   if not state or state.replica or state.phase or state.aborted then return end
   local actor = peer.wire_address(from, self)
-  local recipients = project(state, actor, nil, nil, self)
-  return audience(scope, revision, self, recipients), state, revision, actor
+  local selection = chosen(specs, self)
+  local recipients = project(state, actor, selection, nil, self)
+  return audience(scope, revision, self, recipients), state, revision, actor, selection
 end
 
 local function recorded_reply(from, target, action, key, self, scope, metadata)
@@ -425,27 +426,31 @@ local function recorded_reply(from, target, action, key, self, scope, metadata)
   if audience(scope, revision, self, recipients) == action.audience then return prior.message_id end
 end
 
-local function guarded_reply(from, target, action, key)
+local function guarded_reply(from, target, action, key, mode, specs)
   local self, scope, parent = reply_context(from, target)
   if not self then return {group="read_only"} end
-  if action.mode == "prepare" then
-    local current = live_audience(scope, self, from)
+  if specs and specs[1].role ~= "to" then return {group="read_only"} end
+  if mode == "prepare" then
+    local current = live_audience(scope, self, from, specs)
     return current and {group="ready", audience=current} or {group="read_only"}
   end
   if type(key) ~= "string" or not key:match("^[A-Za-z0-9_-]+$") or #key > 128
       or key:match("^butler_mcp_") then return {group="read_only"} end
   local text = group.text_body(action.text)
-  local metadata = remuda.json.encode(remuda.json.array({
-    "f8_group_reply_v1", self, from.id, scope, parent.id, action.audience,
-  }))
+  local fields = {"f8_group_reply_v1", self, from.id, scope, parent.id, action.audience}
+  if specs then
+    fields[1] = "f8_group_selected_reply_v1"
+    fields[7] = group.pinned_recipients(specs)
+  end
+  local metadata = remuda.json.encode(remuda.json.array(fields))
   local function confirm()
     return recorded_reply(from, target, action, key, self, scope, metadata)
   end
-  if action.mode == "confirm" then
+  if mode == "confirm" then
     local id = confirm()
     return id and {group="confirmed", message_id=id} or {group="unconfirmed"}
   end
-  if action.mode ~= "submit" then return {group="read_only"} end
+  if mode ~= "submit" then return {group="read_only"} end
   local mailbox = mail.mailbox_key(from.id)
   local function prior_request()
     local schema = read(db:query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='operator_requests'"))
@@ -455,7 +460,7 @@ local function guarded_reply(from, target, action, key)
     local id = confirm()
     return id and {group="confirmed", message_id=id} or {group="unconfirmed"}
   end
-  local current, state, revision, actor = live_audience(scope, self, from)
+  local current, state, revision, actor, selection = live_audience(scope, self, from, specs)
   if not current then return {group="read_only"} end
   local stale = false
   local function verify(writer_node, recipients)
@@ -464,23 +469,33 @@ local function guarded_reply(from, target, action, key)
     local origin, current_scope = reply_context(from, target)
     if origin ~= self or current_scope ~= scope or writer_node ~= self
         or action.audience ~= audience(scope, revision, self, recipients)
-        or action.audience ~= live_audience(scope, self, from) then
+        or action.audience ~= live_audience(scope, self, from, specs) then
       stale = true
       error("the approved group audience has changed", 0)
     end
     read(store.prepare_operator_requests(db))
   end
-  local ok, sent = pcall(stage, scope, revision, state, actor, parent, nil, text,
+  local ok, sent = pcall(stage, scope, revision, state, actor, parent, selection, text,
     {id=key, metadata=metadata}, mail.new_message_id(), nil, nil, nil, verify)
   if ok then return {group="confirmed", message_id=sent.message_id} end
   if stale then return {group="stale"} end
   return {group="unconfirmed"}
 end
 
+local selected_modes = {
+  prepare_selected="prepare", submit_selected="submit", confirm_selected="confirm",
+}
+
 function M.guarded_reply(from, target, action, key)
-  local ok, result = pcall(guarded_reply, from, target, action, key)
-  if ok then return result end
-  return {group=action.mode == "prepare" and "read_only" or "unconfirmed"}
+  local selected = selected_modes[action.mode]
+  local mode = selected or action.mode
+  local specs = selected and {action.recipient} or nil
+  local ok, result = pcall(guarded_reply, from, target, action, key, mode, specs)
+  if not ok then result = {group=mode == "prepare" and "read_only" or "unconfirmed"} end
+  if selected then
+    result.selected_group, result.group = result.group, nil
+  end
+  return result
 end
 
 function M.remove(from, request)
