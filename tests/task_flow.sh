@@ -392,6 +392,23 @@ check_card "$delayed" open 'not item.work_started'
 [[ $page == *"Use the approved time"* && $page == *"Calendar confirmed"* ]]
 task browse | grep -q 'Check dates'
 
+# A local adoption survives restart without implicitly publishing the result.
+r -e "local b=remuda.butler
+ local path='remuda:///tasks/$guided/'
+ local _,_,files,event,at=b.task_history.load(path)
+ local copies=b.task_history.copies(path,files,event)
+ local j=b.task_journal
+ local pin=j.pinned_result('$guided',event,files,copies)
+ assert(type(at)=='number' and pin.decision=='$final' and pin.sha256=='$sha')
+ assert(j.result('$guided',event,files,copies).sha256==nil)
+ assert(not j.pinned_result('$guided','stale',files,copies))
+ assert(not j.result_grant('test-node','test-box','test-thread'))
+ assert(not pcall(b.task_space.shared_result,'test-box','test-thread','original','evt_'..event))
+ j.share_result('test-node','test-box','test-thread','$guided',event)
+ assert(j.result_grant('test-node','test-box','test-thread').event==event)
+ assert(not j.result_grant('test-node','another-box','test-thread'))
+ assert(not pcall(j.unshare_result,'test-node','test-box','test-thread','$guided','stale'))
+ assert(j.unshare_result('test-node','test-box','test-thread','$guided',event))"
 check_card "$guided" completed 'item.chosen and not item.waiting'
 task browse | grep -q '"chosen":true'
 task reopen "$guided"
