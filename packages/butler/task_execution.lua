@@ -51,6 +51,14 @@ function M.current_assignments()
     WHERE r.delivery=r.assignment AND r.pending='' AND r.original=coalesce((
       SELECT member FROM task_runs WHERE task=r.task AND role=r.role
       ORDER BY rowid DESC LIMIT 1),r.original)]],{}))
+  assert(store:exec([[CREATE TABLE IF NOT EXISTS task_work_starts (
+    task TEXT, assignment TEXT, run TEXT, PRIMARY KEY(task,assignment,run))]],{}))
+  -- A replacement may have the same member. Match the execution itself.
+  assert(store:exec([[CREATE TEMP VIEW IF NOT EXISTS task_current_writers AS
+    SELECT a.task,a.assignment,r.id AS run,r.alias,r.member,r.instance
+    FROM task_current_assignments a JOIN task_runs r ON r.rowid=(
+      SELECT max(rowid) FROM task_runs WHERE task=a.task AND role=a.role)
+    WHERE a.role='assistant' AND a.member=r.member AND r.state='running']],{}))
   return store
 end
 
@@ -353,10 +361,49 @@ function M.reconcile(v)
   return "No active session. Review the workspace before continuing."
 end
 
-function M.executor(member)
+local function writer_assignment(run,principal)
+  if run.role~="assistant" or run.member~=principal.id or run.instance~=principal.instance_id then return end
+  local row=assert(M.current_assignments():query(
+    "SELECT assignment FROM task_current_writers WHERE task=? AND run=?",{run.task,run.id}))[1]
+  return row and row.assignment
+end
+
+-- Only internal table names are used. A reused member is not a reused execution.
+function M.latest_writer_event(name)
+  return ([[ FROM task_current_writers w JOIN %s q ON q.rowid=(
+    SELECT max(rowid) FROM %s WHERE task=w.task AND assignment=w.assignment AND run=w.run)]]):format(name,name)
+end
+
+function M.check_writer(v,p)
+  assert(p.tag=="member" and p.instance_id,"Expected a verified member")
+  local run=M.verified(v.ID,"assistant",v.RUN)
+  assert(writer_assignment(run,p)==v.ASSIGNMENT,"Check the current writer and assignment")
+end
+
+function M.started(v,p)
+  M.check_writer(v,p)
+  assert(db():exec("INSERT OR IGNORE INTO task_work_starts(task,assignment,run) VALUES(?,?,?)",
+    {v.ID,v.ASSIGNMENT,v.RUN}))
+  return "Start recorded"
+end
+
+function M.writer_live(row)
+  local agent=remuda._butler_bus.agents[row.alias]
+  return live(agent) and agent.id==row.member and agent.instance_id==row.instance
+end
+
+function M.executor(principal)
   local lines = {}
-  for _,row in ipairs(assert(db():query("SELECT * FROM task_runs WHERE member=? AND state='running'", {member}))) do
-    if active(row) then lines[#lines+1] = row.task .. "  " .. row.role .. "  execution " .. row.alias end
+  for _,row in ipairs(assert(db():query("SELECT * FROM task_runs WHERE member=? AND state='running'", {principal.id}))) do
+    if active(row) then
+      lines[#lines+1] = row.task .. "  " .. row.role .. "  execution " .. row.alias
+      local assignment=writer_assignment(row,principal)
+      if assignment then
+        remuda.butler.task_blockers.instructions(lines,row,assignment)
+        remuda.butler.task_questions.instructions(lines,row,assignment)
+        lines[#lines+1]=table.concat({"When work begins, run remuda butler task started",row.task,assignment,row.id}," ")
+      end
+    end
   end
   return lines
 end
