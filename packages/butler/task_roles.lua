@@ -29,6 +29,12 @@ function M.find(id, role)
   return assert(db():query("SELECT * FROM task_roles WHERE task=? AND role=?", {id,role}))[1]
 end
 
+function M.task_for_assignment(assignment, original)
+  local row = assert(db():query("SELECT task FROM task_roles WHERE assignment=? AND original=?",
+    {assignment, original}))[1]
+  return row and row.task
+end
+
 function M.link(id, role, member, msg)
   local row = M.find(id,role)
   if row then

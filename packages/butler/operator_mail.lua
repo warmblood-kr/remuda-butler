@@ -647,6 +647,14 @@ local function tunnel_root(from, id)
   error("this thread is outside the ChatGPT Butler task scope", 0)
 end
 
+-- The task operator may grant one exact result only onto a verified tunnel root.
+function M.task_result_thread(id)
+  local from = owner()
+  if not id then return from.id end
+  local root = tunnel_root(from,id)
+  return from.id,root.to[1].id
+end
+
 local function tunnel_history(from, request)
   local root = tunnel_root(from, request.thread_id)
   local after = cursor(request.after_seq)
@@ -709,6 +717,13 @@ local function tunnel_inbox(request, mailbox_id)
     return {ready=true}
   end
   if request.kind == "history" then return tunnel_history(from, request) end
+  if request.kind == "butler_task_result" then
+    if not remuda.butler.task_space.result_events_enabled() then
+      error("Task result test publication is disabled", 0)
+    end
+    local root = tunnel_root(from,request.thread_id)
+    return remuda.butler.task_space.shared_result(from.id,root.id,root.to[1].id,request.event_id)
+  end
   if (request.kind ~= "send" and request.kind ~= "reply") or request.node ~= nil
       or request.session ~= "butler" or type(request.request_id) ~= "string"
       or not request.request_id:match("^butler_mcp_[A-Za-z0-9_-]+$") then
