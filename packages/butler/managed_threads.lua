@@ -395,16 +395,15 @@ local function reply_context(from, target)
   return self, scope, parent
 end
 
-local function audience(scope, revision, self, recipients, newcomer)
+local function audience(scope, revision, self, recipients, unresolved)
   local pins = {}
   for _, recipient in ipairs(recipients) do
     local pin = peer.wire_address(recipient.address, self)
     -- A new remote session is addressed by its exact instance before its
     -- peer has issued a delivery receipt with the mailbox identifier.
-    local exact_newcomer = newcomer and pin.node == (newcomer.node or self)
-      and pin.session == newcomer.session and pin.instance_id == newcomer.instance_id
-      and pin.kind == "session" and recipient.role == "to"
-    if not pin.id and not exact_newcomer then error("managed reply requires exact recipients", 0) end
+    local exact = pin.kind == "session" and unresolved and unresolved[
+      table.concat({pin.node, pin.session, pin.instance_id or "", recipient.role}, "\0")]
+    if not pin.id and not exact then error("managed reply requires exact recipients", 0) end
     pins[#pins + 1] = remuda.json.array({
       pin.node, pin.kind, pin.session, pin.instance_id or "", pin.id or "", recipient.role,
     })
@@ -415,18 +414,26 @@ local function audience(scope, revision, self, recipients, newcomer)
   return remuda.json.encode(remuda.json.array({scope, revision, remuda.json.array(pins)}))
 end
 
-local function live_audience(scope, self, from, specs, admit)
+local function unresolved_recipients(specs, self)
+  local pins = {}
+  for _, spec in ipairs(specs) do
+    pins[table.concat({spec.node or self, spec.session, spec.instance_id, spec.role}, "\0")] = true
+  end
+  return pins
+end
+
+local function live_audience(scope, self, from, specs, policy, unresolved)
   local revision, state = head(scope)
   if not state or state.replica or state.phase or state.aborted then return end
   local actor = peer.wire_address(from, self)
-  if admit and not model.owner(state, actor) then return end
+  if policy.invite_all and not model.owner(state, actor) then return end
   local selection = chosen(specs, self)
-  local recipients, updated = project(state, actor, selection, nil, self, admit, admit)
-  if admit and not updated then return end
-  return audience(scope, revision, self, recipients, admit and specs[1]), state, revision, actor, selection
+  local recipients, updated = project(state, actor, selection, nil, self, policy.admit, policy.invite_all)
+  if policy.invite_all and not updated then return end
+  return audience(scope, revision, self, recipients, unresolved), state, revision, actor, selection
 end
 
-local function recorded_reply(from, target, action, key, self, scope, metadata, newcomer)
+local function recorded_reply(from, target, action, key, self, scope, metadata, unresolved)
   local mailbox = mail.mailbox_key(from.id)
   local prior = read(store.operator_request(db, mailbox, key))
   if not prior or prior.metadata ~= metadata or prior.body ~= action.text then return end
@@ -435,24 +442,40 @@ local function recorded_reply(from, target, action, key, self, scope, metadata, 
   local sent = remuda.json.decode(row.envelope)
   if sent.from.host ~= "local" or sent.from.kind ~= "operator" or sent.from.id ~= from.id
       or sent.thread_scope ~= scope or sent.thread_view ~= target.thread_id
-      or sent.in_reply_to ~= target.message_id or #(sent.cc or {}) ~= 0 then return end
+      or sent.in_reply_to ~= target.message_id then return end
   local _, revision = table.unpack(remuda.json.decode(action.audience))
   local recipients = {}
   for _, address in ipairs(sent.to) do recipients[#recipients + 1] = {address=address, role="to"} end
-  if audience(scope, revision, self, recipients, newcomer) == action.audience then return prior.message_id end
+  for _, address in ipairs(sent.cc or {}) do recipients[#recipients + 1] = {address=address, role="cc"} end
+  if audience(scope, revision, self, recipients, unresolved) == action.audience then return prior.message_id end
 end
 
-local function guarded_reply(from, target, action, key, mode, specs, admit)
+local function guarded_reply(from, target, action, key, mode, specs, policy)
+  -- Transitional threads keep the existing ThreadSend entry point. Only
+  -- an authenticated read of this exact parent can select it before a write.
+  if policy.explicit and mode == "prepare" and target.source == peer.cluster_nodes()
+      and target.operator_id == from.id then
+    local current = held(from, target.message_id)
+    if not current or current.receipt_of
+        or (current.thread_view or (current.references or {})[1] or current.id) ~= target.thread_id then
+      return {group="read_only"}
+    end
+    local current_scope = M.scope_for(from, current)
+    if split(current_scope) ~= target.source then return {group="unsupported"} end
+    local _, state = head(current_scope)
+    if not state or state.replica or state.phase or state.aborted then return {group="unsupported"} end
+  end
   local self, scope, parent = reply_context(from, target)
   if not self then return {group="read_only"} end
-  if specs then
-    local pins = group.pinned_recipients(specs)
+  local pins = specs and group.pinned_recipients(specs)
+  if pins and not policy.explicit then
     for _, pin in ipairs(pins) do
       if pin[1] ~= "to" then return {group="read_only"} end
     end
   end
+  local unresolved = policy.admit and unresolved_recipients(specs, self)
   if mode == "prepare" then
-    local current = live_audience(scope, self, from, specs, admit)
+    local current = live_audience(scope, self, from, specs, policy, unresolved)
     return current and {group="ready", audience=current} or {group="read_only"}
   end
   if type(key) ~= "string" or not key:match("^[A-Za-z0-9_-]+$") or #key > 128
@@ -460,12 +483,12 @@ local function guarded_reply(from, target, action, key, mode, specs, admit)
   local text = group.text_body(action.text)
   local fields = {"f8_group_reply_v1", self, from.id, scope, parent.id, action.audience}
   if specs then
-    fields[1] = admit and "f8_group_admit_v1" or "f8_group_selected_reply_v1"
-    fields[7] = group.pinned_recipients(specs)
+    fields[1] = policy.ledger or "f8_group_selected_reply_v1"
+    fields[7] = pins
   end
   local metadata = remuda.json.encode(remuda.json.array(fields))
   local function confirm()
-    return recorded_reply(from, target, action, key, self, scope, metadata, admit and specs[1])
+    return recorded_reply(from, target, action, key, self, scope, metadata, unresolved)
   end
   if mode == "confirm" then
     local id = confirm()
@@ -481,23 +504,23 @@ local function guarded_reply(from, target, action, key, mode, specs, admit)
     local id = confirm()
     return id and {group="confirmed", message_id=id} or {group="unconfirmed"}
   end
-  local current, state, revision, actor, selection = live_audience(scope, self, from, specs, admit)
-  if not current then return {group=admit and "stale" or "read_only"} end
+  local current, state, revision, actor, selection = live_audience(scope, self, from, specs, policy, unresolved)
+  if not current then return {group=policy.admit and "stale" or "read_only"} end
   local stale = false
   local function verify(writer_node, recipients)
     -- Inside BEGIN IMMEDIATE, before staging files or writing message rows.
     if prior_request() then error("group reply must be reconciled", 0) end
     local origin, current_scope = reply_context(from, target)
     if origin ~= self or current_scope ~= scope or writer_node ~= self
-        or action.audience ~= audience(scope, revision, self, recipients, admit and specs[1])
-        or action.audience ~= live_audience(scope, self, from, specs, admit) then
+        or action.audience ~= audience(scope, revision, self, recipients, unresolved)
+        or action.audience ~= live_audience(scope, self, from, specs, policy, unresolved) then
       stale = true
       error("the approved group audience has changed", 0)
     end
     read(store.prepare_operator_requests(db))
   end
   local ok, sent = pcall(stage, scope, revision, state, actor, parent, selection, text,
-    {id=key, metadata=metadata}, mail.new_message_id(), nil, admit, admit, verify)
+    {id=key, metadata=metadata}, mail.new_message_id(), nil, policy.admit, policy.invite_all, verify)
   if ok then return {group="confirmed", message_id=sent.message_id} end
   if stale then return {group="stale"} end
   return {group="unconfirmed"}
@@ -507,26 +530,31 @@ local selected_modes = {
   prepare_selected="prepare", submit_selected="submit", confirm_selected="confirm",
 }
 
+local reply_policies = {
+  admit={admit=true, invite_all=true, ledger="f8_group_admit_v1", response="admission"},
+  explicit_recipients={admit=true, explicit=true, ledger="explicit_thread_send_v1", response="explicit_group"},
+}
+local default_reply = {}
+
 function M.guarded_reply(from, target, action, key)
   local selected = selected_modes[action.mode]
   local mode = selected or action.mode
   local specs = selected and {action.recipient} or nil
-  local admit = action.mode == "admit"
-  if admit then
-    specs, action = {action.recipient}, action.intent
-    mode = action.mode
+  local policy = reply_policies[action.mode] or default_reply
+  if policy ~= default_reply then
+    specs = policy.invite_all and {action.recipient} or action.recipients
+    action, mode = action.intent, action.intent.mode
   elseif action.mode == "selected_subset" then
     selected = true
     specs, action = action.recipients, action.intent
     mode = action.mode
     if #specs < 2 then return {selected_group="read_only"} end
   end
-  local ok, result = pcall(guarded_reply, from, target, action, key, mode, specs, admit)
+  local ok, result = pcall(guarded_reply, from, target, action, key, mode, specs, policy)
   if not ok then result = {group=mode == "prepare" and "read_only" or "unconfirmed"} end
-  if admit then
-    result.admission, result.group = result.group, nil
-  elseif selected then
-    result.selected_group, result.group = result.group, nil
+  local response = policy.response or (selected and "selected_group")
+  if response then
+    result[response], result.group = result.group, nil
   end
   return result
 end

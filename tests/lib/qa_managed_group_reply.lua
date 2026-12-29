@@ -130,5 +130,32 @@ assert(admit('confirm',admission,'one-exact-admission',wrong).admission=='unconf
 assert(admit('prepare',nil,nil,{node=other,session=newcomer.session,instance_id=newcomer.instance_id,role='cc'})
   .admission=='read_only')
 assert(admit('prepare').admission=='read_only','an existing pending target was presented as a new admission')
+local explicit_to = {node=other,session='explicit-to',instance_id='to-instance',role='to'}
+local explicit_cc = {node=other,session='explicit-cc',instance_id='cc-instance',role='cc'}
+local function explicit(mode, audience, selected_target, recipients)
+  return managed.guarded_reply(operator,selected_target or target,{
+    mode='explicit_recipients',recipients=recipients or {explicit_to,explicit_cc},
+    intent={mode=mode,audience=audience,text='Send to the chosen To and CC'},
+  },'one-explicit-audience')
+end
+local before_explicit=snapshot()
+local approved=explicit('prepare').audience
+assert(approved and snapshot()==before_explicit, 'review exact To/CC without writes')
+assert(explicit('prepare',nil,replica).explicit_group=='unsupported' and snapshot()==before_explicit)
+local exact=assert(explicit('submit',approved).message_id)
+assert(not mail.operator_message(active.id,exact), 'did not include the unselected current member')
+local authored=remuda.json.decode(assert(mail.operator_message(operator.id,exact)).envelope)
+assert(#authored.to==1 and authored.to[1].session==explicit_to.session)
+assert(#authored.cc==1 and authored.cc[1].session==explicit_cc.session)
+local exact_head=remuda.json.decode(assert(store.managed_thread(db,scope)).state)
+local members={}
+for _, member in ipairs(exact_head.members) do members[member.address.session]=member end
+assert(members[explicit_to.session].pending==exact and not members[explicit_cc.session])
+local after_explicit=snapshot()
+assert(explicit('confirm',approved).message_id==exact)
+assert(explicit('submit',approved).message_id==exact and snapshot()==after_explicit)
+local changed_role={node=other,session=explicit_cc.session,instance_id=explicit_cc.instance_id,role='to'}
+assert(explicit('confirm',approved,nil,{explicit_to,changed_role}).explicit_group=='unconfirmed')
+assert(assert(db:query('SELECT count(*) AS n FROM peer_thread_command_outbox'))[1].n==commands_before)
 remuda.cluster.nodes, remuda.cluster._peer_inbox_validate = saved_nodes, saved_validate
 return 'guarded Reply All passed'
