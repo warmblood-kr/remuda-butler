@@ -593,6 +593,11 @@ local function guarded_direct_reply(request, origin, mailbox, from)
 end
 
 local function paired_inbox(request, mailbox_id, origin)
+  if type(request) == "table" and request.kind == "scoped_compose" then
+    local admitted, from = pcall(paired_owner, mailbox_id)
+    if not admitted or origin ~= request.target.source then return {compose="read_only"} end
+    return remuda._butler_group_mail.scoped_compose(from, request.target, request.action, request.request_id)
+  end
   if type(request) == "table" and request.kind == "scoped_forward" then
     local admitted, from = pcall(paired_owner, mailbox_id)
     if not admitted or not origin or origin ~= request.target.source then
