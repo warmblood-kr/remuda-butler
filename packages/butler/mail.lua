@@ -1116,6 +1116,11 @@ local function operator_reply_events(name, after, limit)
   return simple.store.operator_reply_events(simple.db, file_component(name), name, after, limit)
 end
 
+local function tunnel_event_page(name, thread, position, limit, backward)
+  local simple = assert(config.simple, "SQLite inbox is unavailable")
+  return simple.store.tunnel_event_page(simple.db, file_component(name), thread, position, limit, backward)
+end
+
 local function operator_resolved_replies(name, watched)
   local simple = assert(config.simple)
   return simple.store.operator_resolved_replies(simple.db, file_component(name),
@@ -1484,6 +1489,7 @@ remuda._butler_mail = { mailbox = mailbox, queue = queue, accept_delivery = acce
   queue_task = queue_task, reply_context = reply_context, read_replied_message = read_replied_message,
   mailbox_key = file_component, operator_page = operator_page, operator_topics = operator_topics, operator_message = operator_message,
   operator_reply_events = operator_reply_events,
+  tunnel_event_page = tunnel_event_page,
   operator_resolved_replies = operator_resolved_replies,
   operator_read = operator_read, operator_read_thread = operator_read_thread,
   inline_candidates = inline_candidates, reserve_inline = reserve_inline,

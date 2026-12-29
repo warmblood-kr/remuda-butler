@@ -353,7 +353,7 @@ local function history_page(rows, projected, count, backward, topics)
   }
 end
 
-local function history(from, request)
+local function history(from, request, quiet)
   local after, before = cursor(request.after_seq), cursor(request.before_seq)
   if after and before then error("choose either an older or a newer message cursor", 0) end
   local target
@@ -362,11 +362,23 @@ local function history(from, request)
   end
   local thread = thread_query_id(request.thread_id)
   local backward = after == nil
-  local rows = fetch_rows(from, target, before or after, thread, backward)
+  local rows
+  if quiet and after then
+    local err
+    rows, err = config.mail.tunnel_event_page(from.id, thread, before or after, PAGE_SIZE + 1, backward)
+    if not rows then error("cannot list Butler task events: " .. tostring(err), 0) end
+  else
+    rows = fetch_rows(from, target, before or after, thread, backward)
+  end
   local count = math.min(#rows, PAGE_SIZE)
   local projected = project_rows(rows, count)
+  if quiet then
+    for i = 1, count do
+      projected[i].seq, projected[i].created_epoch = rows[i].seq, rows[i].created_epoch
+    end
+  end
   local topics = not thread and topic_map(from.id, projected) or nil
-  local mark_read = thread and not target and not before
+  local mark_read = thread and not target and not before and not quiet
   if thread and not target and not after and not before and count > 0 then
     local summaries, err = config.mail.operator_topics(from.id, {thread})
     if not summaries then error("cannot read the conversation topic: " .. tostring(err), 0) end
@@ -637,22 +649,57 @@ end
 
 local function tunnel_history(from, request)
   local root = tunnel_root(from, request.thread_id)
-  local thread_page_result = history(from, {thread_id=root.id, before_seq=request.before_seq or math.maxinteger})
-  local messages = remuda.json.array({})
-  for _, item in ipairs(thread_page_result.messages) do
-    local direct = not (item.recipients or item.receipt_of or item.forward_of)
-      and item.from.host == "local" and item.to.host == "local"
-    local published = direct and item.in_reply_to and item.from.id == root.to[1].id
-      and item.to.id == from.id and item.to.kind == "operator"
-    local submitted = direct and item.from.id == from.id and item.to.id == root.to[1].id
-      and (item.message_id == root.id or tunnel_receipt(from, item.message_id))
-    if published or submitted then
-      messages[#messages + 1] = {message_id=item.message_id, author=item.from.session,
-        created_at=item.created_at, text=item.text, kind=published and "report" or "instruction"}
+  local after = cursor(request.after_seq)
+  local response = {status="accepted", thread_id=root.id, accepted_at=root.created_at,
+    messages=remuda.json.array({})}
+  if after then
+    if request.before_seq ~= nil then error("choose either an older or a newer message cursor", 0) end
+    response.events = remuda.json.array({})
+    -- The opt-in transports use the largest SQLite integer to start at the
+    -- live edge without fetching history or changing the default thread view.
+    if after == math.maxinteger then
+      local latest, err = config.mail.tunnel_event_page(from.id, root.id, after, 1, true)
+      if not latest then error("cannot read the Butler event position: " .. tostring(err), 0) end
+      response.newest_seq = latest[1] and latest[1].seq or nil
+      return response
     end
   end
-  return {status="accepted", thread_id=root.id, accepted_at=root.created_at,
-    messages=messages, previous_before_seq=thread_page_result.previous_before_seq}
+  local before = not after and (request.before_seq or math.maxinteger) or nil
+  local thread_page_result = history(from, {thread_id=root.id, before_seq=before, after_seq=after}, true)
+  for _, item in ipairs(thread_page_result.messages) do
+    local direct = not (item.recipients or item.forward_of)
+      and item.from.host == "local" and item.to.host == "local"
+    local published = direct and not item.receipt_of and item.in_reply_to and item.from.id == root.to[1].id
+      and item.to.id == from.id and item.to.kind == "operator"
+    local submitted = direct and not item.receipt_of and item.from.id == from.id and item.to.id == root.to[1].id
+      and (item.message_id == root.id or tunnel_receipt(from, item.message_id))
+    if not after and (published or submitted) then
+      response.messages[#response.messages + 1] = {message_id=item.message_id, author=item.from.session,
+        created_at=item.created_at, text=item.text, kind=published and "report" or "instruction"}
+    end
+    if after then
+      local event = {seq=item.seq, message_id=item.message_id, created_at=item.created_at,
+        created_epoch=item.created_epoch}
+      if published then
+        event.kind, event.in_reply_to, event.text = "reply", item.in_reply_to, item.text
+      elseif submitted then
+        -- Tunnel admission and its recipient inbox row commit together.
+        event.kind = "delivered"
+      elseif direct and item.receipt_of and item.from.id == root.to[1].id
+          and item.to.id == from.id and item.to.kind == "operator"
+          and tunnel_receipt(from, item.receipt_of) then
+        event.kind, event.receipt_of = "read", item.receipt_of
+      end
+      if event.kind then response.events[#response.events + 1] = event end
+    end
+  end
+  if after then
+    response.newest_seq = thread_page_result.newest_seq
+    response.next_after_seq = thread_page_result.next_after_seq
+  else
+    response.previous_before_seq = thread_page_result.previous_before_seq
+  end
+  return response
 end
 
 local function tunnel_inbox(request, mailbox_id)
