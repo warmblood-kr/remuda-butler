@@ -551,6 +551,73 @@ function M.remove(from, request)
   return roster(next_state or state or seed(root, self), revision, actor, cache_delivery_receipts())
 end
 
+-- Only an existing local authoritative group can record a guarded removal.
+-- A roster answers who is present now. This record answers which intent committed.
+local function guarded_remove(from, target, action, key)
+  local function authorized_head()
+    local self, scope = reply_context(from, target)
+    if not self then return end
+    local revision, state = head(scope)
+    local actor = peer.wire_address(from, self)
+    if not state or state.replica or state.phase or state.aborted or not model.owner(state, actor) then return end
+    return self, scope, revision, state, actor
+  end
+  local self, scope = authorized_head()
+  if not self or type(key) ~= "string" or not key:match("^[A-Za-z0-9_-]+$")
+      or #key > 128 or key:match("^butler_mcp_") then return {removal="read_only"} end
+  local requested = action.intent
+  local member = requested.recipient
+  local address = {node=member.node or self, kind="session", session=member.session, instance_id=member.instance_id}
+  local intent = remuda.json.encode(remuda.json.array({
+    "remove_v1", target.message_id, requested.revision, requested.pending,
+    address.node, address.session, address.instance_id,
+  }))
+  local function recorded()
+    local row = read(store.managed_thread_removal(db, from.id, key))
+    if not row then return end
+    if row.scope == scope and row.intent == intent then return {removal="committed", revision=row.revision} end
+    return {removal="unconfirmed"}
+  end
+  if action.mode == "confirm" then return recorded() or {removal="unconfirmed"} end
+  if action.mode ~= "submit" then return {removal="read_only"} end
+  local prior = recorded()
+  if prior then return prior end
+
+  local refused, committed
+  local function verify()
+    local origin, current_scope, revision, state, actor = authorized_head()
+    if origin ~= self or current_scope ~= scope then
+      refused = "read_only"
+    elseif revision ~= requested.revision then
+      refused = "stale"
+    else
+      local projected = roster(state, revision, actor, cache_delivery_receipts())
+      for _, candidate in ipairs(projected.members) do
+        if candidate.node == address.node and candidate.session == address.session
+            and candidate.instance_id == address.instance_id
+            and (candidate.pending == true) == requested.pending then
+          local updated = model.remove(state, actor, address)
+          if updated then
+            committed = revision + 1
+            return change(scope, revision, updated)
+          end
+        end
+      end
+      refused = "stale"
+    end
+    error("reviewed membership is no longer current", 0)
+  end
+  if store.commit_managed_thread_removal(db, from.id, key, intent, verify) then
+    return {removal="committed", revision=committed}
+  end
+  return recorded() or {removal=refused or "unconfirmed"}
+end
+
+function M.guarded_remove(from, target, action, key)
+  local ok, result = pcall(guarded_remove, from, target, action, key)
+  return ok and result or {removal="unconfirmed"}
+end
+
 local function visible_to(parent, actor, self)
   local function match(address)
     local pin = peer.wire_address(address, self)
