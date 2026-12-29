@@ -239,9 +239,14 @@ local function parent_or_refuse(from, id)
 end
 
 local function roster(state, revision, actor, receipts)
-  local result = remuda.json.array({})
+  local result, active_recipients = remuda.json.array({}), remuda.json.array({})
   for _, address in ipairs(model.active(state, accepted(receipts))) do
     result[#result + 1] = {session=address.session, node=address.node, instance_id=address.instance_id}
+    if address.instance_id then
+      active_recipients[#active_recipients + 1] = {
+        session=address.session, node=address.node, instance_id=address.instance_id, role="to",
+      }
+    end
   end
   for _, member in ipairs(state.members) do
     local address = member.address
@@ -250,7 +255,8 @@ local function roster(state, revision, actor, receipts)
         instance_id=address.instance_id, pending=true}
     end
   end
-  return {revision=revision, can_manage=model.owner(state, actor), members=result}
+  return {revision=revision, can_manage=model.owner(state, actor), members=result,
+    active_recipients=active_recipients}
 end
 
 function M.roster(from, id)
