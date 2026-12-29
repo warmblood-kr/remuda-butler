@@ -285,6 +285,7 @@ local function review_result(id, event)
     "Review copy is unavailable or larger than 64 KiB")
   result.text = check(remuda.vfs.read(result.copy),"Review copy is unavailable")
   check(#result.text<=65536 and utf8.len(result.text),"Review copy must be UTF-8 text of up to 64 KiB")
+  check(remuda.butler.guard_approval.sha256(result.text)==result.sha256,"Review copy changed while reading")
   result.timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ",at)
   return result
 end
