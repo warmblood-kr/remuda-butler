@@ -359,7 +359,7 @@ T.test('independent PTY records actual Returns and body separately from the rece
    f:close()
    return rows
   end
-  T.new_session(session,{'python3',os.getenv('REMUDA_LUA_REPO')..'/tests/fixtures/conditional_prompt.py',mode,log})
+  T.new_session(session,{'/bin/sh',os.getenv('REMUDA_LUA_REPO')..'/tests/fixtures/conditional_prompt.sh',mode,log})
   T.wait_until(function()return events()[1]=='ready'end,5,'raw PTY')
   local count=(mode=='missed' or mode=='ignored') and 2 or 1
   bounded(session,count,mode~='ignored' and mode~='approval',function(n,body,ticket)
