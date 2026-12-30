@@ -237,13 +237,20 @@ end
 -- repeat it; a crash between post and mark can repeat it once (at-least-once).
 local notifying,notify_retry={}, {}
 local function plain(v)return(tostring(v):gsub('[%c]',' '))end
+local submission_note={
+  unverified='Input written; submission unconfirmed.',
+  late='Write still pending at timeout. Return may arrive later.',
+  separate_return_unknown='Input written; extra Return unconfirmed.',
+}
 local function notify_uncertain()
   local rows=store:unnotified();if not rows then return end
   for _,r in ipairs(rows)do
     if not notifying[r.id] and(notify_retry[r.id]or 0)<=os.time()then
+      local evidence=r.provider_status or r.reason or 'unknown'
       local text='Input queue item '..plain(r.id)..' for session '..plain(r.session)
-        ..' is uncertain ('..plain(r.reason or'unknown')..'). It may have been partly typed and will NOT be retried automatically. '
-        ..'Later input is not held behind the composer. When you know the outcome run: '
+        ..' is uncertain ('..plain(evidence)..'). '..(submission_note[evidence] or 'Input may be partial.')
+        ..' No automatic retry. Check the pane, task receipt and any pending approval before sending more input. '
+        ..'Only record a known outcome with '
         ..'remuda butler input-queue resolve '..plain(r.id)..' not_sent|delivered'
       notifying[r.id]=true
       local id=r.id
