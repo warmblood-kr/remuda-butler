@@ -262,6 +262,26 @@ end)
 local function resolve_notes(s)
  local out={};for _,n in ipairs(s.notes)do if n:find('input-queue resolve',1,true)then out[#out+1]=n end end;return out
 end
+T.test('owner notice distinguishes observed input from an unknown write without acting again',function()
+ local cases={
+  {'unverified','Input written; submission unconfirmed'},
+  {'late','Write still pending at timeout'},
+  {'write_throw','Input may be partial'},
+ }
+ for _,case in ipairs(cases)do
+  subject('notice-'..case[1],function(s)
+   s.request('AF03','private fixture body')
+   if case[1]=='write_throw' then s.mode.write_throw=true else s.mode.provider=case[1] end
+   s.queue.tick();s.queue.tick()
+   local notes=resolve_notes(s)
+   T.eq(#notes,1);T.eq(#s.writes,1);T.eq(#s.keys,0)
+   T.ok(notes[1]:find(case[2],1,true),notes[1])
+   T.ok(notes[1]:find('approval',1,true))
+   T.eq(notes[1]:find('private fixture body',1,true),nil)
+   T.eq(s.queue.status()[1].status,'uncertain')
+  end)
+ end
+end)
 T.test('later input passes an uncertain head with no composer check; head is never retyped',function()
  for index,screen in ipairs({'› leftover partial','synthetic unparseable footer'})do
   subject('pass-uncertain-'..index,function(s)
