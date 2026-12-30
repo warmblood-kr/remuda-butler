@@ -747,17 +747,22 @@ function M.register_queue_writer(register)
     register(nil)
     return true
   end
+  -- Only a trusted, instance-bound agent adapter may submit conditionally.
+  -- Never synthesize a generic key from an observation or a caller field.
+  local prompt = provider.prompt_version == 1 and type(provider.prompt) == 'function'
+      and type(provider.observe) == 'function' and provider.prompt
   register(function(operation, name, hooks, ...)
     if butler.dialogs ~= M or not M._installed then error('Butler queue writer generation changed', 0) end
-    if operation ~= 'type_text' and operation ~= 'key' then error('Unsupported queue operation', 0) end
+    if operation ~= 'type_text' and operation ~= 'key' and not (operation == 'prompt' and prompt) then error('Unsupported queue operation', 0) end
     if type(hooks) ~= 'table' or type(hooks.before) ~= 'function' or type(hooks.recheck) ~= 'function' or type(hooks.identity) ~= 'function' or type(hooks.expected_instance) ~= 'string' then
       error('Butler queue writer requires internal callbacks', 0)
     end
     local function bound(target, ...)
+      if operation == 'prompt' then return prompt(target, hooks.expected_instance, ...) end
       return provider[operation](target, hooks.expected_instance, ...)
     end
     return gated_write_with_hooks(bound, operation, name, hooks, ...)
-  end)
+  end, prompt and provider.observe)
   return true
 end
 

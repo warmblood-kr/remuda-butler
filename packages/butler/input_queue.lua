@@ -43,7 +43,7 @@ end
 local function receipt(record)
   return {id=record.id,status=record.status,sequence=record.sequence,session=record.session,
     instance_id=record.instance_id,reason=record.reason,provider_status=record.provider_status,
-    retry_at=record.retry_at,attempts=record.attempts,accepted_at=record.accepted_at,
+    submissions=record.submissions,retry_at=record.retry_at,attempts=record.attempts,accepted_at=record.accepted_at,
     resolved_by=record.resolved_by,previous_status=record.previous_status,
     may_have_written=record.dispatch_at~=nil or record.status=='uncertain' or record.status=='dispatch_intent'
       or record.previous_status=='uncertain' or record.previous_status=='dispatch_intent'}
@@ -226,6 +226,17 @@ function M.open(path)
             and not(past_uncertain==true and earlier.status=='uncertain') then return nil,false,'head_blocked' end
       end
       r.status,r.dispatch_at,r.reason='dispatch_intent',os.time(),nil
+      r.submissions=1
+      return receipt(r),true
+    end)
+  end
+  -- Reserve before crossing the provider boundary. A crash consumes the slot.
+  function q:correct(id,expected_digest)
+    return transaction(function(state)
+      local r=find(state,id)
+      if not r or r.status~='dispatch_intent' or r.digest~=expected_digest
+          or r.submissions~=1 then return nil,false,'correction_refused' end
+      r.submissions=2
       return receipt(r),true
     end)
   end

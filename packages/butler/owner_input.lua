@@ -14,8 +14,8 @@ local path=paths.data_home and(paths.data_home..'/remuda/butler/input-queue.json
 local store,store_error
 if path then store,store_error=assert(remuda._butler_input_queue_module).open(path)
 else store_error='durable_storage_unavailable' end
-local guarded_write
-if not butler.dialogs.register_queue_writer(function(write)guarded_write=write end) then
+local guarded_write,observe
+if not butler.dialogs.register_queue_writer(function(write,probe)guarded_write,observe=write,probe end) then
   guarded_write=nil
 end
 local function unavailable()return store_error or 'durable_storage_unavailable'end
@@ -51,7 +51,7 @@ local function admissible(r,owned_composer)
   if not ok or allowed~=true then return false,ok and why or 'input_policy_error'end
   return same_target(r) -- Actual identity after policy/capture can yield.
 end
--- Sampled ownership evidence for the existing separate Return, never a claim
+-- Sampled ownership evidence for the conditional submission, never a claim
 -- of atomic exclusion against human input after the final sample.
 local function return_proof(r)
   if type(remuda.clock)~='function'then return function()return false end end
@@ -169,6 +169,63 @@ function M.bind_approval()
     expire=function(rec)pcall(approval.reply,rec,'expired before queue acceptance')end,
   })
 end
+-- A prompt provider consumes exactly one slot per call, including timeouts.
+-- It must compare the ticket, live prompt, body and cancellation/approval
+-- state atomically at consumption. No keyboard fallback is safe here.
+local pending={}
+local function correlated(r,result)
+  return type(result)=='table' and result.id==r.id and result.instance==r.instance_id
+    and result.digest==r.digest and result.session==r.session
+end
+local function accepted(r,result)
+  return correlated(r,result) and result.state=='accepted'
+    and type(result.turn)=='string' and result.turn~=''
+end
+local function finish_prompt(r,result,proof)
+  if accepted(r,result) then return store:finish(r.id,'delivered','accepted') end
+  if proof and correlated(r,result) and result.state=='pending' and result.gate=='ordinary' and proof() then
+    pending[r.id]={record=r,proof=proof,at=remuda.clock()}
+    return
+  end
+  return store:finish(r.id,'uncertain',proof and 'submission_unknown' or 'correction_unconfirmed')
+end
+local function correct(r,proof)
+  local function allowed()
+    return proof() and admissible(r,proof) and proof() and pending[r.id]~=nil
+  end
+  if not allowed() then return store:hold(r.id,'admission_changed') end
+  local result=observe(r.session,r.instance_id,r.id,r.digest)
+  if not allowed() then return store:hold(r.id,'admission_changed') end
+  if accepted(r,result) then return finish_prompt(r,result) end
+  if not correlated(r,result) or result.gate~='ordinary' or type(result.ticket)~='string'
+      or result.ticket=='' or (result.state~='composer' and result.state~='consumed'
+      and result.state~='unknown') then return store:hold(r.id,'no_safe_correction') end
+  local function reserve()
+    return allowed() and store:correct(r.id,r.digest)~=nil
+  end
+  local function current()
+    local live=store:get(r.id)
+    return live and live.status=='dispatch_intent' and live.digest==r.digest
+      and live.submissions==2 and allowed()
+  end
+  local body
+  if result.state~='composer' then body=r.text end
+  local reply=guarded_write('prompt',r.session,{expected_instance=r.instance_id,
+    before=reserve,recheck=current,identity=current},r.id,r.digest,2,body,result.ticket)
+  return finish_prompt(r,reply)
+end
+local function poll_pending()
+  for id,job in pairs(pending)do
+    local ok,now=pcall(remuda.clock)
+    if not ok or type(now)~='number' or not (now>=job.at and now-job.at<=10000) then
+      pending[id]=nil
+      store:hold(id,'observation_expired')
+    elseif now-job.at>=250 then
+      if not pcall(correct,job.record,job.proof) then store:hold(id,'correction_unknown') end
+      pending[id]=nil
+    end
+  end
+end
 local function deliver(r)
   if not guarded_write then return store:defer(r.id,'provider_identity_unavailable')end
   local matching,why=same_target(r)
@@ -189,7 +246,8 @@ local function deliver(r)
   end
   local past=r.past_uncertain==true
   local marked=false
-  local own_return=r.route=='owner_line'and return_proof(r)or nil
+  local prompt=observe and r.route=='owner_line' and r.text:match('^%s*[%w\128-\255]') and not r.text:find('%c')
+  local own_return=prompt and return_proof(r) or nil
   local hooks={expected_instance=r.instance_id,recheck=function()return admissible(r,nil)end,identity=function()return same_target(r)end}
   hooks.before=function()
     if admissible(r,nil)~=true then return false end
@@ -202,7 +260,10 @@ local function deliver(r)
     return true
   end
   local ok,reason,_,_,provider=prepared.type_text(r.session,r.text,{owner=r.owner,event_id=r.event_id,
-    request_id=r.id,queue_write=function(bytes)return guarded_write('type_text',r.session,hooks,bytes)end})
+    request_id=r.id,queue_write=function(bytes)
+      if prompt then return guarded_write('prompt',r.session,hooks,r.id,r.digest,1,bytes) end
+      return guarded_write('type_text',r.session,hooks,bytes)
+    end})
   if not marked then
     local current=store:get(r.id)
     if current and current.status=='dispatch_intent' then return store:hold(r.id,'marker_outcome_unknown')end
@@ -218,19 +279,16 @@ local function deliver(r)
     store:finish(r.id,'uncertain','session_changed_after_intent')
     return store:quarantine(r.id)
   end
+  if prompt then return finish_prompt(r,provider,own_return) end
+  -- Legacy composite writers may have issued two Returns already. Their
+  -- screen-based result cannot authorize a third or attest a harness turn.
+  if r.route=='owner_line' and provider=='submitted' then
+    return store:finish(r.id,'uncertain','submission_unknown')
+  end
   if not ok or provider~='submitted' then
     return store:finish(r.id,'uncertain',provider=='late' and 'late' or provider=='unverified' and 'unverified' or 'post_intent_unknown')
   end
-  if r.route=='owner_line' then
-    -- Preserve this route's separate RET. Failure can never retry the text.
-    local function return_allowed()
-      return own_return() and admissible(r,own_return) and own_return()
-    end
-    local checked,result=pcall(guarded_write,'key',r.session,{expected_instance=r.instance_id,before=return_allowed,
-      recheck=return_allowed,identity=return_allowed},'RET')
-    if not checked or result~=true then return store:finish(r.id,'uncertain','separate_return_unknown')end
-  end
-  return store:finish(r.id,'delivered',r.route=='owner_line'and'submitted+RET'or'submitted')
+  return store:finish(r.id,'delivered','submitted')
 end
 -- One owner notice per uncertain record. `notified_at` is stored in the durable
 -- ledger only after the relay confirms the post, so restarts and resyncs do not
@@ -238,8 +296,11 @@ end
 local notifying,notify_retry={}, {}
 local function plain(v)return(tostring(v):gsub('[%c]',' '))end
 local submission_note={
+  correction_unconfirmed='Two attempts reserved. No matching acceptance receipt.',
+  submission_unknown='No matching acceptance receipt.',
   unverified='Input written; submission unconfirmed.',
   late='Write still pending at timeout. Return may arrive later.',
+  operator_cancelled_correction='Correction cancelled. First attempt may have reached the agent.',
   separate_return_unknown='Input written; extra Return unconfirmed.',
 }
 local function notify_uncertain()
@@ -249,7 +310,7 @@ local function notify_uncertain()
       local evidence=r.provider_status or r.reason or 'unknown'
       local text='Input queue item '..plain(r.id)..' for session '..plain(r.session)
         ..' is uncertain ('..plain(evidence)..'). '..(submission_note[evidence] or 'Input may be partial.')
-        ..' No automatic retry. Check the pane, task receipt and any pending approval before sending more input. '
+        ..' No further automatic retry. Check the pane, task receipt and any pending approval before sending more input. '
         ..'Only record a known outcome with '
         ..'remuda butler input-queue resolve '..plain(r.id)..' not_sent|delivered'
       notifying[r.id]=true
@@ -268,6 +329,7 @@ local ticking=false
 function M.tick()
   if ticking or not store then return end
   ticking=true
+  poll_pending()
   local heads=store:heads()
   for index,r in ipairs(heads or{})do
     if index>4 then break end
@@ -289,6 +351,12 @@ function M.resolve(id,disposition,who)
   local logged=policy and policy.append({session='owner',kind='owner',event='input_queue_resolution',
     tool='',class='other',summary=id..' '..disposition..' by '..who})
   if not logged then return nil,'audit_unavailable'end
+  if disposition=='cancel' and pending[id] then
+    pending[id]=nil
+    local held,why=store:hold(id,'operator_cancelled_correction')
+    if held then sync_approvals() end
+    return held,why
+  end
   local result,why=store:resolve(id,disposition,who);if result then sync_approvals()end
   return result,why
 end

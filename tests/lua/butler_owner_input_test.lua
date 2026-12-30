@@ -2,7 +2,7 @@
 -- real private core storage. No live pane or network.
 local api=remuda
 local OWNER='@owner:fixture'
-local function subject(name,run,without_provider)
+local function subject(name,run,without_provider,adapter)
   local original,trace=remuda,_butler_session_trace
   local ok,why=pcall(function()
     dofile('tests/butler_dialogs.lua');remuda.butler.dialogs.stop()
@@ -44,6 +44,7 @@ local function subject(name,run,without_provider)
     local approval=dofile('packages/butler/approval.lua')
     local prepared=dofile('packages/butler/approve_text.lua')
     dofile('packages/butler/typed_lines.lua');dofile('packages/butler/guard_approval.lua')
+    if adapter then adapter(f._butler_queue_bound_provider,mode,f) end
     if without_provider then f._butler_queue_bound_provider=nil end
     dofile('packages/butler/dialogs.lua');f.butler.dialogs.install()
     local dir=assert(os.getenv('REMUDA_LUA_SCRATCH'))..'/owner-'..name
@@ -148,44 +149,13 @@ T.test('cross-ledger acceptance and marker gaps cannot expire or replay accepted
   T.eq(#s.writes,0);T.eq(s.queue.status()[1].status,'uncertain');T.eq(rec.status,'delivery_uncertain')
  end)
 end)
-T.test('owner line preserves separate RET; failed RET never repeats payload or key',function()
+T.test('legacy composite may use two Returns and never gets an extra key',function()
  subject('line-visible',function(s)
   local event=s.event('visible','exact line')
   assert(s.queue.accept_line('codex','exact line',event,'!home:fixture',true))
   s.mode.after_text=function()s.mode.screen='› exact line'end
-  s.queue.tick();T.eq(#s.writes,1);T.eq(#s.keys,1);T.eq(s.queue.status()[1].status,'delivered')
- end)
- for _,change in ipairs({'human','attached','clock','missing-idle','missing-clock'})do
-  subject('line-proof-'..change,function(s)
-   local event=s.event(change,'exact line')
-   assert(s.queue.accept_line('codex','exact line',event,'!home:fixture',true))
-   if change=='missing-clock'then remuda.clock=nil end
-   if change=='missing-idle'then
-    local ls=remuda.ls;remuda.ls=function()local rows=ls();rows[1].human_idle=nil;return rows end
-   end
-   s.mode.after_text=function()
-    s.mode.screen=change=='different'and'› human draft'or'› exact line'
-    if change=='human'then s.mode.human_idle=0 end
-    if change=='attached'then s.mode.attached=true end
-    if change=='clock'then remuda.clock=function()return -1 end end
-   end
-   s.queue.tick();T.eq(#s.writes,1);T.eq(#s.keys,0,change)
-   T.eq(s.queue.status()[1].status,'uncertain');s.queue.tick();T.eq(#s.writes,1)
-  end)
- end
- subject('line',function(s)
-  local event=s.event('one','exact line')
-  local accepted=assert(s.queue.accept_line('codex','exact line',event,'!home:fixture',true));T.eq(accepted.status,'queued')
-  local duplicate=assert(s.queue.accept_line('codex','exact line',event,'!home:fixture',true));T.eq(duplicate.duplicate,true)
-  s.mode.key_false=true;s.queue.tick();T.eq(#s.writes,1);T.eq(#s.keys,1);T.eq(s.keys[1],'RET')
-  T.eq(s.queue.status()[1].status,'uncertain');s.queue.tick();T.eq(#s.writes,1);T.eq(#s.keys,1)
- end)
- subject('line-key-unknown',function(s)
-  local event=s.event('key-unknown','exact line')
-  assert(s.queue.accept_line('codex','exact line',event,'!home:fixture',true))
-  s.mode.key_nil=true;s.queue.tick()
-  T.eq(s.queue.status()[1].status,'uncertain','missing explicit key success cannot report delivered')
-  s.queue.tick();T.eq(#s.writes,1);T.eq(#s.keys,1)
+  s.queue.tick();s.queue.tick()
+  T.eq(#s.writes,1);T.eq(#s.keys,0);T.eq(s.queue.status()[1].status,'uncertain')
  end)
  subject('line-auth',function(s)
   local event=s.event('evil','text');event.sender='@evil:fixture'
@@ -210,33 +180,6 @@ T.test('missing bound provider accepts independent requests but never dispatches
  end,true)
 end)
 
-T.test('human reset at every posttext capture blocks separate Return',function()
- for _,screen in ipairs({'›','unknown renderer'})do
-  for point=1,16 do
-   subject('capture-'..#screen..'-'..point,function(s)
-    local event=s.event('capture-'..point,'exact line')
-    assert(s.queue.accept_line('codex','exact line',event,'!home:fixture',true))
-    local after,count,injected=false,0,false
-    s.mode.after_text=function()after=true;s.mode.screen=screen end
-    local capture=remuda.capture
-    remuda.capture=function(...)
-     if after then
-      count=count+1
-      if count==point then s.mode.human_idle=0;injected=true end
-     end
-     return capture(...)
-    end
-    s.queue.tick()
-    if point==8 then T.eq(injected,true,'exercise independent RED cut')end
-    if injected then
-     T.eq(#s.keys,0,'human reset during capture '..point..' '..screen)
-     T.eq(s.queue.status()[1].status,'uncertain')
-     s.queue.tick();T.eq(#s.writes,1);T.eq(#s.keys,0)
-    end
-   end)
-  end
- end
-end)
 T.test('open, denied and expired approvals never enter the queue or block plain input',function()
  subject('pending-outside-queue',function(s)
   local binding=assert(s.queue.binding('codex'))
@@ -327,4 +270,107 @@ T.test('contract: type_text submitted after a retry Return delivers the entry an
   T.eq(rows[2].status,'delivered');T.eq(rows[2].provider_status,'submitted')
   T.eq(table.concat(s.writes,','),'first,second');T.eq(#resolve_notes(s),0,'no uncertain notice for delivered entries')
  end)
+end)
+
+local function bounded(name,expected,accepted,bridge)
+ local now,attempts,bodies=1000,0,0
+ local function install(provider,mode,f)
+  provider.prompt_version=1
+  f.clock=function()return now end
+  local function evidence(session,instance,id,digest,state)
+   return {session=session,instance=instance,id=id,digest=digest,state=state,turn='turn-1',
+     ticket='one-shot',gate='ordinary'}
+  end
+  provider.prompt=function(session,instance,id,digest,n,body,ticket)
+   attempts=attempts+1
+   if body then bodies=bodies+1 end
+   local state='pending'
+   if bridge then state=bridge(n,body,ticket)
+   elseif name=='normal' or (n==2 and name~='ignored') then state='accepted' end
+   if name=='late-ack' and n==2 then error('correction receipt lost') end
+   if name=='timeout' then error('response lost') end
+   if name=='attached' then mode.attached=true end
+   if name=='bad-clock' then f.clock=function()return -1 end end
+   if name=='missing-clock' then f.clock=nil end
+   if name=='missing-idle' then f.ls=function()return{{name='codex',alive=true,attached=false,instance_id=mode.instance}}end end
+   if name=='human' then mode.human_idle=0 end
+   if name=='replacement' then mode.instance='new' end
+   if name=='revoked' then f._butler_matrix_live_config.typed_lines=false end
+   return evidence(session,instance,id,digest,state)
+  end
+  provider.observe=function(session,instance,id,digest)
+   local result=evidence(session,instance,id,digest,'composer')
+   if bridge then result.state=bridge(0) end
+   if name=='lost' then result.state='accepted' end
+   if name=='consumed' or name=='unknown' then result.state=name end
+   if name=='approval' or name=='denied' or name=='cancelled' then result.gate=name end
+   if name=='mismatch' then result.digest='changed' end
+   if name=='bad-id' then result.id='changed' end
+   if name=='no-reply' then return nil end
+   if name=='race' then mode.audit_change=function()mode.human_idle=0 end end
+   return result
+  end
+ end
+ subject('bounded-'..name,function(s)
+  local event=s.event('one','probe42')
+  local function submit(q)return assert(q.accept_line('codex','probe42',event,'!home:fixture',true))end
+  submit(s.queue);s.queue.tick()
+  T.eq(attempts,1,name)
+  T.eq(submit(s.queue).duplicate,true)
+  if name=='operator' then assert(s.queue.resolve(s.queue.status()[1].id,'cancel','operator')) end
+  if name=='restart' then s.queue=dofile('packages/butler/owner_input.lua') end
+  if name=='lost-marker' then
+   local write=remuda.fs.write_atomic
+   remuda.fs.write_atomic=function(path,data,opts)
+    local done=write(path,data,opts)
+    if path==s.store_path and data:find('"submissions":2',1,true) and data:find('dispatch_intent',1,true) then return nil end
+    return done
+   end
+  end
+  now=now+300
+  s.queue.tick();s.queue.tick()
+  local row=s.queue.status()[1]
+  T.eq(row.status,name=='replacement' and 'quarantined' or accepted and 'delivered' or 'uncertain',name..api.json.encode(row))
+  T.eq(attempts,expected,name)
+  T.eq(row.submissions,name=='lost-marker' and 2 or expected,name)
+  T.eq(bodies,(name=='consumed' or name=='unknown') and 2 or 1,name)
+  T.eq(#s.keys,0);T.eq(#s.writes,0)
+  T.eq(#resolve_notes(s),(accepted or name=='replacement') and 0 or 1,name)
+  local again=dofile('packages/butler/owner_input.lua')
+  T.eq(submit(again).duplicate,true);again.tick();again.tick()
+  T.eq(attempts,expected,name)
+ end,false,install)
+end
+T.test('bounded prompt requires a correlated turn and an unchanged ordinary prompt',function()
+ bounded('late-ack',2,false);bounded('normal',1,true);bounded('lost',1,true);bounded('first-missed',2,true)
+ bounded('consumed',2,true);bounded('unknown',2,true);bounded('ignored',2,false)
+ for _,name in ipairs({'approval','denied','cancelled','human','replacement','revoked','mismatch',
+     'attached','bad-clock','missing-clock','missing-idle','bad-id','no-reply','timeout','restart','race','operator','lost-marker'})do bounded(name,1,false)end
+end)
+T.test('independent PTY records actual Returns and body separately from the receipt',function()
+ for _,mode in ipairs({'normal','missed','ignored','approval','lost'})do
+  local session='probe-'..mode
+  local log=assert(os.getenv('REMUDA_LUA_SCRATCH'))..'/'..session
+  local function events()
+   local f=io.open(log,'r')
+   if not f then return {} end
+   local rows={}
+   for line in f:lines()do rows[#rows+1]=line end
+   f:close()
+   return rows
+  end
+  T.new_session(session,{'python3',os.getenv('REMUDA_LUA_REPO')..'/tests/fixtures/conditional_prompt.py',mode,log})
+  T.wait_until(function()return events()[1]=='ready'end,5,'raw PTY')
+  local count=(mode=='missed' or mode=='ignored') and 2 or 1
+  bounded(session,count,mode~='ignored' and mode~='approval',function(n,body,ticket)
+   if n==0 then return events()[2] end
+   if n==2 then assert(ticket=='one-shot' and body==nil and events()[2]=='composer') end
+   if body then T.send(session,body) else T.eval('return remuda.key('..string.format('%q',session)..',"RET")') end
+   local state=T.wait_until(function()return events()[n+1]end,4,'independent Return log')
+   if mode=='lost' or state~='accepted' then return 'pending' end
+   return state
+  end)
+  T.eq(#events(),count+1,session)
+  T.eval('return remuda.close('..string.format('%q',session)..')')
+ end
 end)
