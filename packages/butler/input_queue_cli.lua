@@ -7,7 +7,7 @@ butler.input_queue_cli=M
 local SPEC={name='remuda butler input-queue',verbs={
  status={about='Show retained input receipts. Example: remuda butler input-queue status',
    args={{name='ID',required=false,help='Optional queue request ID'}},next='remuda butler input-queue status'},
- cancel={about='Cancel an unattempted input. Example: remuda butler input-queue cancel ID',
+ cancel={about='Cancel queued input or stop a pending correction. The first attempt cannot be recalled. Example: remuda butler input-queue cancel ID',
    args={{name='ID',help='Queue request ID'}},next='remuda butler input-queue status'},
  resolve={about='Record an explicit outcome without replay. Example: remuda butler input-queue resolve ID not_sent',
    args={{name='ID',help='Uncertain or quarantined queue request ID'},{name='OUTCOME',help='not_sent or delivered'}},
